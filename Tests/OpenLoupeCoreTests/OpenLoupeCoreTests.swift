@@ -865,6 +865,421 @@ final class OpenLoupeCoreTests: XCTestCase {
         XCTAssertEqual(ImageCodec.patchUnmarkedRawFluorescenceJPEG(stdYCbCr), stdYCbCr)
     }
 
+    // MARK: - 11. Regression: MIRAX Camera-Overlap Stitching & Eliminating 128-Gray Pink Minimap Fill
+
+    func testMRXSCameraOverlapStitchingAndGrayFillElimination() async throws {
+        // Synthetic 3-channel fluorescence MRXS:
+        // - CameraImageDivisionsPerSide = 2, IMAGENUMBER_X = 6 (3 cameras wide), IMAGENUMBER_Y = 4 (2 cameras tall)
+        // - Tile size = 64x64 -> each full camera frame is 128x128
+        // - Only 2x1 cameras active: cam (1, 1) at (1000, 2000) and cam (2, 1) at (1096, 2004)
+        //   -> 32 px horizontal overlap (128 - 96 = 32), 4 px vertical stage tilt (dy = +4)
+        // - Inactive cameras have flag=0 in VIMSLIDE_POSITION_BUFFER and are filled with (128,128,128) in L1/L2 JPEGs
+        let stem = "Synthetic_Overlap_Fluo"
+        let mrxsURL = tempDir.appendingPathComponent("\(stem).mrxs")
+        let dirURL = tempDir.appendingPathComponent(stem, isDirectory: true)
+        try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        try Data().write(to: mrxsURL)
+
+        let slideID = "TESTOVLFLUO00001"
+        let ini = """
+        [GENERAL]
+        SLIDE_ID = \(slideID)
+        SLIDE_VERSION = 01.02
+        CURRENT_SLIDE_VERSION = 2
+        SLIDE_TYPE = SLIDE_TYPE_FLUORESCENCE
+        OBJECTIVE_MAGNIFICATION = 20
+        VIMSLIDE_SLIDE_BITDEPTH = 8
+        IMAGENUMBER_X = 6
+        IMAGENUMBER_Y = 4
+        CameraImageDivisionsPerSide = 2
+
+        [HIERARCHICAL]
+        INDEXFILE = Index.dat
+        HIER_COUNT = 2
+        HIER_0_NAME = Slide zoom level
+        HIER_0_COUNT = 3
+        HIER_0_VAL_0_SECTION = LAYER_0_LEVEL_0_SECTION
+        HIER_0_VAL_1_SECTION = LAYER_0_LEVEL_1_SECTION
+        HIER_0_VAL_2_SECTION = LAYER_0_LEVEL_2_SECTION
+        HIER_1_NAME = Slide filter level
+        HIER_1_COUNT = 3
+        HIER_1_VAL_0_SECTION = LAYER_1_LEVEL_0_SECTION
+        HIER_1_VAL_1_SECTION = LAYER_1_LEVEL_1_SECTION
+        HIER_1_VAL_2_SECTION = LAYER_1_LEVEL_2_SECTION
+        NONHIER_COUNT = 1
+        NONHIER_0_NAME = VIMSLIDE_POSITION_BUFFER
+        NONHIER_0_COUNT = 1
+        NONHIER_0_VAL_0 = default
+
+        [DATAFILE]
+        FILE_COUNT = 1
+        FILE_0 = Data0000.dat
+
+        [LAYER_0_LEVEL_0_SECTION]
+        DIGITIZER_WIDTH = 64
+        DIGITIZER_HEIGHT = 64
+        OVERLAP_X = 32
+        OVERLAP_Y = 24
+        IMAGE_CONCAT_FACTOR = 0
+        IMAGE_FORMAT = PNG
+        IMAGE_FILL_COLOR_BGR = 8421504
+        MICROMETER_PER_PIXEL_X = 0.325
+        MICROMETER_PER_PIXEL_Y = 0.325
+
+        [LAYER_0_LEVEL_1_SECTION]
+        DIGITIZER_WIDTH = 64
+        DIGITIZER_HEIGHT = 64
+        OVERLAP_X = 16
+        OVERLAP_Y = 12
+        IMAGE_CONCAT_FACTOR = 1
+        IMAGE_FORMAT = PNG
+        IMAGE_FILL_COLOR_BGR = 8421504
+
+        [LAYER_0_LEVEL_2_SECTION]
+        DIGITIZER_WIDTH = 64
+        DIGITIZER_HEIGHT = 64
+        OVERLAP_X = 8
+        OVERLAP_Y = 6
+        IMAGE_CONCAT_FACTOR = 1
+        IMAGE_FORMAT = PNG
+        IMAGE_FILL_COLOR_BGR = 8421504
+
+        [LAYER_1_LEVEL_0_SECTION]
+        FILTER_NAME = Red
+        COLOR_R = 255
+        COLOR_G = 0
+        COLOR_B = 0
+        STORING_CHANNEL_NUMBER = 0
+        DATA_IN_THIS_FILTER_LEVEL = FilterLevel_0
+
+        [LAYER_1_LEVEL_1_SECTION]
+        FILTER_NAME = Green
+        COLOR_R = 0
+        COLOR_G = 255
+        COLOR_B = 0
+        STORING_CHANNEL_NUMBER = 1
+        DATA_IN_THIS_FILTER_LEVEL = FilterLevel_0
+
+        [LAYER_1_LEVEL_2_SECTION]
+        FILTER_NAME = Blue
+        COLOR_R = 0
+        COLOR_G = 0
+        COLOR_B = 255
+        STORING_CHANNEL_NUMBER = 2
+        DATA_IN_THIS_FILTER_LEVEL = FilterLevel_0
+        """
+        try ini.data(using: .utf8)!.write(to: dirURL.appendingPathComponent("Slidedat.ini"))
+
+        // Helper: render an 8-bit PNG with custom pixel painter
+        func makePNG8(width: Int, height: Int, paint: (Int, Int) -> (UInt8, UInt8, UInt8)) throws -> Data {
+            var rgba = Data(count: width * height * 4)
+            rgba.withUnsafeMutableBytes { ptr in
+                guard let p = ptr.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                for y in 0..<height {
+                    for x in 0..<width {
+                        let (r, g, b) = paint(x, y)
+                        let o = (y * width + x) * 4
+                        p[o] = r; p[o + 1] = g; p[o + 2] = b; p[o + 3] = 255
+                    }
+                }
+            }
+            let provider = CGDataProvider(data: rgba as CFData)!
+            let cg = CGImage(
+                width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.noneSkipLast.rawValue),
+                provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+            )!
+            let out = NSMutableData()
+            let dest = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil)!
+            CGImageDestinationAddImage(dest, cg, nil)
+            XCTAssertTrue(CGImageDestinationFinalize(dest))
+            return out as Data
+        }
+
+        // Put a single crisp 6x6 bright red spot at global stage coordinate (1112, 2036):
+        // - In cam (1, 1) origin (1000, 2000): local (112, 36) -> tile (ix=3, iy=2) local (48, 36)
+        // - In cam (2, 1) origin (1096, 2004): local (16, 32)  -> tile (ix=4, iy=2) local (16, 32)
+        // Note: both cameras see this EXACT same spot inside their 32 px overlap band [1096..1128]!
+        let blankTile = try makePNG8(width: 64, height: 64) { _, _ in (0, 0, 0) }
+        let cam1TopRight = try makePNG8(width: 64, height: 64) { x, y in
+            (x >= 45 && x < 51 && y >= 33 && y < 39) ? (240, 0, 0) : (0, 0, 0)
+        }
+        let cam2TopLeft = try makePNG8(width: 64, height: 64) { x, y in
+            (x >= 13 && x < 19 && y >= 29 && y < 35) ? (240, 0, 0) : (0, 0, 0)
+        }
+        // L1 tile (2, 2) = cam (1,1) downsampled 2x (all black + tiny red dot); L1 tile (0, 0) = inactive gray (128,128,128)
+        let l1Active = try makePNG8(width: 64, height: 64) { x, y in
+            (x >= 54 && x < 58 && y >= 16 && y < 20) ? (240, 0, 0) : (0, 0, 0)
+        }
+        let l1InactiveGray = try makePNG8(width: 64, height: 64) { _, _ in (128, 128, 128) }
+        // L2 tile (0, 0) spans 2x2 cameras: cam(0,0), cam(1,0), cam(0,1) are INACTIVE (128,128,128) and ONLY cam(1,1) (bottom-right quadrant [32..<64, 32..<64]) is active black!
+        let l2Mixed = try makePNG8(width: 64, height: 64) { x, y in
+            if x >= 32 && y >= 32 {
+                return (x >= 59 && x < 62 && y >= 40 && y < 43) ? (240, 0, 0) : (0, 0, 0)
+            }
+            return (128, 128, 128)
+        }
+        // L2 tile (4, 0) spans cam(2,0) (top-left inactive 128) and cam(2,1) (bottom-left active [0..<32, 32..<64])
+        let l2RightMixed = try makePNG8(width: 64, height: 64) { x, y in
+            if x < 32 && y >= 32 {
+                return (x >= 3 && x < 6 && y >= 39 && y < 42) ? (240, 0, 0) : (0, 0, 0)
+            }
+            return (128, 128, 128)
+        }
+
+        // Build VIMSLIDE_POSITION_BUFFER: 3x2 = 6 camera positions, 9 bytes each
+        var posBuf = Data()
+        func appendPos(flag: UInt8, x: Int32, y: Int32) {
+            posBuf.append(flag)
+            var lx = x.littleEndian; withUnsafeBytes(of: &lx) { posBuf.append(contentsOf: $0) }
+            var ly = y.littleEndian; withUnsafeBytes(of: &ly) { posBuf.append(contentsOf: $0) }
+        }
+        appendPos(flag: 0, x: 0, y: 0)       // cam (0,0) inactive
+        appendPos(flag: 0, x: 0, y: 0)       // cam (1,0) inactive
+        appendPos(flag: 0, x: 0, y: 0)       // cam (2,0) inactive
+        appendPos(flag: 0, x: 0, y: 0)       // cam (0,1) inactive
+        appendPos(flag: 1, x: 1000, y: 2000) // cam (1,1) active
+        appendPos(flag: 1, x: 1096, y: 2004) // cam (2,1) active (overlapX=32, dy=+4)
+
+        var dataBlob = Data(repeating: 0, count: 64)
+        func appendBlob(_ d: Data) -> (UInt32, UInt32) {
+            let off = UInt32(dataBlob.count)
+            dataBlob.append(d)
+            return (off, UInt32(d.count))
+        }
+        let (offBlank, szBlank) = appendBlob(blankTile)
+        let (offC1TR, szC1TR) = appendBlob(cam1TopRight)
+        let (offC2TL, szC2TL) = appendBlob(cam2TopLeft)
+        let (offL1Act, szL1Act) = appendBlob(l1Active)
+        let (offL1Gray, szL1Gray) = appendBlob(l1InactiveGray)
+        let (offL2Mix, szL2Mix) = appendBlob(l2Mixed)
+        let (offL2RMix, szL2RMix) = appendBlob(l2RightMixed)
+        let (offPos, szPos) = appendBlob(posBuf)
+        try dataBlob.write(to: dirURL.appendingPathComponent("Data0000.dat"))
+
+        // L0 tiles for cam(1,1) -> ix=2..3, iy=2..3; cam(2,1) -> ix=4..5, iy=2..3
+        let l0Recs: [(Int32, UInt32, UInt32, Int32)] = [
+            (2 * 6 + 2, offBlank, szBlank, 0),
+            (2 * 6 + 3, offC1TR, szC1TR, 0),
+            (3 * 6 + 2, offBlank, szBlank, 0),
+            (3 * 6 + 3, offBlank, szBlank, 0),
+            (2 * 6 + 4, offC2TL, szC2TL, 0),
+            (2 * 6 + 5, offBlank, szBlank, 0),
+            (3 * 6 + 4, offBlank, szBlank, 0),
+            (3 * 6 + 5, offBlank, szBlank, 0)
+        ]
+        // L1 tiles (step=2): include inactive (0,0) gray tile to verify it is ignored
+        let l1Recs: [(Int32, UInt32, UInt32, Int32)] = [
+            (0 * 6 + 0, offL1Gray, szL1Gray, 0),
+            (2 * 6 + 2, offL1Act, szL1Act, 0),
+            (2 * 6 + 4, offBlank, szBlank, 0)
+        ]
+        // L2 tiles (step=4): (0,0) and (4,0), both filled with (128,128,128) in inactive quadrants
+        let l2Recs: [(Int32, UInt32, UInt32, Int32)] = [
+            (0 * 6 + 0, offL2Mix, szL2Mix, 0),
+            (0 * 6 + 4, offL2RMix, szL2RMix, 0)
+        ]
+
+        let indexData = buildMRXSIndexDat(
+            slideID: slideID,
+            hierRecords: [l0Recs, l1Recs, l2Recs],
+            nonHierRecords: [(offPos, szPos, 0)]
+        )
+        try indexData.write(to: dirURL.appendingPathComponent("Index.dat"))
+
+        let reader = try OpenLoupeLoader.open(url: mrxsURL)
+        let meta = reader.metadata
+
+        // Active bounding box: x = 1000 ..< (1096 + 128 = 1224) -> width 224; y = 2000 ..< (2004 + 128 = 2132) -> height 132
+        XCTAssertEqual(meta.baseWidth, 224)
+        XCTAssertEqual(meta.baseHeight, 132)
+
+        // 1. Render full Level-0 stitched region and count distinct red spots across x: must be ONE contiguous 6-px spot at x=109..114, NOT duplicated 32 px apart!
+        let settings = ChannelDisplaySetting.defaultSettings(for: meta.channels)
+        let fullL0 = try await SlideCompositor.renderRegion(
+            reader: reader,
+            rectInLevel0: CGRect(x: 0, y: 0, width: 224, height: 132),
+            outputSize: CGSize(width: 224, height: 132),
+            channelSettings: settings,
+            includeScaleBar: false,
+            forceLevel: meta.levels[0]
+        )
+        let (fw, fh, fRGBA) = try ImageCodec.extractRGBA8(from: XCTUnwrap(fullL0))
+        var redXs: [Int] = []
+        for x in 0..<fw {
+            let idx = (36 * fw + x) * 4
+            if fRGBA[idx] > 180 {
+                redXs.append(x)
+            }
+        }
+        XCTAssertEqual(redXs.count, 6, "Feature in 32 px camera overlap must appear ONCE (6 px wide), not duplicated (got \(redXs))")
+        XCTAssertEqual(redXs.first, 109)
+        XCTAssertEqual(redXs.last, 114)
+        // Confirm empty corner outside tilted cam(2,1) (top-right corner x=200, y=1) is pure black (0,0,0)
+        let cornerIdx = (1 * fw + 200) * 4
+        XCTAssertEqual(fRGBA[cornerIdx], 0)
+        XCTAssertEqual(fRGBA[cornerIdx + 1], 0)
+        XCTAssertEqual(fRGBA[cornerIdx + 2], 0)
+
+        // 2. Render overview (using coarsest level L2 whose raw JPEGs were 75% filled with (128,128,128)):
+        // Must have ZERO gray/pink (128,128,128) bleed!
+        let overview = try await SlideCompositor.renderOverview(reader: reader, channelSettings: settings, maxDimension: 128)
+        let (ow, oh, oRGBA) = try ImageCodec.extractRGBA8(from: XCTUnwrap(overview))
+        var pinkOrGrayPixels = 0
+        for i in 0..<(ow * oh) {
+            let g = oRGBA[i * 4 + 1], b = oRGBA[i * 4 + 2]
+            // Any pixel where green or blue > 20 came from 128-gray fill leak!
+            if g > 20 || b > 20 {
+                pinkOrGrayPixels += 1
+            }
+        }
+        XCTAssertEqual(pinkOrGrayPixels, 0, "Fluorescence overview must filter out inactive (128,128,128) scanner fill with zero pink/gray bleed")
+        XCTAssertGreaterThan(fh, 0)
+    }
+
+    func testMRXSVersion22ZlibStitchingIntensityLayerAnd16BitPNG() async throws {
+        // Modern MIRAX v2.2 fluorescence slide:
+        // - StitchingIntensityLayer (zlib-compressed 9-byte position buffer) with negative coordinates (-120, -80)
+        // - 16-bit RGB PNG fluorescence tiles (preserving >8-bit intensity values)
+        let stem = "Synthetic_Mirax22_16Bit"
+        let mrxsURL = tempDir.appendingPathComponent("\(stem).mrxs")
+        let dirURL = tempDir.appendingPathComponent(stem, isDirectory: true)
+        try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        try Data().write(to: mrxsURL)
+
+        let slideID = "TESTMIRAX22PNG16"
+        let ini = """
+        [GENERAL]
+        SLIDE_ID = \(slideID)
+        SLIDE_VERSION = 01.02
+        CURRENT_SLIDE_VERSION = 2.2
+        SLIDE_TYPE = SLIDE_TYPE_FLUORESCENCE
+        OBJECTIVE_MAGNIFICATION = 40
+        VIMSLIDE_SLIDE_BITDEPTH = 16
+        IMAGENUMBER_X = 2
+        IMAGENUMBER_Y = 1
+        CameraImageDivisionsPerSide = 1
+
+        [HIERARCHICAL]
+        INDEXFILE = Index.dat
+        HIER_COUNT = 2
+        HIER_0_NAME = Slide zoom level
+        HIER_0_COUNT = 1
+        HIER_0_VAL_0_SECTION = LAYER_0_LEVEL_0_SECTION
+        HIER_1_NAME = Slide filter level
+        HIER_1_COUNT = 2
+        HIER_1_VAL_0_SECTION = LAYER_1_LEVEL_0_SECTION
+        HIER_1_VAL_1_SECTION = LAYER_1_LEVEL_1_SECTION
+        NONHIER_COUNT = 1
+        NONHIER_0_NAME = StitchingIntensityLayer
+        NONHIER_0_COUNT = 1
+        NONHIER_0_VAL_0 = StitchingIntensityLevel
+
+        [DATAFILE]
+        FILE_COUNT = 1
+        FILE_0 = Data0000.dat
+
+        [LAYER_0_LEVEL_0_SECTION]
+        DIGITIZER_WIDTH = 64
+        DIGITIZER_HEIGHT = 64
+        OVERLAP_X = 16
+        OVERLAP_Y = 0
+        IMAGE_CONCAT_FACTOR = 0
+        IMAGE_FORMAT = PNG
+        IMAGE_FILL_COLOR_BGR = 8421504
+        MICROMETER_PER_PIXEL_X = 0.25
+        MICROMETER_PER_PIXEL_Y = 0.25
+
+        [LAYER_1_LEVEL_0_SECTION]
+        FILTER_NAME = DAPI
+        MODIFIED_COLOR_R = 0
+        MODIFIED_COLOR_G = 128
+        MODIFIED_COLOR_B = 255
+        STORING_CHANNEL_NUMBER = 0
+        DATA_IN_THIS_FILTER_LEVEL = FilterLevel_0
+
+        [LAYER_1_LEVEL_1_SECTION]
+        FILTER_NAME = Marker16
+        COLOR_R = 255
+        COLOR_G = 0
+        COLOR_B = 255
+        STORING_CHANNEL_NUMBER = 1
+        DATA_IN_THIS_FILTER_LEVEL = FilterLevel_0
+        """
+        try ini.data(using: .utf8)!.write(to: dirURL.appendingPathComponent("Slidedat.ini"))
+
+        func makePNG16(width: Int, height: Int, r16: UInt16, g16: UInt16, b16: UInt16) throws -> Data {
+            var rgba16 = Data(count: width * height * 8)
+            rgba16.withUnsafeMutableBytes { ptr in
+                guard let p = ptr.baseAddress?.assumingMemoryBound(to: UInt16.self) else { return }
+                for i in 0..<(width * height) {
+                    p[i * 4] = r16.littleEndian
+                    p[i * 4 + 1] = g16.littleEndian
+                    p[i * 4 + 2] = b16.littleEndian
+                    p[i * 4 + 3] = UInt16.max.littleEndian
+                }
+            }
+            let provider = CGDataProvider(data: rgba16 as CFData)!
+            let cg = CGImage(
+                width: width, height: height, bitsPerComponent: 16, bitsPerPixel: 64,
+                bytesPerRow: width * 8, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder16Little.rawValue | CGImageAlphaInfo.noneSkipLast.rawValue),
+                provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+            )!
+            let out = NSMutableData()
+            let dest = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil)!
+            CGImageDestinationAddImage(dest, cg, nil)
+            XCTAssertTrue(CGImageDestinationFinalize(dest))
+            return out as Data
+        }
+
+        let tileLeft = try makePNG16(width: 64, height: 64, r16: 1200, g16: 42000, b16: 0)
+        let tileRight = try makePNG16(width: 64, height: 64, r16: 1200, g16: 42000, b16: 0)
+
+        // Position buffer with NEGATIVE stage coordinates: cam0=(-120, -80), cam1=(-72, -80) -> overlap = 64 - 48 = 16 px
+        var rawPos = Data()
+        func appendPos(flag: UInt8, x: Int32, y: Int32) {
+            rawPos.append(flag)
+            var lx = x.littleEndian; withUnsafeBytes(of: &lx) { rawPos.append(contentsOf: $0) }
+            var ly = y.littleEndian; withUnsafeBytes(of: &ly) { rawPos.append(contentsOf: $0) }
+        }
+        appendPos(flag: 1, x: -120, y: -80)
+        appendPos(flag: 1, x: -72, y: -80)
+        let compressedPos = try compressZlib(rawPos)
+
+        var dataBlob = Data(repeating: 0, count: 64)
+        let offL = UInt32(dataBlob.count); dataBlob.append(tileLeft)
+        let offR = UInt32(dataBlob.count); dataBlob.append(tileRight)
+        let offP = UInt32(dataBlob.count); dataBlob.append(compressedPos)
+        try dataBlob.write(to: dirURL.appendingPathComponent("Data0000.dat"))
+
+        let indexData = buildMRXSIndexDat(
+            slideID: slideID,
+            hierRecords: [[(0, offL, UInt32(tileLeft.count), 0), (1, offR, UInt32(tileRight.count), 0)]],
+            nonHierRecords: [(offP, UInt32(compressedPos.count), 0)]
+        )
+        try indexData.write(to: dirURL.appendingPathComponent("Index.dat"))
+
+        let reader = try OpenLoupeLoader.open(url: mrxsURL)
+        let meta = reader.metadata
+        // Normalized active width = (-72 + 64) - (-120) = 112 (64 + 64 - 16 overlap), height = 64
+        XCTAssertEqual(meta.baseWidth, 112)
+        XCTAssertEqual(meta.baseHeight, 64)
+        // MODIFIED_COLOR_R/G/B fallback used for DAPI when COLOR_R/G/B omitted
+        XCTAssertEqual(meta.channels[0].defaultColor.z, 1.0, accuracy: 0.01)
+
+        let stitched = try await reader.readTile(level: 0, col: 0, row: 0, planeGroup: 0)
+        guard case .planar16(let w, _, let planes) = stitched else {
+            XCTFail("Expected 16-bit stitched planar tile for 16-bit PNG MRXS")
+            return
+        }
+        let rVal = planes[0].withUnsafeBytes { UInt16(littleEndian: $0.load(fromByteOffset: (32 * w + 56) * 2, as: UInt16.self)) }
+        let gVal = planes[1].withUnsafeBytes { UInt16(littleEndian: $0.load(fromByteOffset: (32 * w + 56) * 2, as: UInt16.self)) }
+        XCTAssertEqual(rVal, 1200, "16-bit dim fluorescence value must be preserved without 8-bit truncation")
+        XCTAssertEqual(gVal, 42000)
+    }
+
     private func buildSyntheticRestartJPEG(bandJPEGs: [Data], width: Int, bandHeight: Int) throws -> (Data, [UInt32]) {
         // Parse header + entropy from band 0, compute mcusPerRow from SOF sampling factors,
         // inject DRI = mcusPerRow * (bandHeight / mcuH), and concatenate each band's entropy separated by RSTm.

@@ -18,8 +18,111 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
     private let isFluorescence: Bool
     private let planeGroupIsPackedRGB: [Int: Bool]
 
+    // Stitched virtual-tile state (active whenever position buffer, overlaps, or sparse fluorescence fill exist)
+    private let usesStitchedVirtualGrid: Bool
+    private let stitchedBuckets: [TileKey: [PlacedSubtile]]
+    private let stitchedLevelPositionsPerImage: [Int]
+    private let rawImageCache: RawImageDecodeCache?
+
     internal var debugOpenDataFileCount: Int {
         dataFilePool.currentOpenFileCount
+    }
+
+    private struct RawRecordKey: Hashable, Sendable {
+        let fileNumber: Int
+        let offset: UInt64
+        let size: Int
+    }
+
+    private struct PlacedSubtile: Sendable {
+        let record: TileRecord
+        let srcX: Float
+        let srcY: Float
+        let width: Float
+        let height: Float
+        let dstX: Float
+        let dstY: Float
+        let camDstX: Float
+        let camDstY: Float
+        let camW: Float
+        let camH: Float
+    }
+
+    private struct CameraPosition: Sendable {
+        let flag: UInt8
+        let pos0X: Int64
+        let pos0Y: Int64
+    }
+
+    private struct PositionBufferRecord: Sendable {
+        let record: TileRecord
+        let isCompressed: Bool
+    }
+
+    /// Coalesced single-flight LRU cache for raw decoded MIRAX images shared across adjacent stitched virtual tiles.
+    private actor RawImageDecodeCache {
+        private struct Entry {
+            let tile: DecodedTile
+            let cost: Int
+            var stamp: UInt64
+        }
+
+        private let maxBytes: Int
+        private var currentBytes: Int = 0
+        private var tick: UInt64 = 0
+        private var entries: [RawRecordKey: Entry] = [:]
+        private var inFlight: [RawRecordKey: Task<DecodedTile, Error>] = [:]
+
+        init(maxBytes: Int = 128 * 1024 * 1024) {
+            self.maxBytes = maxBytes
+        }
+
+        func decodeOnce(
+            key: RawRecordKey,
+            loader: @Sendable @escaping () throws -> DecodedTile
+        ) async throws -> DecodedTile {
+            if var hit = entries[key] {
+                tick &+= 1
+                hit.stamp = tick
+                entries[key] = hit
+                return hit.tile
+            }
+            if let existing = inFlight[key] {
+                return try await existing.value
+            }
+
+            let task = Task.detached(priority: .userInitiated) {
+                try loader()
+            }
+            inFlight[key] = task
+            do {
+                let decoded = try await task.value
+                inFlight.removeValue(forKey: key)
+                let cost = max(1, decoded.estimatedByteCost)
+                if cost <= maxBytes / 2 {
+                    if let old = entries.removeValue(forKey: key) {
+                        currentBytes -= old.cost
+                    }
+                    tick &+= 1
+                    entries[key] = Entry(tile: decoded, cost: cost, stamp: tick)
+                    currentBytes += cost
+                    if currentBytes > maxBytes {
+                        let sorted = entries.sorted { $0.value.stamp < $1.value.stamp }.map(\.key)
+                        let target = Int(Double(maxBytes) * 0.75)
+                        for oldKey in sorted {
+                            if currentBytes <= target { break }
+                            if let removed = entries.removeValue(forKey: oldKey) {
+                                currentBytes -= removed.cost
+                            }
+                        }
+                    }
+                }
+                return decoded
+            } catch {
+                inFlight.removeValue(forKey: key)
+                throw error
+            }
+        }
     }
 
     /// Bounded LRU pool of `RandomAccessFile` descriptors so slides with 100–400+ `Data*.dat`
@@ -107,9 +210,12 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         let tileWidth: Int
         let tileHeight: Int
         let concatFactor: Int
+        let overlapX: Double
+        let overlapY: Double
         let mppX: Double?
         let mppY: Double?
         let imageFormat: String
+        let fillBGR: Int
         let fillColorRGB: SIMD3<Float>
     }
 
@@ -349,29 +455,262 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             throw SlideError.corruptMetadata("Slidedat.ini contains no zoom levels")
         }
         let baseStep = max(1, steps[0])
-        let baseWidth = max(1, Int(ceil((Double(ini.tileCountX) / Double(baseStep)) * Double(baseZoom.tileWidth))))
-        let baseHeight = max(1, Int(ceil((Double(ini.tileCountY) / Double(baseStep)) * Double(baseZoom.tileHeight))))
+        let groupCount = max(1, distinctFilterLevels.count)
 
-        var pyramidLevels: [PyramidLevel] = []
-        for (idx, z) in ini.zoomLevels.enumerated() {
-            let relStep = Double(steps[idx]) / Double(baseStep)
-            let dsX = max(1.0, (relStep * Double(baseZoom.tileWidth)) / Double(max(1, z.tileWidth)))
-            let dsY = max(1.0, (relStep * Double(baseZoom.tileHeight)) / Double(max(1, z.tileHeight)))
-            let levelW = max(1, Int(ceil(Double(baseWidth) / dsX)))
-            let levelH = max(1, Int(ceil(Double(baseHeight) / dsY)))
-            pyramidLevels.append(PyramidLevel(
-                index: idx,
-                width: levelW,
-                height: levelH,
-                downsample: dsX,
-                tileWidth: z.tileWidth,
-                tileHeight: z.tileHeight,
-                micronsPerPixelX: z.mppX ?? baseZoom.mppX.map { $0 * dsX },
-                micronsPerPixelY: (z.mppY ?? z.mppX) ?? (baseZoom.mppY ?? baseZoom.mppX).map { $0 * dsY }
-            ))
+        var allL0Indices = Set<Int>()
+        for g in 0..<groupCount {
+            if let l0Map = parsedIndex.tileMaps[TileGroupLevelKey(planeGroup: g, level: 0)] {
+                allL0Indices.formUnion(l0Map.keys)
+            }
         }
 
+        let nominalL0Cols = max(1, (ini.tileCountX + baseStep - 1) / baseStep)
+        let nominalL0Rows = max(1, (ini.tileCountY + baseStep - 1) / baseStep)
+        let nominalL0TileCount = nominalL0Cols * nominalL0Rows
+        let hasSparseFluorescenceFill = isFluo && (baseZoom.fillBGR != 0) && !allL0Indices.isEmpty && (allL0Indices.count < nominalL0TileCount)
+        let hasPositionBuffer = parsedIndex.positionRecord != nil
+        let hasNominalOverlap = abs(ini.overlapX) > 1e-6 || abs(ini.overlapY) > 1e-6
+        let needsStitching = hasPositionBuffer || hasNominalOverlap || hasSparseFluorescenceFill
+
+        var pyramidLevels: [PyramidLevel] = []
+        var builtBuckets: [TileKey: [PlacedSubtile]] = [:]
+        var builtPosPerImage: [Int] = []
         let bg: SIMD3<Float> = isFluo ? SIMD3<Float>(0, 0, 0) : baseZoom.fillColorRGB
+
+        if needsStitching {
+            let div = max(1, ini.cameraDivisions)
+            let floorCamCols = max(1, ini.tileCountX / div)
+            let floorCamRows = max(1, ini.tileCountY / div)
+            let ceilCamCols = max(1, (ini.tileCountX + div - 1) / div)
+            let ceilCamRows = max(1, (ini.tileCountY + div - 1) / div)
+
+            var cameraPositions: [CameraPosition] = []
+            var camCols = floorCamCols
+            var camRows = floorCamRows
+
+            if let posRec = parsedIndex.positionRecord {
+                if let decodedPos = Self.loadCameraPositions(
+                    record: posRec,
+                    dataFilePool: self.dataFilePool,
+                    floorCount: floorCamCols * floorCamRows,
+                    ceilCount: ceilCamCols * ceilCamRows,
+                    baseStep: baseStep
+                ) {
+                    cameraPositions = decodedPos
+                    if decodedPos.count == ceilCamCols * ceilCamRows && ceilCamCols != floorCamCols {
+                        camCols = ceilCamCols
+                        camRows = ceilCamRows
+                    }
+                }
+            }
+
+            if cameraPositions.isEmpty {
+                camCols = ceilCamCols
+                camRows = ceilCamRows
+                let advance0X = Int64((Double(baseZoom.tileWidth * div) - ini.overlapX * Double(baseStep)).rounded())
+                let advance0Y = Int64((Double(baseZoom.tileHeight * div) - ini.overlapY * Double(baseStep)).rounded())
+                cameraPositions.reserveCapacity(camCols * camRows)
+                for yp in 0..<camRows {
+                    for xp in 0..<camCols {
+                        cameraPositions.append(CameraPosition(
+                            flag: 1,
+                            pos0X: Int64(xp) * advance0X,
+                            pos0Y: Int64(yp) * advance0Y
+                        ))
+                    }
+                }
+            }
+
+            let hasExplicitFlags = cameraPositions.contains { $0.flag != 0 }
+            let l0PositionsPerImage = max(1, baseStep / div)
+            let subSpan0W = Int64(baseZoom.tileWidth * min(baseStep, div))
+            let subSpan0H = Int64(baseZoom.tileHeight * min(baseStep, div))
+
+            var activeCameras = Set<Int>()
+            var minOrigin0X = Int64.max
+            var minOrigin0Y = Int64.max
+            var maxExtent0X = Int64.min
+            var maxExtent0Y = Int64.min
+
+            for imageIdx in allL0Indices.sorted() {
+                let ix = imageIdx % ini.tileCountX
+                let iy = imageIdx / ini.tileCountX
+                for yi in 0..<l0PositionsPerImage {
+                    let yy = iy + yi * div
+                    guard yy < ini.tileCountY else { break }
+                    let yp = yy / div
+                    guard yp >= 0, yp < camRows else { continue }
+                    for xi in 0..<l0PositionsPerImage {
+                        let xx = ix + xi * div
+                        guard xx < ini.tileCountX else { break }
+                        let xp = xx / div
+                        guard xp >= 0, xp < camCols else { continue }
+                        let cp = yp * camCols + xp
+                        guard cp >= 0, cp < cameraPositions.count else { continue }
+                        let cam = cameraPositions[cp]
+                        if hasExplicitFlags {
+                            guard cam.flag != 0 else { continue }
+                        } else if cam.pos0X == 0 && cam.pos0Y == 0 && (xp != 0 || yp != 0) {
+                            continue
+                        }
+
+                        activeCameras.insert(cp)
+                        let p0X = cam.pos0X + Int64(baseZoom.tileWidth) * Int64(xx - xp * div)
+                        let p0Y = cam.pos0Y + Int64(baseZoom.tileHeight) * Int64(yy - yp * div)
+                        minOrigin0X = min(minOrigin0X, p0X)
+                        minOrigin0Y = min(minOrigin0Y, p0Y)
+                        maxExtent0X = max(maxExtent0X, p0X + subSpan0W)
+                        maxExtent0Y = max(maxExtent0Y, p0Y + subSpan0H)
+                    }
+                }
+            }
+
+            let origin0X: Int64
+            let origin0Y: Int64
+            let baseWidth: Int
+            let baseHeight: Int
+            if activeCameras.isEmpty || minOrigin0X >= maxExtent0X || minOrigin0Y >= maxExtent0Y {
+                origin0X = 0
+                origin0Y = 0
+                baseWidth = max(1, Int(ceil((Double(ini.tileCountX) / Double(baseStep)) * Double(baseZoom.tileWidth))))
+                baseHeight = max(1, Int(ceil((Double(ini.tileCountY) / Double(baseStep)) * Double(baseZoom.tileHeight))))
+            } else {
+                origin0X = minOrigin0X
+                origin0Y = minOrigin0Y
+                let span0X = max(Int64(baseStep), maxExtent0X - origin0X)
+                let span0Y = max(Int64(baseStep), maxExtent0Y - origin0Y)
+                baseWidth = max(1, Int((span0X + Int64(baseStep) - 1) / Int64(baseStep)))
+                baseHeight = max(1, Int((span0Y + Int64(baseStep) - 1) / Int64(baseStep)))
+            }
+
+            let vTileSize = 512
+            for (idx, z) in ini.zoomLevels.enumerated() {
+                let concat = max(1, steps[idx])
+                let positionsPerImage = max(1, concat / div)
+                let imagesPerPosition = max(1, div / concat)
+                let subW = Double(z.tileWidth) / Double(positionsPerImage)
+                let subH = Double(z.tileHeight) / Double(positionsPerImage)
+
+                // Prune ultra-coarse levels whose sub-tiles shrink below one 8x8 JPEG DCT block
+                // once a compact overview level (<= 512 px) is already present.
+                if idx > 0, let prev = pyramidLevels.last,
+                   (subW < 8.0 || subH < 8.0),
+                   max(prev.width, prev.height) <= 512 {
+                    break
+                }
+
+                let ds = max(1.0, Double(concat) / Double(baseStep))
+                let levelW = max(1, Int(ceil(Double(baseWidth) / ds)))
+                let levelH = max(1, Int(ceil(Double(baseHeight) / ds)))
+                let pyrLevel = PyramidLevel(
+                    index: idx,
+                    width: levelW,
+                    height: levelH,
+                    downsample: ds,
+                    tileWidth: vTileSize,
+                    tileHeight: vTileSize,
+                    micronsPerPixelX: z.mppX ?? baseZoom.mppX.map { $0 * ds },
+                    micronsPerPixelY: (z.mppY ?? z.mppX) ?? (baseZoom.mppY ?? baseZoom.mppX).map { $0 * ds }
+                )
+                pyramidLevels.append(pyrLevel)
+                builtPosPerImage.append(positionsPerImage)
+
+                let camW = Float(subW * Double(imagesPerPosition))
+                let camH = Float(subH * Double(imagesPerPosition))
+                let vTilesX = pyrLevel.tilesX
+                let vTilesY = pyrLevel.tilesY
+
+                for group in 0..<groupCount {
+                    guard let levelMap = parsedIndex.tileMaps[TileGroupLevelKey(planeGroup: group, level: idx)] else {
+                        continue
+                    }
+                    for imageIdx in levelMap.keys.sorted() {
+                        guard let record = levelMap[imageIdx] else { continue }
+                        let ix = imageIdx % ini.tileCountX
+                        let iy = imageIdx / ini.tileCountX
+                        for yi in 0..<positionsPerImage {
+                            let yy = iy + yi * div
+                            guard yy < ini.tileCountY else { break }
+                            let yp = yy / div
+                            guard yp >= 0, yp < camRows else { continue }
+                            for xi in 0..<positionsPerImage {
+                                let xx = ix + xi * div
+                                guard xx < ini.tileCountX else { break }
+                                let xp = xx / div
+                                guard xp >= 0, xp < camCols else { continue }
+                                let cp = yp * camCols + xp
+                                guard cp >= 0, cp < cameraPositions.count, activeCameras.contains(cp) else { continue }
+
+                                let cam = cameraPositions[cp]
+                                let pos0X = cam.pos0X + Int64(baseZoom.tileWidth) * Int64(xx - xp * div)
+                                let pos0Y = cam.pos0Y + Int64(baseZoom.tileHeight) * Int64(yy - yp * div)
+                                let dstX = Double(pos0X - origin0X) / Double(concat)
+                                let dstY = Double(pos0Y - origin0Y) / Double(concat)
+                                let camDstX = Double(cam.pos0X - origin0X) / Double(concat)
+                                let camDstY = Double(cam.pos0Y - origin0Y) / Double(concat)
+
+                                let minCol = max(0, Int(floor(dstX / Double(vTileSize))))
+                                let maxCol = min(vTilesX - 1, Int(floor((dstX + subW - 1e-5) / Double(vTileSize))))
+                                let minRow = max(0, Int(floor(dstY / Double(vTileSize))))
+                                let maxRow = min(vTilesY - 1, Int(floor((dstY + subH - 1e-5) / Double(vTileSize))))
+                                guard minCol <= maxCol, minRow <= maxRow else { continue }
+
+                                let placed = PlacedSubtile(
+                                    record: record,
+                                    srcX: Float(Double(xi) * subW),
+                                    srcY: Float(Double(yi) * subH),
+                                    width: Float(subW),
+                                    height: Float(subH),
+                                    dstX: Float(dstX),
+                                    dstY: Float(dstY),
+                                    camDstX: Float(camDstX),
+                                    camDstY: Float(camDstY),
+                                    camW: camW,
+                                    camH: camH
+                                )
+                                for r in minRow...maxRow {
+                                    for c in minCol...maxCol {
+                                        builtBuckets[TileKey(level: idx, col: c, row: r, planeGroup: group), default: []].append(placed)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            self.usesStitchedVirtualGrid = true
+            self.stitchedBuckets = builtBuckets
+            self.stitchedLevelPositionsPerImage = builtPosPerImage
+            self.rawImageCache = RawImageDecodeCache(maxBytes: 128 * 1024 * 1024)
+        } else {
+            let baseWidth = max(1, Int(ceil((Double(ini.tileCountX) / Double(baseStep)) * Double(baseZoom.tileWidth))))
+            let baseHeight = max(1, Int(ceil((Double(ini.tileCountY) / Double(baseStep)) * Double(baseZoom.tileHeight))))
+
+            for (idx, z) in ini.zoomLevels.enumerated() {
+                let relStep = Double(steps[idx]) / Double(baseStep)
+                let dsX = max(1.0, (relStep * Double(baseZoom.tileWidth)) / Double(max(1, z.tileWidth)))
+                let dsY = max(1.0, (relStep * Double(baseZoom.tileHeight)) / Double(max(1, z.tileHeight)))
+                let levelW = max(1, Int(ceil(Double(baseWidth) / dsX)))
+                let levelH = max(1, Int(ceil(Double(baseHeight) / dsY)))
+                pyramidLevels.append(PyramidLevel(
+                    index: idx,
+                    width: levelW,
+                    height: levelH,
+                    downsample: dsX,
+                    tileWidth: z.tileWidth,
+                    tileHeight: z.tileHeight,
+                    micronsPerPixelX: z.mppX ?? baseZoom.mppX.map { $0 * dsX },
+                    micronsPerPixelY: (z.mppY ?? z.mppX) ?? (baseZoom.mppY ?? baseZoom.mppX).map { $0 * dsY }
+                ))
+            }
+
+            self.usesStitchedVirtualGrid = false
+            self.stitchedBuckets = [:]
+            self.stitchedLevelPositionsPerImage = []
+            self.rawImageCache = nil
+        }
+
         let assocKinds = AssociatedImageKind.allCases.filter { parsedIndex.associated[$0] != nil }
 
         self.metadata = SlideMetadata(
@@ -393,9 +732,14 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
     // MARK: - SlideReader
 
     public func readTile(level: Int, col: Int, row: Int, planeGroup: Int) async throws -> DecodedTile? {
-        guard level >= 0, level < ini.zoomLevels.count, col >= 0, row >= 0 else {
+        guard level >= 0, level < metadata.levels.count, col >= 0, row >= 0 else {
             return nil
         }
+
+        if usesStitchedVirtualGrid {
+            return try await readStitchedVirtualTile(level: level, col: col, row: row, planeGroup: planeGroup)
+        }
+
         let step = levelSteps[level]
         let imageX = col * step
         let imageY = row * step
@@ -418,12 +762,23 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         let targetH = ini.zoomLevels[level].tileHeight
 
         if isFluorescence {
-            let (w, h, planes) = try ImageCodec.decodeToPlanarRGB8(rawPayload)
-            if w == targetW && h == targetH {
-                return .planar8(width: w, height: h, planes: planes)
+            let decoded = try ImageCodec.decodeToPlanarFluorescence(rawPayload)
+            switch decoded {
+            case .planar8(let w, let h, let planes):
+                if w == targetW && h == targetH {
+                    return .planar8(width: w, height: h, planes: planes)
+                }
+                let padded = planes.map { Self.padOrCropGray8($0, srcW: w, srcH: h, dstW: targetW, dstH: targetH, fill: 0) }
+                return .planar8(width: targetW, height: targetH, planes: padded)
+            case .planar16(let w, let h, let planes):
+                if w == targetW && h == targetH {
+                    return .planar16(width: w, height: h, planes: planes)
+                }
+                let padded = planes.map { Self.padOrCropGray16($0, srcW: w, srcH: h, dstW: targetW, dstH: targetH, fill: 0) }
+                return .planar16(width: targetW, height: targetH, planes: padded)
+            default:
+                return decoded
             }
-            let padded = planes.map { Self.padOrCropGray8($0, srcW: w, srcH: h, dstW: targetW, dstH: targetH, fill: 0) }
-            return .planar8(width: targetW, height: targetH, planes: padded)
         } else {
             let (w, h, rgba) = try ImageCodec.decodeToRGBA8(rawPayload)
             if w == targetW && h == targetH {
@@ -439,6 +794,122 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                 fillB: UInt8(clamping: Int((bg.z * 255).rounded()))
             )
             return .rgba8(width: targetW, height: targetH, data: padded)
+        }
+    }
+
+    private func readStitchedVirtualTile(level: Int, col: Int, row: Int, planeGroup: Int) async throws -> DecodedTile? {
+        let key = TileKey(level: level, col: col, row: row, planeGroup: planeGroup)
+        guard let subtiles = stitchedBuckets[key], !subtiles.isEmpty,
+              let cache = rawImageCache else {
+            return nil
+        }
+
+        let pyrLevel = metadata.levels[level]
+        let vW = pyrLevel.tileWidth
+        let vH = pyrLevel.tileHeight
+        let vOriginX = col * vW
+        let vOriginY = row * vH
+        let validW = min(vW, max(0, pyrLevel.width - vOriginX))
+        let validH = min(vH, max(0, pyrLevel.height - vOriginY))
+        guard validW > 0, validH > 0 else { return nil }
+
+        // Decode every unique raw MIRAX image referenced by this virtual tile once via coalesced LRU cache.
+        var decodedByRecord: [RawRecordKey: DecodedTile] = [:]
+        decodedByRecord.reserveCapacity(subtiles.count)
+        let pool = self.dataFilePool
+        let fluo = self.isFluorescence
+
+        for sub in subtiles {
+            let r = sub.record
+            let rKey = RawRecordKey(fileNumber: r.fileNumber, offset: r.offset, size: r.size)
+            if decodedByRecord[rKey] != nil { continue }
+            guard r.fileNumber >= 0, r.fileNumber < pool.count, r.size > 0 else { continue }
+            let tile = try await cache.decodeOnce(key: rKey) {
+                let rawPayload = try pool.read(fileNumber: r.fileNumber, offset: r.offset, length: r.size)
+                if fluo {
+                    return try ImageCodec.decodeToPlanarFluorescence(rawPayload)
+                } else {
+                    let (w, h, rgba) = try ImageCodec.decodeToRGBA8(rawPayload)
+                    return .rgba8(width: w, height: h, data: rgba)
+                }
+            }
+            decodedByRecord[rKey] = tile
+        }
+        guard !decodedByRecord.isEmpty else { return nil }
+
+        let positionsPerImage = level < stitchedLevelPositionsPerImage.count ? stitchedLevelPositionsPerImage[level] : 1
+        var bestMargin = [Float](repeating: -Float.greatestFiniteMagnitude, count: vW * vH)
+
+        if isFluorescence {
+            let is16Bit = decodedByRecord.values.contains {
+                if case .planar16 = $0 { return true }
+                return false
+            }
+
+            if is16Bit {
+                var outPlanes = [Data(count: vW * vH * 2), Data(count: vW * vH * 2), Data(count: vW * vH * 2)]
+                for sub in subtiles {
+                    let rKey = RawRecordKey(fileNumber: sub.record.fileNumber, offset: sub.record.offset, size: sub.record.size)
+                    guard let rawTile = decodedByRecord[rKey] else { continue }
+                    Self.compositeSubtileFluorescence16(
+                        sub: sub,
+                        rawTile: rawTile,
+                        positionsPerImage: positionsPerImage,
+                        vOriginX: vOriginX, vOriginY: vOriginY,
+                        vW: vW, validW: validW, validH: validH,
+                        bestMargin: &bestMargin,
+                        outPlanes: &outPlanes
+                    )
+                }
+                return .planar16(width: vW, height: vH, planes: outPlanes)
+            } else {
+                var outPlanes = [Data(count: vW * vH), Data(count: vW * vH), Data(count: vW * vH)]
+                for sub in subtiles {
+                    let rKey = RawRecordKey(fileNumber: sub.record.fileNumber, offset: sub.record.offset, size: sub.record.size)
+                    guard let rawTile = decodedByRecord[rKey],
+                          case .planar8(let rawW, let rawH, let srcPlanes) = rawTile,
+                          srcPlanes.count >= 3 else { continue }
+                    Self.compositeSubtileFluorescence8(
+                        sub: sub,
+                        rawW: rawW, rawH: rawH, srcPlanes: srcPlanes,
+                        positionsPerImage: positionsPerImage,
+                        vOriginX: vOriginX, vOriginY: vOriginY,
+                        vW: vW, validW: validW, validH: validH,
+                        bestMargin: &bestMargin,
+                        outPlanes: &outPlanes
+                    )
+                }
+                return .planar8(width: vW, height: vH, planes: outPlanes)
+            }
+        } else {
+            let bg = metadata.backgroundColor
+            let fillR = UInt8(clamping: Int((bg.x * 255).rounded()))
+            let fillG = UInt8(clamping: Int((bg.y * 255).rounded()))
+            let fillB = UInt8(clamping: Int((bg.z * 255).rounded()))
+            var outRGBA = Data(count: vW * vH * 4)
+            outRGBA.withUnsafeMutableBytes { dRaw in
+                guard let d = dRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                let count = vW * vH
+                for i in 0..<count {
+                    let o = i * 4
+                    d[o] = fillR; d[o + 1] = fillG; d[o + 2] = fillB; d[o + 3] = 255
+                }
+            }
+            for sub in subtiles {
+                let rKey = RawRecordKey(fileNumber: sub.record.fileNumber, offset: sub.record.offset, size: sub.record.size)
+                guard let rawTile = decodedByRecord[rKey],
+                      case .rgba8(let rawW, let rawH, let srcRGBA) = rawTile else { continue }
+                Self.compositeSubtileBrightfieldRGBA8(
+                    sub: sub,
+                    rawW: rawW, rawH: rawH, srcRGBA: srcRGBA,
+                    positionsPerImage: positionsPerImage,
+                    vOriginX: vOriginX, vOriginY: vOriginY,
+                    vW: vW, validW: validW, validH: validH,
+                    bestMargin: &bestMargin,
+                    outRGBA: &outRGBA
+                )
+            }
+            return .rgba8(width: vW, height: vH, data: outRGBA)
         }
     }
 
@@ -507,7 +978,10 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         let slideType = general["SLIDE_TYPE"] ?? ""
         let objectiveMag = Double(general["OBJECTIVE_MAGNIFICATION"] ?? "")
         let bitDepth = Int(general["VIMSLIDE_SLIDE_BITDEPTH"] ?? "") ?? 8
-        let cameraDivisions = max(1, Int(general["CAMERA_IMAGE_DIVISIONS_PER_SIDE"] ?? "") ?? 1)
+        let cameraDivisions = max(
+            1,
+            Int(general["CAMERAIMAGEDIVISIONSPERSIDE"] ?? general["CAMERA_IMAGE_DIVISIONS_PER_SIDE"] ?? "") ?? 1
+        )
         let indexFileName = hier["INDEXFILE"] ?? "Index.dat"
 
         // Parse HIER_* layers dynamically
@@ -555,6 +1029,7 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         }
 
         // Parse zoom levels
+        let isFluoHint = slideType.lowercased().contains("fluo")
         let zoomCount = hierLayers.first(where: { $0.index == zoomHierIndex })?.count ?? 0
         var zoomLevels: [MRXSZoomLevel] = []
         for lvl in 0..<zoomCount {
@@ -563,10 +1038,12 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             let w = Int(sec["DIGITIZER_WIDTH"] ?? "") ?? 256
             let h = Int(sec["DIGITIZER_HEIGHT"] ?? "") ?? 256
             let concat = Int(sec["IMAGE_CONCAT_FACTOR"] ?? "") ?? (lvl == 0 ? 0 : 1)
+            let ovX = Double(sec["OVERLAP_X"] ?? "") ?? 0
+            let ovY = Double(sec["OVERLAP_Y"] ?? "") ?? 0
             let mppX = Double(sec["MICROMETER_PER_PIXEL_X"] ?? "")
             let mppY = Double(sec["MICROMETER_PER_PIXEL_Y"] ?? "")
             let fmt = sec["IMAGE_FORMAT"] ?? general["COMPRESSION"] ?? "JPEG"
-            let fillBGR = Int(sec["IMAGE_FILL_COLOR_BGR"] ?? "") ?? 0xFFFFFF
+            let fillBGR = Int(sec["IMAGE_FILL_COLOR_BGR"] ?? "") ?? (isFluoHint ? 0 : 0xFFFFFF)
             let fillRGB = SIMD3<Float>(
                 Float(fillBGR & 0xFF) / 255.0,
                 Float((fillBGR >> 8) & 0xFF) / 255.0,
@@ -577,9 +1054,12 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                 tileWidth: max(1, w),
                 tileHeight: max(1, h),
                 concatFactor: max(0, concat),
+                overlapX: ovX,
+                overlapY: ovY,
                 mppX: mppX,
                 mppY: mppY,
                 imageFormat: fmt,
+                fillBGR: fillBGR,
                 fillColorRGB: fillRGB
             ))
         }
@@ -592,9 +1072,17 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                 let secName = (hier["HIER_\(fHier)_VAL_\(fIdx)_SECTION"] ?? "LAYER_\(fHier)_LEVEL_\(fIdx)_SECTION").uppercased()
                 guard let sec = sections[secName] else { continue }
                 let filterName = sec["FILTER_NAME"] ?? hier["HIER_\(fHier)_VAL_\(fIdx)"] ?? "Channel \(fIdx + 1)"
-                let r = Float(Int(sec["COLOR_R"] ?? "") ?? 0) / 255.0
-                let g = Float(Int(sec["COLOR_G"] ?? "") ?? 0) / 255.0
-                let b = Float(Int(sec["COLOR_B"] ?? "") ?? 0) / 255.0
+                var r = Float(Int(sec["COLOR_R"] ?? "") ?? 0) / 255.0
+                var g = Float(Int(sec["COLOR_G"] ?? "") ?? 0) / 255.0
+                var b = Float(Int(sec["COLOR_B"] ?? "") ?? 0) / 255.0
+                if (r + g + b) <= 0.01 {
+                    let mr = Float(Int(sec["MODIFIED_COLOR_R"] ?? "") ?? 0) / 255.0
+                    let mg = Float(Int(sec["MODIFIED_COLOR_G"] ?? "") ?? 0) / 255.0
+                    let mb = Float(Int(sec["MODIFIED_COLOR_B"] ?? "") ?? 0) / 255.0
+                    if (mr + mg + mb) > 0.01 {
+                        r = mr; g = mg; b = mb
+                    }
+                }
                 let storingCh = Int(sec["STORING_CHANNEL_NUMBER"] ?? "") ?? (fIdx % 3)
                 let dataFL = sec["DATA_IN_THIS_FILTER_LEVEL"] ?? "FilterLevel_\(fIdx / 3)"
                 let exNm = parseWavelengthCenter(sec["EXCITATION_WAVELENGTH"])
@@ -612,13 +1100,9 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             }
         }
 
-        // Parse nominal overlaps if present
-        var overlapX: Double = 0
-        var overlapY: Double = 0
-        if let lvl0 = sections["LAYER_\(zoomHierIndex)_LEVEL_0_SECTION"] {
-            overlapX = Double(lvl0["OVERLAP_X"] ?? "") ?? 0
-            overlapY = Double(lvl0["OVERLAP_Y"] ?? "") ?? 0
-        }
+        // Nominal level-0 overlaps
+        let overlapX = zoomLevels.first?.overlapX ?? 0
+        let overlapY = zoomLevels.first?.overlapY ?? 0
 
         var props: [String: String] = [:]
         props["Slide Version"] = slideVersion
@@ -692,6 +1176,7 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
     private struct ParsedIndex: Sendable {
         let tileMaps: [TileGroupLevelKey: [Int: TileRecord]]
         let associated: [AssociatedImageKind: TileRecord]
+        let positionRecord: PositionBufferRecord?
     }
 
     private static func parseIndexDat(
@@ -831,36 +1316,64 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             }
         }
 
-        // Parse Non-Hierarchical associated images (thumbnail, macro, label)
+        // Helper: walk a non-hierarchical linked list of pages and return the first valid record
+        func readFirstNonHierRecord(at recordIndex: Int) -> TileRecord? {
+            let ptrOffset = nonHierRoot + recordIndex * 4
+            guard ptrOffset >= 0, ptrOffset + 4 <= data.count,
+                  let listHead = try? Int(slice.readUInt32(at: ptrOffset)),
+                  listHead > 0, listHead + 8 <= data.count else {
+                return nil
+            }
+            var visited = Set<Int>()
+            var pagePtr = listHead
+            var safety = 0
+            while pagePtr != 0 && safety < 4096 {
+                safety += 1
+                guard visited.insert(pagePtr).inserted else { break }
+                guard pagePtr > 0, pagePtr + 8 <= data.count else { break }
+                guard let count = try? Int(slice.readUInt32(at: pagePtr)),
+                      let nextPage = try? Int(slice.readUInt32(at: pagePtr + 4)) else { break }
+                if count > 0, pagePtr + 8 + count * 20 <= data.count {
+                    for i in 0..<count {
+                        let recStart = pagePtr + 8 + i * 20
+                        // Non-hierarchical entry: 2x int32 padding + offset + size + fileno (20 bytes)
+                        if let off = try? UInt64(slice.readUInt32(at: recStart + 8)),
+                           let sz = try? Int(slice.readUInt32(at: recStart + 12)),
+                           let fno = try? Int(slice.readInt32(at: recStart + 16)),
+                           sz > 0, fno >= 0, fno < ini.dataFileNames.count {
+                            return TileRecord(imageIndex: 0, offset: off, size: sz, fileNumber: fno)
+                        }
+                    }
+                }
+                pagePtr = nextPage
+            }
+            return nil
+        }
+
+        // Parse Non-Hierarchical associated images (thumbnail, macro, label) and slide position buffer
         var associated: [AssociatedImageKind: TileRecord] = [:]
+        var vimslidePosRecord: TileRecord? = nil
+        var stitchingPosRecord: TileRecord? = nil
         if nonHierRoot > 0, nonHierRoot < data.count {
             var nonHierRecordIdx = 0
             for layer in ini.nonHierLayers {
-                for valName in layer.values {
-                    let kind: AssociatedImageKind?
-                    switch valName.lowercased() {
-                    case "scandatalayer_slidepreview": kind = .thumbnail
-                    case "scandatalayer_slidethumbnail": kind = .macro
-                    case "scandatalayer_slidebarcode": kind = .label
-                    default: kind = nil
-                    }
-                    if let kind {
-                        let ptrOffset = nonHierRoot + nonHierRecordIdx * 4
-                        if ptrOffset + 4 <= data.count,
-                           let listHead = try? Int(slice.readUInt32(at: ptrOffset)),
-                           listHead > 0, listHead + 8 <= data.count,
-                           let pagePtr = try? Int(slice.readUInt32(at: listHead + 4)),
-                           pagePtr > 0, pagePtr + 8 + 20 <= data.count,
-                           let count = try? Int(slice.readUInt32(at: pagePtr)),
-                           count >= 1 {
-                            // Non-hierarchical entry: 2x int32 padding + offset + size + fileno (20 bytes)
-                            let recStart = pagePtr + 8
-                            if let off = try? UInt64(slice.readUInt32(at: recStart + 8)),
-                               let sz = try? Int(slice.readUInt32(at: recStart + 12)),
-                               let fno = try? Int(slice.readInt32(at: recStart + 16)),
-                               sz > 0, fno >= 0, fno < ini.dataFileNames.count {
-                                associated[kind] = TileRecord(imageIndex: 0, offset: off, size: sz, fileNumber: fno)
-                            }
+                let layerLower = layer.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                for (valIdx, valName) in layer.values.enumerated() {
+                    let valLower = valName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if layerLower == "vimslide_position_buffer" && valIdx == 0 && vimslidePosRecord == nil {
+                        vimslidePosRecord = readFirstNonHierRecord(at: nonHierRecordIdx)
+                    } else if layerLower == "stitchingintensitylayer" && valIdx == 0 && stitchingPosRecord == nil {
+                        stitchingPosRecord = readFirstNonHierRecord(at: nonHierRecordIdx)
+                    } else {
+                        let kind: AssociatedImageKind?
+                        switch valLower {
+                        case "scandatalayer_slidepreview": kind = .thumbnail
+                        case "scandatalayer_slidethumbnail": kind = .macro
+                        case "scandatalayer_slidebarcode": kind = .label
+                        default: kind = nil
+                        }
+                        if let kind, let rec = readFirstNonHierRecord(at: nonHierRecordIdx) {
+                            associated[kind] = rec
                         }
                     }
                     nonHierRecordIdx += 1
@@ -868,7 +1381,435 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             }
         }
 
-        return ParsedIndex(tileMaps: tileMaps, associated: associated)
+        let positionRecord: PositionBufferRecord?
+        if let vimRec = vimslidePosRecord {
+            positionRecord = PositionBufferRecord(record: vimRec, isCompressed: false)
+        } else if let stitchRec = stitchingPosRecord {
+            positionRecord = PositionBufferRecord(record: stitchRec, isCompressed: true)
+        } else {
+            positionRecord = nil
+        }
+
+        return ParsedIndex(tileMaps: tileMaps, associated: associated, positionRecord: positionRecord)
+    }
+
+    // MARK: - Slide Position Buffer & Sub-Tile Compositing Helpers
+
+    private static func loadCameraPositions(
+        record: PositionBufferRecord,
+        dataFilePool: DataFilePool,
+        floorCount: Int,
+        ceilCount: Int,
+        baseStep: Int
+    ) -> [CameraPosition]? {
+        guard record.record.fileNumber >= 0,
+              record.record.fileNumber < dataFilePool.count,
+              record.record.size > 0 else {
+            return nil
+        }
+        guard let raw = try? dataFilePool.read(
+            fileNumber: record.record.fileNumber,
+            offset: record.record.offset,
+            length: record.record.size
+        ) else {
+            return nil
+        }
+
+        let expectedFloorBytes = floorCount * 9
+        let expectedCeilBytes = ceilCount * 9
+        let payload: Data
+        let looksZlib = raw.count >= 2 && (raw[raw.startIndex] & 0x0F) == 8
+        if record.isCompressed || (raw.count != expectedFloorBytes && raw.count != expectedCeilBytes && looksZlib) {
+            guard let decompressed = try? ImageCodec.decompressZlib(raw, expectedBytes: max(expectedFloorBytes, expectedCeilBytes)) else {
+                return nil
+            }
+            payload = decompressed
+        } else {
+            payload = raw
+        }
+
+        guard payload.count >= 9, payload.count % 9 == 0 else { return nil }
+        let count = payload.count / 9
+        let slice = BinarySlice(data: payload, isLittleEndian: true)
+        var out: [CameraPosition] = []
+        out.reserveCapacity(count)
+        let step64 = Int64(max(1, baseStep))
+        for i in 0..<count {
+            let off = i * 9
+            let flag = payload[payload.startIndex + off]
+            guard let rx = try? slice.readInt32(at: off + 1),
+                  let ry = try? slice.readInt32(at: off + 5) else {
+                return nil
+            }
+            out.append(CameraPosition(
+                flag: flag,
+                pos0X: Int64(rx) * step64,
+                pos0Y: Int64(ry) * step64
+            ))
+        }
+        return out
+    }
+
+    private static func compositeSubtileBrightfieldRGBA8(
+        sub: PlacedSubtile,
+        rawW: Int, rawH: Int, srcRGBA: Data,
+        positionsPerImage: Int,
+        vOriginX: Int, vOriginY: Int,
+        vW: Int, validW: Int, validH: Int,
+        bestMargin: inout [Float],
+        outRGBA: inout Data
+    ) {
+        let ox0 = max(0, Int(floor(sub.dstX)) - vOriginX)
+        let ox1 = min(validW - 1, Int(ceil(sub.dstX + sub.width)) - vOriginX)
+        let oy0 = max(0, Int(floor(sub.dstY)) - vOriginY)
+        let oy1 = min(validH - 1, Int(ceil(sub.dstY + sub.height)) - vOriginY)
+        guard ox0 <= ox1, oy0 <= oy1, rawW > 0, rawH > 0 else { return }
+
+        let dstMaxX = sub.dstX + sub.width
+        let dstMaxY = sub.dstY + sub.height
+        let camMaxX = sub.camDstX + sub.camW
+        let camMaxY = sub.camDstY + sub.camH
+
+        let sLoX = max(0, min(rawW - 1, Int(ceil(sub.srcX - 1e-3))))
+        let sHiX = max(sLoX, min(rawW - 1, Int(floor(sub.srcX + sub.width - 1.0 + 1e-3))))
+        let sLoY = max(0, min(rawH - 1, Int(ceil(sub.srcY - 1e-3))))
+        let sHiY = max(sLoY, min(rawH - 1, Int(floor(sub.srcY + sub.height - 1.0 + 1e-3))))
+
+        let useNearest = positionsPerImage == 1
+            && abs(sub.dstX - sub.dstX.rounded()) < 1e-4
+            && abs(sub.dstY - sub.dstY.rounded()) < 1e-4
+            && abs(sub.srcX - sub.srcX.rounded()) < 1e-4
+            && abs(sub.srcY - sub.srcY.rounded()) < 1e-4
+
+        srcRGBA.withUnsafeBytes { sRaw in
+            outRGBA.withUnsafeMutableBytes { dRaw in
+                bestMargin.withUnsafeMutableBufferPointer { mBuf in
+                    guard let s = sRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                          let d = dRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                          let m = mBuf.baseAddress else { return }
+                    for oy in oy0...oy1 {
+                        let gy = Float(vOriginY + oy) + 0.5
+                        guard gy >= sub.dstY, gy < dstMaxY else { continue }
+                        let my = min(gy - sub.camDstY, camMaxY - gy)
+                        let sy = sub.srcY + (gy - sub.dstY)
+                        let rowBase = oy * vW
+
+                        if useNearest {
+                            let iy = min(sHiY, max(sLoY, Int(floor(sy))))
+                            let sRow = iy * rawW
+                            for ox in ox0...ox1 {
+                                let gx = Float(vOriginX + ox) + 0.5
+                                guard gx >= sub.dstX, gx < dstMaxX else { continue }
+                                let margin = min(min(gx - sub.camDstX, camMaxX - gx), my)
+                                let idx = rowBase + ox
+                                guard margin > m[idx] else { continue }
+                                m[idx] = margin
+                                let ix = min(sHiX, max(sLoX, Int(floor(sub.srcX + (gx - sub.dstX)))))
+                                let sIdx = (sRow + ix) * 4
+                                let dIdx = idx * 4
+                                d[dIdx] = s[sIdx]
+                                d[dIdx + 1] = s[sIdx + 1]
+                                d[dIdx + 2] = s[sIdx + 2]
+                                d[dIdx + 3] = 255
+                            }
+                        } else {
+                            let fy = min(Float(sHiY), max(Float(sLoY), sy - 0.5))
+                            let y0 = Int(floor(fy))
+                            let y1 = min(sHiY, y0 + 1)
+                            let ty = fy - Float(y0)
+                            let ity = 1.0 - ty
+                            let sRow0 = y0 * rawW
+                            let sRow1 = y1 * rawW
+                            for ox in ox0...ox1 {
+                                let gx = Float(vOriginX + ox) + 0.5
+                                guard gx >= sub.dstX, gx < dstMaxX else { continue }
+                                let margin = min(min(gx - sub.camDstX, camMaxX - gx), my)
+                                let idx = rowBase + ox
+                                guard margin > m[idx] else { continue }
+                                m[idx] = margin
+                                let fx = min(Float(sHiX), max(Float(sLoX), sub.srcX + (gx - sub.dstX) - 0.5))
+                                let x0 = Int(floor(fx))
+                                let x1 = min(sHiX, x0 + 1)
+                                let tx = fx - Float(x0)
+                                let itx = 1.0 - tx
+                                let w00 = itx * ity, w10 = tx * ity, w01 = itx * ty, w11 = tx * ty
+                                let i00 = (sRow0 + x0) * 4, i10 = (sRow0 + x1) * 4
+                                let i01 = (sRow1 + x0) * 4, i11 = (sRow1 + x1) * 4
+                                let r = Float(s[i00]) * w00 + Float(s[i10]) * w10 + Float(s[i01]) * w01 + Float(s[i11]) * w11
+                                let g = Float(s[i00 + 1]) * w00 + Float(s[i10 + 1]) * w10 + Float(s[i01 + 1]) * w01 + Float(s[i11 + 1]) * w11
+                                let b = Float(s[i00 + 2]) * w00 + Float(s[i10 + 2]) * w10 + Float(s[i01 + 2]) * w01 + Float(s[i11 + 2]) * w11
+                                let dIdx = idx * 4
+                                d[dIdx] = UInt8(clamping: Int(r + 0.5))
+                                d[dIdx + 1] = UInt8(clamping: Int(g + 0.5))
+                                d[dIdx + 2] = UInt8(clamping: Int(b + 0.5))
+                                d[dIdx + 3] = 255
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static func compositeSubtileFluorescence8(
+        sub: PlacedSubtile,
+        rawW: Int, rawH: Int, srcPlanes: [Data],
+        positionsPerImage: Int,
+        vOriginX: Int, vOriginY: Int,
+        vW: Int, validW: Int, validH: Int,
+        bestMargin: inout [Float],
+        outPlanes: inout [Data]
+    ) {
+        let ox0 = max(0, Int(floor(sub.dstX)) - vOriginX)
+        let ox1 = min(validW - 1, Int(ceil(sub.dstX + sub.width)) - vOriginX)
+        let oy0 = max(0, Int(floor(sub.dstY)) - vOriginY)
+        let oy1 = min(validH - 1, Int(ceil(sub.dstY + sub.height)) - vOriginY)
+        guard ox0 <= ox1, oy0 <= oy1, rawW > 0, rawH > 0 else { return }
+
+        let dstMaxX = sub.dstX + sub.width
+        let dstMaxY = sub.dstY + sub.height
+        let camMaxX = sub.camDstX + sub.camW
+        let camMaxY = sub.camDstY + sub.camH
+
+        let sLoX = max(0, min(rawW - 1, Int(ceil(sub.srcX - 1e-3))))
+        let sHiX = max(sLoX, min(rawW - 1, Int(floor(sub.srcX + sub.width - 1.0 + 1e-3))))
+        let sLoY = max(0, min(rawH - 1, Int(ceil(sub.srcY - 1e-3))))
+        let sHiY = max(sLoY, min(rawH - 1, Int(floor(sub.srcY + sub.height - 1.0 + 1e-3))))
+
+        let useNearest = positionsPerImage == 1
+            && abs(sub.dstX - sub.dstX.rounded()) < 1e-4
+            && abs(sub.dstY - sub.dstY.rounded()) < 1e-4
+            && abs(sub.srcX - sub.srcX.rounded()) < 1e-4
+            && abs(sub.srcY - sub.srcY.rounded()) < 1e-4
+
+        var outR = outPlanes[0]
+        var outG = outPlanes[1]
+        var outB = outPlanes[2]
+        srcPlanes[0].withUnsafeBytes { srRaw in
+            srcPlanes[1].withUnsafeBytes { sgRaw in
+                srcPlanes[2].withUnsafeBytes { sbRaw in
+                    outR.withUnsafeMutableBytes { drRaw in
+                        outG.withUnsafeMutableBytes { dgRaw in
+                            outB.withUnsafeMutableBytes { dbRaw in
+                                bestMargin.withUnsafeMutableBufferPointer { mBuf in
+                                    guard let sr = srRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                                          let sg = sgRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                                          let sb = sbRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                                          let dr = drRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                                          let dg = dgRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                                          let db = dbRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                                          let m = mBuf.baseAddress else { return }
+                                    for oy in oy0...oy1 {
+                                        let gy = Float(vOriginY + oy) + 0.5
+                                        guard gy >= sub.dstY, gy < dstMaxY else { continue }
+                                        let my = min(gy - sub.camDstY, camMaxY - gy)
+                                        let sy = sub.srcY + (gy - sub.dstY)
+                                        let rowBase = oy * vW
+
+                                        if useNearest {
+                                            let iy = min(sHiY, max(sLoY, Int(floor(sy))))
+                                            let sRow = iy * rawW
+                                            for ox in ox0...ox1 {
+                                                let gx = Float(vOriginX + ox) + 0.5
+                                                guard gx >= sub.dstX, gx < dstMaxX else { continue }
+                                                let margin = min(min(gx - sub.camDstX, camMaxX - gx), my)
+                                                let idx = rowBase + ox
+                                                guard margin > m[idx] else { continue }
+                                                m[idx] = margin
+                                                let ix = min(sHiX, max(sLoX, Int(floor(sub.srcX + (gx - sub.dstX)))))
+                                                let sIdx = sRow + ix
+                                                dr[idx] = sr[sIdx]
+                                                dg[idx] = sg[sIdx]
+                                                db[idx] = sb[sIdx]
+                                            }
+                                        } else {
+                                            let fy = min(Float(sHiY), max(Float(sLoY), sy - 0.5))
+                                            let y0 = Int(floor(fy))
+                                            let y1 = min(sHiY, y0 + 1)
+                                            let ty = fy - Float(y0)
+                                            let ity = 1.0 - ty
+                                            let sRow0 = y0 * rawW
+                                            let sRow1 = y1 * rawW
+                                            for ox in ox0...ox1 {
+                                                let gx = Float(vOriginX + ox) + 0.5
+                                                guard gx >= sub.dstX, gx < dstMaxX else { continue }
+                                                let margin = min(min(gx - sub.camDstX, camMaxX - gx), my)
+                                                let idx = rowBase + ox
+                                                guard margin > m[idx] else { continue }
+                                                m[idx] = margin
+                                                let fx = min(Float(sHiX), max(Float(sLoX), sub.srcX + (gx - sub.dstX) - 0.5))
+                                                let x0 = Int(floor(fx))
+                                                let x1 = min(sHiX, x0 + 1)
+                                                let tx = fx - Float(x0)
+                                                let itx = 1.0 - tx
+                                                let w00 = itx * ity, w10 = tx * ity, w01 = itx * ty, w11 = tx * ty
+                                                let i00 = sRow0 + x0, i10 = sRow0 + x1
+                                                let i01 = sRow1 + x0, i11 = sRow1 + x1
+                                                let r = Float(sr[i00]) * w00 + Float(sr[i10]) * w10 + Float(sr[i01]) * w01 + Float(sr[i11]) * w11
+                                                let g = Float(sg[i00]) * w00 + Float(sg[i10]) * w10 + Float(sg[i01]) * w01 + Float(sg[i11]) * w11
+                                                let b = Float(sb[i00]) * w00 + Float(sb[i10]) * w10 + Float(sb[i01]) * w01 + Float(sb[i11]) * w11
+                                                dr[idx] = UInt8(clamping: Int(r + 0.5))
+                                                dg[idx] = UInt8(clamping: Int(g + 0.5))
+                                                db[idx] = UInt8(clamping: Int(b + 0.5))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        outPlanes[0] = outR
+        outPlanes[1] = outG
+        outPlanes[2] = outB
+    }
+
+    private static func compositeSubtileFluorescence16(
+        sub: PlacedSubtile,
+        rawTile: DecodedTile,
+        positionsPerImage: Int,
+        vOriginX: Int, vOriginY: Int,
+        vW: Int, validW: Int, validH: Int,
+        bestMargin: inout [Float],
+        outPlanes: inout [Data]
+    ) {
+        let rawW = rawTile.width
+        let rawH = rawTile.height
+        let ox0 = max(0, Int(floor(sub.dstX)) - vOriginX)
+        let ox1 = min(validW - 1, Int(ceil(sub.dstX + sub.width)) - vOriginX)
+        let oy0 = max(0, Int(floor(sub.dstY)) - vOriginY)
+        let oy1 = min(validH - 1, Int(ceil(sub.dstY + sub.height)) - vOriginY)
+        guard ox0 <= ox1, oy0 <= oy1, rawW > 0, rawH > 0 else { return }
+
+        let dstMaxX = sub.dstX + sub.width
+        let dstMaxY = sub.dstY + sub.height
+        let camMaxX = sub.camDstX + sub.camW
+        let camMaxY = sub.camDstY + sub.camH
+
+        let sLoX = max(0, min(rawW - 1, Int(ceil(sub.srcX - 1e-3))))
+        let sHiX = max(sLoX, min(rawW - 1, Int(floor(sub.srcX + sub.width - 1.0 + 1e-3))))
+        let sLoY = max(0, min(rawH - 1, Int(ceil(sub.srcY - 1e-3))))
+        let sHiY = max(sLoY, min(rawH - 1, Int(floor(sub.srcY + sub.height - 1.0 + 1e-3))))
+
+        let useNearest = positionsPerImage == 1
+            && abs(sub.dstX - sub.dstX.rounded()) < 1e-4
+            && abs(sub.dstY - sub.dstY.rounded()) < 1e-4
+            && abs(sub.srcX - sub.srcX.rounded()) < 1e-4
+            && abs(sub.srcY - sub.srcY.rounded()) < 1e-4
+
+        let srcPlanes16: [Data]
+        switch rawTile {
+        case .planar16(_, _, let planes) where planes.count >= 3:
+            srcPlanes16 = planes
+        case .planar8(_, _, let planes8) where planes8.count >= 3:
+            srcPlanes16 = planes8.map { p8 in
+                var p16 = Data(count: p8.count * 2)
+                p8.withUnsafeBytes { sRaw in
+                    p16.withUnsafeMutableBytes { dRaw in
+                        guard let s = sRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                              let d = dRaw.baseAddress?.assumingMemoryBound(to: UInt16.self) else { return }
+                        for i in 0..<p8.count { d[i] = (UInt16(s[i]) * 257).littleEndian }
+                    }
+                }
+                return p16
+            }
+        default:
+            return
+        }
+
+        var outR = outPlanes[0]
+        var outG = outPlanes[1]
+        var outB = outPlanes[2]
+        srcPlanes16[0].withUnsafeBytes { srRaw in
+            srcPlanes16[1].withUnsafeBytes { sgRaw in
+                srcPlanes16[2].withUnsafeBytes { sbRaw in
+                    outR.withUnsafeMutableBytes { drRaw in
+                        outG.withUnsafeMutableBytes { dgRaw in
+                            outB.withUnsafeMutableBytes { dbRaw in
+                                bestMargin.withUnsafeMutableBufferPointer { mBuf in
+                                    guard let sr = srRaw.baseAddress?.assumingMemoryBound(to: UInt16.self),
+                                          let sg = sgRaw.baseAddress?.assumingMemoryBound(to: UInt16.self),
+                                          let sb = sbRaw.baseAddress?.assumingMemoryBound(to: UInt16.self),
+                                          let dr = drRaw.baseAddress?.assumingMemoryBound(to: UInt16.self),
+                                          let dg = dgRaw.baseAddress?.assumingMemoryBound(to: UInt16.self),
+                                          let db = dbRaw.baseAddress?.assumingMemoryBound(to: UInt16.self),
+                                          let m = mBuf.baseAddress else { return }
+                                    for oy in oy0...oy1 {
+                                        let gy = Float(vOriginY + oy) + 0.5
+                                        guard gy >= sub.dstY, gy < dstMaxY else { continue }
+                                        let my = min(gy - sub.camDstY, camMaxY - gy)
+                                        let sy = sub.srcY + (gy - sub.dstY)
+                                        let rowBase = oy * vW
+
+                                        if useNearest {
+                                            let iy = min(sHiY, max(sLoY, Int(floor(sy))))
+                                            let sRow = iy * rawW
+                                            for ox in ox0...ox1 {
+                                                let gx = Float(vOriginX + ox) + 0.5
+                                                guard gx >= sub.dstX, gx < dstMaxX else { continue }
+                                                let margin = min(min(gx - sub.camDstX, camMaxX - gx), my)
+                                                let idx = rowBase + ox
+                                                guard margin > m[idx] else { continue }
+                                                m[idx] = margin
+                                                let ix = min(sHiX, max(sLoX, Int(floor(sub.srcX + (gx - sub.dstX)))))
+                                                let sIdx = sRow + ix
+                                                dr[idx] = sr[sIdx]
+                                                dg[idx] = sg[sIdx]
+                                                db[idx] = sb[sIdx]
+                                            }
+                                        } else {
+                                            let fy = min(Float(sHiY), max(Float(sLoY), sy - 0.5))
+                                            let y0 = Int(floor(fy))
+                                            let y1 = min(sHiY, y0 + 1)
+                                            let ty = fy - Float(y0)
+                                            let ity = 1.0 - ty
+                                            let sRow0 = y0 * rawW
+                                            let sRow1 = y1 * rawW
+                                            for ox in ox0...ox1 {
+                                                let gx = Float(vOriginX + ox) + 0.5
+                                                guard gx >= sub.dstX, gx < dstMaxX else { continue }
+                                                let margin = min(min(gx - sub.camDstX, camMaxX - gx), my)
+                                                let idx = rowBase + ox
+                                                guard margin > m[idx] else { continue }
+                                                m[idx] = margin
+                                                let fx = min(Float(sHiX), max(Float(sLoX), sub.srcX + (gx - sub.dstX) - 0.5))
+                                                let x0 = Int(floor(fx))
+                                                let x1 = min(sHiX, x0 + 1)
+                                                let tx = fx - Float(x0)
+                                                let itx = 1.0 - tx
+                                                let w00 = itx * ity, w10 = tx * ity, w01 = itx * ty, w11 = tx * ty
+                                                let i00 = sRow0 + x0, i10 = sRow0 + x1
+                                                let i01 = sRow1 + x0, i11 = sRow1 + x1
+                                                let r = Float(UInt16(littleEndian: sr[i00])) * w00
+                                                    + Float(UInt16(littleEndian: sr[i10])) * w10
+                                                    + Float(UInt16(littleEndian: sr[i01])) * w01
+                                                    + Float(UInt16(littleEndian: sr[i11])) * w11
+                                                let g = Float(UInt16(littleEndian: sg[i00])) * w00
+                                                    + Float(UInt16(littleEndian: sg[i10])) * w10
+                                                    + Float(UInt16(littleEndian: sg[i01])) * w01
+                                                    + Float(UInt16(littleEndian: sg[i11])) * w11
+                                                let b = Float(UInt16(littleEndian: sb[i00])) * w00
+                                                    + Float(UInt16(littleEndian: sb[i10])) * w10
+                                                    + Float(UInt16(littleEndian: sb[i01])) * w01
+                                                    + Float(UInt16(littleEndian: sb[i11])) * w11
+                                                dr[idx] = UInt16(clamping: Int(r + 0.5)).littleEndian
+                                                dg[idx] = UInt16(clamping: Int(g + 0.5)).littleEndian
+                                                db[idx] = UInt16(clamping: Int(b + 0.5)).littleEndian
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        outPlanes[0] = outR
+        outPlanes[1] = outG
+        outPlanes[2] = outB
     }
 
     // MARK: - Helpers
@@ -907,6 +1848,27 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                       let d = dRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
                 for y in 0..<copyH {
                     memcpy(d.advanced(by: y * dstW), s.advanced(by: y * srcW), copyW)
+                }
+            }
+        }
+        return out
+    }
+
+    private static func padOrCropGray16(_ src: Data, srcW: Int, srcH: Int, dstW: Int, dstH: Int, fill: UInt16) -> Data {
+        var out = Data(count: dstW * dstH * 2)
+        let copyBytes = min(srcW, dstW) * 2
+        let copyH = min(srcH, dstH)
+        src.withUnsafeBytes { sRaw in
+            out.withUnsafeMutableBytes { dRaw in
+                guard let s = sRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                      let d = dRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                if fill != 0 {
+                    let d16 = dRaw.baseAddress!.assumingMemoryBound(to: UInt16.self)
+                    let le = fill.littleEndian
+                    for i in 0..<(dstW * dstH) { d16[i] = le }
+                }
+                for y in 0..<copyH {
+                    memcpy(d.advanced(by: y * dstW * 2), s.advanced(by: y * srcW * 2), copyBytes)
                 }
             }
         }

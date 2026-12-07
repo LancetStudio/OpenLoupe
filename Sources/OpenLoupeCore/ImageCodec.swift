@@ -143,6 +143,97 @@ public enum ImageCodec {
         return (w, h, [rPlane, gPlane, bPlane])
     }
 
+    /// Decodes a JPEG, PNG, BMP, or JPEG 2000 fluorescence tile into 3 independent planar channels
+    /// (preserving 16-bit precision for >8-bit PNG tiles as `.planar16`, and 8-bit as `.planar8`).
+    public static func decodeToPlanarFluorescence(_ data: Data) throws -> DecodedTile {
+        let normalized = patchUnmarkedRawFluorescenceJPEG(data)
+        let decodeInput = (normalized.count >= 4 && normalized[normalized.startIndex] == 0xFF && normalized[normalized.startIndex + 1] == 0x4F)
+            ? wrapRawJ2KInJP2(normalized, isYCbCr: false)
+            : normalized
+        guard let cgImage = decodeCGImage(decodeInput) else {
+            throw SlideError.decodingFailure("ImageIO could not decode fluorescence tile (\(data.count) bytes)")
+        }
+
+        let w = cgImage.width
+        let h = cgImage.height
+        guard w > 0, h > 0 else {
+            throw SlideError.decodingFailure("Zero-sized decoded fluorescence tile")
+        }
+
+        if cgImage.bitsPerComponent > 8 {
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            var rgba16 = Data(count: w * h * 8)
+            let ok = rgba16.withUnsafeMutableBytes { ptr -> Bool in
+                guard let base = ptr.baseAddress else { return false }
+                let bitmapInfo = CGBitmapInfo.byteOrder16Little.rawValue | CGImageAlphaInfo.noneSkipLast.rawValue
+                guard let ctx = CGContext(
+                    data: base,
+                    width: w,
+                    height: h,
+                    bitsPerComponent: 16,
+                    bytesPerRow: w * 8,
+                    space: colorSpace,
+                    bitmapInfo: bitmapInfo
+                ) else { return false }
+                ctx.interpolationQuality = .none
+                ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+                return true
+            }
+            guard ok else {
+                throw SlideError.decodingFailure("Failed to extract 16-bit RGB planes from fluorescence tile")
+            }
+
+            let count = w * h
+            var rPlane = Data(count: count * 2)
+            var gPlane = Data(count: count * 2)
+            var bPlane = Data(count: count * 2)
+            rgba16.withUnsafeBytes { src in
+                rPlane.withUnsafeMutableBytes { rDst in
+                    gPlane.withUnsafeMutableBytes { gDst in
+                        bPlane.withUnsafeMutableBytes { bDst in
+                            guard let s = src.baseAddress?.assumingMemoryBound(to: UInt16.self),
+                                  let r = rDst.baseAddress?.assumingMemoryBound(to: UInt16.self),
+                                  let g = gDst.baseAddress?.assumingMemoryBound(to: UInt16.self),
+                                  let b = bDst.baseAddress?.assumingMemoryBound(to: UInt16.self) else { return }
+                            for i in 0..<count {
+                                let idx = i * 4
+                                r[i] = s[idx]
+                                g[i] = s[idx + 1]
+                                b[i] = s[idx + 2]
+                            }
+                        }
+                    }
+                }
+            }
+            return .planar16(width: w, height: h, planes: [rPlane, gPlane, bPlane])
+        }
+
+        let (ew, eh, rgba) = try extractRGBA8(from: cgImage)
+        let count = ew * eh
+        var rPlane = Data(count: count)
+        var gPlane = Data(count: count)
+        var bPlane = Data(count: count)
+        rgba.withUnsafeBytes { src in
+            rPlane.withUnsafeMutableBytes { rDst in
+                gPlane.withUnsafeMutableBytes { gDst in
+                    bPlane.withUnsafeMutableBytes { bDst in
+                        guard let s = src.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                              let r = rDst.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                              let g = gDst.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                              let b = bDst.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                        for i in 0..<count {
+                            let idx = i * 4
+                            r[i] = s[idx]
+                            g[i] = s[idx + 1]
+                            b[i] = s[idx + 2]
+                        }
+                    }
+                }
+            }
+        }
+        return .planar8(width: ew, height: eh, planes: [rPlane, gPlane, bPlane])
+    }
+
     /// Detects 3-channel 4:4:4 raw-plane fluorescence JPEGs (such as 3DHISTECH MRXS tiles encoded by
     /// Intel JPEG Library with `sf=11` and shared `qt` across all 3 components, yet carrying a `JFIF`
     /// APP0 tag and no Adobe APP14 tag). Strips `APP0` and injects Adobe `APP14 (colorTransform = 0)`
