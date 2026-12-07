@@ -20,48 +20,72 @@ struct ExportSnapshotSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: OpenLoupeDesign.sectionSpacing) {
             Text("Export Current View")
-                .font(.title3.weight(.semibold))
+                .font(OpenLoupeDesign.workspaceTitleFont)
 
-            Form {
-                Picker("Resolution", selection: $scaleMultiplier) {
-                    Text(String(format: NSLocalizedString("1× Viewport (%@)", comment: ""), outputPixelSize(1.0))).tag(1.0)
-                    Text(String(format: NSLocalizedString("2× High-DPI (%@)", comment: ""), outputPixelSize(2.0))).tag(2.0)
-                    Text(String(format: NSLocalizedString("4× Publication (%@)", comment: ""), outputPixelSize(4.0))).tag(4.0)
-                }
-
-                Picker("File Format", selection: $exportFormat) {
-                    ForEach(ExportFormat.allCases) { fmt in
-                        Text(LocalizedStringKey(fmt.rawValue)).tag(fmt)
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Resolution")
+                        .font(OpenLoupeDesign.rowDetailFont)
+                        .foregroundStyle(.secondary)
+                    Picker("Resolution", selection: $scaleMultiplier) {
+                        Text(String(format: NSLocalizedString("1× Viewport (%@)", comment: ""), outputPixelSize(1.0))).tag(1.0)
+                        Text(String(format: NSLocalizedString("2× High-DPI (%@)", comment: ""), outputPixelSize(2.0))).tag(2.0)
+                        Text(String(format: NSLocalizedString("4× Publication (%@)", comment: ""), outputPixelSize(4.0))).tag(4.0)
                     }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
                 }
 
-                Toggle("Include Calibrated Scale Bar", isOn: $includeScaleBar)
-                    .disabled(controller.metadata?.micronsPerPixelX == nil)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("File Format")
+                        .font(OpenLoupeDesign.rowDetailFont)
+                        .foregroundStyle(.secondary)
+                    CapsuleSegmentedControl(
+                        options: [
+                            (.png, "PNG (Lossless)"),
+                            (.tiff, "TIFF (Lossless)")
+                        ],
+                        selection: $exportFormat
+                    )
+                }
+
+                HStack {
+                    Text("Include Calibrated Scale Bar")
+                        .font(OpenLoupeDesign.rowTitleFont)
+                    Spacer()
+                    Toggle("", isOn: $includeScaleBar)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .tint(OpenLoupeDesign.enabledSwitchTint)
+                        .disabled(controller.metadata?.micronsPerPixelX == nil)
+                }
             }
-            .formStyle(.grouped)
+            .workspaceSectionCard()
 
             if let exportError {
                 Text(exportError)
-                    .font(.caption)
+                    .font(OpenLoupeDesign.rowDetailFont)
                     .foregroundStyle(.red)
             }
 
-            HStack {
-                Spacer()
+            HStack(spacing: 10) {
                 Button("Cancel") { dismiss() }
+                    .buttonStyle(SoftCapsuleButtonStyle(height: 38))
                     .keyboardShortcut(.cancelAction)
+
                 Button(isExporting ? "Rendering…" : "Export…") {
                     performExport()
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(ProminentCapsuleButtonStyle(height: 38))
                 .keyboardShortcut(.defaultAction)
                 .disabled(isExporting)
             }
         }
-        .padding(20)
-        .frame(width: 420)
+        .padding(OpenLoupeDesign.sheetContentInset)
+        .frame(width: 440)
+        .background(.background)
     }
 
     private func outputPixelSize(_ factor: Double) -> String {

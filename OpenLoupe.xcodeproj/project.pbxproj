@@ -26,6 +26,7 @@
 		010101010101010100001025 /* libz.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = 010101010101010100001024 /* libz.tbd */; };
 		010101010101010100001026 /* libz.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = 010101010101010100001024 /* libz.tbd */; };
 		010101010101010100009004 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = 010101010101010100009003 /* Localizable.strings */; };
+		010101010101010100009011 /* OpenLoupeDesign.swift */ = {isa = PBXBuildFile; fileRef = 010101010101010100009010 /* OpenLoupeDesign.swift */; };
 /* End PBXBuildFile section */
 /* Begin PBXContainerItemProxy section */
 		010101010101010100001038 /* PBXContainerItemProxy */ = {
@@ -61,6 +62,7 @@
 		010101010101010100001028 /* OpenLoupe.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = OpenLoupe.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		010101010101010100009001 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = "Sources/OpenLoupeApp/Resources/en.lproj/Localizable.strings"; sourceTree = SOURCE_ROOT; };
 		010101010101010100009002 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "Sources/OpenLoupeApp/Resources/zh-Hans.lproj/Localizable.strings"; sourceTree = SOURCE_ROOT; };
+		010101010101010100009010 /* OpenLoupeDesign.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "OpenLoupeDesign.swift"; path = "Sources/OpenLoupeApp/Design/OpenLoupeDesign.swift"; sourceTree = SOURCE_ROOT; };
 /* End PBXFileReference section */
 /* Begin PBXFrameworksBuildPhase section */
 		010101010101010100001034 /* Frameworks */ = {
@@ -112,6 +114,7 @@
 			isa = PBXGroup;
 			children = (
 				010101010101010100001011 /* OpenLoupeApp.swift */,
+				010101010101010100009010 /* OpenLoupeDesign.swift */,
 				010101010101010100001013 /* SlideDocumentController.swift */,
 				010101010101010100001015 /* SlideMetalCanvasView.swift */,
 				010101010101010100001017 /* ContentView.swift */,
@@ -241,6 +244,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				010101010101010100001012 /* OpenLoupeApp.swift */,
+				010101010101010100009011 /* OpenLoupeDesign.swift */,
 				010101010101010100001014 /* SlideDocumentController.swift */,
 				010101010101010100001016 /* SlideMetalCanvasView.swift */,
 				010101010101010100001018 /* ContentView.swift */,

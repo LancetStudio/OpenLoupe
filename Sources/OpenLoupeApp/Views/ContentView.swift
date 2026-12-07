@@ -20,14 +20,17 @@ struct ContentView: View {
             }
 
             if isDropTargeted {
-                RoundedRectangle(cornerRadius: 14)
-                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 3, dash: [10, 6]))
-                    .background(Color.accentColor.opacity(0.08))
-                    .padding(12)
+                RoundedRectangle(cornerRadius: OpenLoupeDesign.workspaceCardCornerRadius, style: .continuous)
+                    .strokeBorder(OpenLoupeDesign.primaryTint, style: StrokeStyle(lineWidth: 2.5, dash: [8, 6]))
+                    .background(
+                        RoundedRectangle(cornerRadius: OpenLoupeDesign.workspaceCardCornerRadius, style: .continuous)
+                            .fill(OpenLoupeDesign.primaryTint.opacity(0.06))
+                    )
+                    .padding(16)
                     .allowsHitTesting(false)
             }
         }
-        .frame(minWidth: 880, minHeight: 580)
+        .frame(minWidth: 900, minHeight: 600)
         .navigationTitle(controller.metadata?.title ?? "OpenLoupe")
         .navigationSubtitle(subtitleText)
         .toolbar {
@@ -53,7 +56,7 @@ struct ContentView: View {
         guard let meta = controller.metadata else { return "" }
         var parts = [meta.format.shortLabel]
         if meta.colorMode == .fluorescenceMultiChannel {
-            parts.append("\(meta.channels.count) ch IF")
+            parts.append("\(meta.channels.count) ch")
         } else {
             parts.append("RGB")
         }
@@ -78,7 +81,6 @@ struct ContentView: View {
             }
 
             if controller.showInspector {
-                Divider()
                 InspectorSidebarView(controller: controller)
                     .transition(.move(edge: .trailing))
             }
@@ -88,25 +90,26 @@ struct ContentView: View {
 
     private var hudOverlays: some View {
         VStack {
-            Spacer()
-            HStack(alignment: .bottom, spacing: 14) {
-                // Bottom-left: Calibrated Scale Bar
-                if let bar = controller.currentScaleBar {
-                    ScaleBarHUDView(
-                        widthPoints: bar.pixels,
-                        label: bar.label,
-                        isDarkSlide: controller.metadata?.colorMode == .fluorescenceMultiChannel
+            // Top-left floating status & calibrated scale card
+            HStack(alignment: .top) {
+                if let meta = controller.metadata {
+                    TopSlideStatusHUD(
+                        formatLabel: meta.format.shortLabel,
+                        dimensionsText: "\(meta.baseWidth.formatted()) × \(meta.baseHeight.formatted())",
+                        scaleBar: controller.currentScaleBar
                     )
                 }
+                Spacer()
+            }
+
+            Spacer()
+
+            // Bottom floating glass capsule bar + bottom-right minimap card
+            HStack(alignment: .bottom, spacing: 14) {
+                bottomControlCapsule
 
                 Spacer()
 
-                // Bottom-center: Zoom & Magnification Controls
-                zoomPill
-
-                Spacer()
-
-                // Bottom-right: Interactive Minimap Navigator
                 if controller.showMinimap, let meta = controller.metadata {
                     MinimapNavigatorView(
                         overviewImage: controller.overviewImage,
@@ -119,171 +122,207 @@ struct ContentView: View {
                     )
                 }
             }
-            .padding(16)
         }
-        .allowsHitTesting(true)
+        .padding(OpenLoupeDesign.pageContentInset)
     }
 
-    private var zoomPill: some View {
+    private var bottomControlCapsule: some View {
         HStack(spacing: 6) {
             Button {
                 controller.zoom(by: 0.65)
             } label: {
                 Image(systemName: "minus")
-                    .frame(width: 22, height: 22)
+                    .font(.system(size: 13, weight: .medium))
+                    .frame(width: 28, height: 28)
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .help("Zoom Out (⌘-)")
-
-            Divider().frame(height: 14)
 
             Button {
                 controller.fitToWindow()
             } label: {
                 Text(zoomLabelText)
-                    .font(.caption.monospacedDigit().weight(.medium))
-                    .frame(minWidth: 52)
+                    .font(.subheadline.monospacedDigit().weight(.medium))
+                    .frame(minWidth: 56, minHeight: 28)
+                    .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .help("Fit Slide to Window (⌘0)")
-
-            Divider().frame(height: 14)
 
             Button {
                 controller.zoom(by: 1.54)
             } label: {
                 Image(systemName: "plus")
-                    .frame(width: 22, height: 22)
+                    .font(.system(size: 13, weight: .medium))
+                    .frame(width: 28, height: 28)
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .help("Zoom In (⌘+)")
+
+            Divider()
+                .frame(height: 16)
+                .padding(.horizontal, 2)
+
+            Button {
+                controller.fitToWindow()
+            } label: {
+                Text("Fit")
+                    .font(.footnote.weight(.medium))
+                    .padding(.horizontal, 8)
+                    .frame(height: 28)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("Fit to Window (⌘0)")
+
+            Button {
+                controller.zoomTo1To1()
+            } label: {
+                Text("1:1")
+                    .font(.footnote.monospacedDigit().weight(.medium))
+                    .padding(.horizontal, 8)
+                    .frame(height: 28)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("Actual Pixels 1:1 (⌘1)")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().stroke(Color.primary.opacity(0.14), lineWidth: 0.75))
-        .shadow(color: .black.opacity(0.18), radius: 8, y: 2)
+        .floatingGlassCapsule(interactive: true)
     }
 
     private var zoomLabelText: String {
         if let mag = controller.currentEffectiveMagnification {
-            if mag >= 10 {
-                return String(format: "%.1f×", mag)
-            } else {
-                return String(format: "%.2f×", mag)
-            }
+            return mag >= 10 ? String(format: "%.1f×", mag) : String(format: "%.2f×", mag)
         }
         return "\(Int((controller.viewport.scale * 100).rounded()))%"
     }
 
-    // MARK: - Welcome Drop View
+    // MARK: - Welcome Workspace
 
     private var welcomeDropView: some View {
-        VStack(spacing: 22) {
-            Spacer()
+        ScrollView {
+            VStack(spacing: OpenLoupeDesign.sectionSpacing) {
+                // Hero Action Card
+                VStack(spacing: 18) {
+                    Image(nsImage: NSApp.applicationIconImage)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 84, height: 84)
+                        .clipShape(RoundedRectangle(cornerRadius: 19, style: .continuous))
+                        .shadow(color: .black.opacity(0.08), radius: 8, y: 2)
 
-            VStack(spacing: 12) {
-                Image(nsImage: NSApp.applicationIconImage)
-                    .resizable()
-                    .interpolation(.high)
-                    .frame(width: 92, height: 92)
-
-                Text("OpenLoupe")
-                    .font(.system(size: 28, weight: .semibold, design: .rounded))
-
-                Text("Drop a whole-slide image or MRXS folder here to inspect")
-                    .font(.body)
-                    .foregroundStyle(.secondary)
-
-                HStack(spacing: 8) {
-                    ForEach([".mrxs", ".svs", ".ndpi", ".ome.tif", ".tif"], id: \.self) { fmt in
-                        Text(fmt)
-                            .font(.caption.monospaced().weight(.medium))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color.primary.opacity(0.06), in: Capsule())
-                    }
-                }
-                .padding(.top, 2)
-            }
-
-            HStack(spacing: 12) {
-                Button {
-                    controller.openPanelForFile()
-                } label: {
-                    Label("Open Slide…", systemImage: "doc.badge.plus")
-                        .frame(minWidth: 132)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-
-                Button {
-                    controller.openPanelForFolder()
-                } label: {
-                    Label("Open MRXS Folder…", systemImage: "folder")
-                        .frame(minWidth: 152)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.large)
-            }
-
-            if !controller.recentSlides.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("Recent Slides")
-                            .font(.caption.weight(.semibold))
+                    VStack(spacing: 6) {
+                        Text("OpenLoupe")
+                            .font(OpenLoupeDesign.workspaceTitleFont)
+                        Text("Drop a whole-slide image or MRXS folder here to inspect")
+                            .font(OpenLoupeDesign.rowDetailFont)
                             .foregroundStyle(.secondary)
-                        Spacer()
-                        Button("Clear") {
-                            controller.clearRecentSlides()
-                        }
-                        .buttonStyle(.plain)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
                     }
 
-                    VStack(spacing: 4) {
-                        ForEach(controller.recentSlides.prefix(5)) { entry in
-                            Button {
-                                controller.openRecentSlide(entry)
-                            } label: {
-                                HStack(spacing: 10) {
-                                    Text(entry.formatLabel)
-                                        .font(.caption2.monospaced().weight(.semibold))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
-                                        .foregroundStyle(Color.accentColor)
-                                    Text(entry.title)
-                                        .font(.subheadline)
-                                        .lineLimit(1)
-                                    Spacer()
-                                    Image(systemName: "chevron.right")
-                                        .font(.caption2)
-                                        .foregroundStyle(.tertiary)
-                                }
+                    HStack(spacing: 10) {
+                        Button {
+                            controller.openPanelForFile()
+                        } label: {
+                            Label("Open Slide…", systemImage: "doc.badge.plus")
+                        }
+                        .buttonStyle(ProminentCapsuleButtonStyle(height: 40))
+
+                        Button {
+                            controller.openPanelForFolder()
+                        } label: {
+                            Label("Open MRXS Folder…", systemImage: "folder")
+                        }
+                        .buttonStyle(SoftCapsuleButtonStyle(height: 40))
+                    }
+                    .frame(maxWidth: 420)
+
+                    HStack(spacing: 6) {
+                        ForEach([".mrxs", ".svs", ".ndpi", ".ome.tif", ".tif"], id: \.self) { fmt in
+                            Text(fmt)
+                                .font(.caption.monospaced().weight(.medium))
+                                .foregroundStyle(.secondary)
                                 .padding(.horizontal, 10)
-                                .padding(.vertical, 7)
-                                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+                                .padding(.vertical, 4)
+                                .background(Capsule().fill(Color.primary.opacity(0.055)))
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .workspaceSectionCard(padding: 24)
+
+                // Recent Slides Card
+                if !controller.recentSlides.isEmpty {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            Text("Recent Slides")
+                                .font(OpenLoupeDesign.sectionTitleFont)
+                            Spacer()
+                            Button("Clear") {
+                                controller.clearRecentSlides()
                             }
                             .buttonStyle(.plain)
+                            .font(OpenLoupeDesign.rowDetailFont)
+                            .foregroundStyle(OpenLoupeDesign.primaryTint)
+                        }
+
+                        VStack(spacing: 6) {
+                            ForEach(controller.recentSlides.prefix(5)) { entry in
+                                Button {
+                                    controller.openRecentSlide(entry)
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Text(entry.formatLabel)
+                                            .font(.caption2.monospaced().weight(.semibold))
+                                            .foregroundStyle(OpenLoupeDesign.primaryTint)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(Capsule().fill(OpenLoupeDesign.primaryTint.opacity(0.12)))
+
+                                        Text(entry.title)
+                                            .font(OpenLoupeDesign.rowTitleFont)
+                                            .lineLimit(1)
+
+                                        Spacer()
+
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 9)
+                                    .background(
+                                        RoundedRectangle(
+                                            cornerRadius: OpenLoupeDesign.rowHighlightCornerRadius,
+                                            style: .continuous
+                                        )
+                                        .fill(Color.primary.opacity(0.04))
+                                    )
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
                     }
+                    .workspaceSectionCard()
                 }
-                .frame(maxWidth: 460)
-                .padding(.top, 6)
+
+                Text("Open-source MIT microscopy viewer · Research & educational use only — not for clinical diagnosis.")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .multilineTextAlignment(.center)
+                    .padding(.top, 4)
             }
-
-            Spacer()
-
-            Text("Open-source MIT microscopy viewer · Research & educational use only — not for clinical diagnosis.")
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
-                .padding(.bottom, 16)
+            .frame(maxWidth: OpenLoupeDesign.formMaxWidth)
+            .padding(28)
+            .frame(maxWidth: .infinity)
         }
-        .padding(28)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(.background)
     }
 
     private var loadingOverlay: some View {
@@ -291,11 +330,10 @@ struct ContentView: View {
             ProgressView()
                 .controlSize(.regular)
             Text("Opening slide…")
-                .font(.callout.weight(.medium))
+                .font(.subheadline.weight(.medium))
         }
         .padding(22)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
-        .shadow(color: .black.opacity(0.2), radius: 14)
+        .floatingGlassCard(cornerRadius: OpenLoupeDesign.floatingCardCornerRadius)
     }
 
     // MARK: - Toolbar
@@ -313,20 +351,6 @@ struct ContentView: View {
 
         if controller.metadata != nil {
             ToolbarItemGroup(placement: .primaryAction) {
-                Button {
-                    controller.fitToWindow()
-                } label: {
-                    Label("Fit", systemImage: "arrow.up.left.and.arrow.down.right")
-                }
-                .help("Fit to Window (⌘0)")
-
-                Button {
-                    controller.zoomTo1To1()
-                } label: {
-                    Label("1:1", systemImage: "1.magnifyingglass")
-                }
-                .help("Actual Pixels 1:1 (⌘1)")
-
                 Button {
                     controller.showMinimap.toggle()
                 } label: {
@@ -375,32 +399,41 @@ struct ContentView: View {
     }
 }
 
-// MARK: - Scale Bar HUD
+// MARK: - Top-Left Floating Status & Calibrated Scale Card
 
-private struct ScaleBarHUDView: View {
-    let widthPoints: Double
-    let label: String
-    let isDarkSlide: Bool
+private struct TopSlideStatusHUD: View {
+    let formatLabel: String
+    let dimensionsText: String
+    let scaleBar: (pixels: Double, label: String)?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(label)
-                .font(.caption.monospacedDigit().weight(.semibold))
-                .foregroundStyle(.primary)
-            Rectangle()
-                .fill(.primary)
-                .frame(width: min(max(widthPoints, 28), 260), height: 3)
-                .clipShape(Capsule())
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text(formatLabel)
+                    .font(.caption.monospaced().weight(.semibold))
+                    .foregroundStyle(OpenLoupeDesign.primaryTint)
+                Text(dimensionsText)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            if let scaleBar {
+                HStack(spacing: 8) {
+                    Capsule()
+                        .fill(Color.primary)
+                        .frame(width: min(max(scaleBar.pixels, 28), 220), height: 3.5)
+                    Text(scaleBar.label)
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                }
+            }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.14), lineWidth: 0.75))
-        .shadow(color: .black.opacity(0.18), radius: 8, y: 2)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .floatingGlassCard(cornerRadius: 16)
     }
 }
 
-// MARK: - Interactive Minimap Navigator
+// MARK: - Interactive Minimap Navigator Card
 
 private struct MinimapNavigatorView: View {
     let overviewImage: CGImage?
@@ -409,7 +442,7 @@ private struct MinimapNavigatorView: View {
     let visibleRect: CGRect
     let onJump: (CGPoint) -> Void
 
-    private let maxBoxWidth: CGFloat = 172
+    private let maxBoxWidth: CGFloat = 176
     private let maxBoxHeight: CGFloat = 128
 
     private var mapSize: CGSize {
@@ -431,20 +464,22 @@ private struct MinimapNavigatorView: View {
                     .frame(width: size.width, height: size.height)
             } else {
                 Rectangle()
-                    .fill(Color.black.opacity(0.35))
+                    .fill(Color.primary.opacity(0.08))
                     .frame(width: size.width, height: size.height)
                     .overlay(ProgressView().controlSize(.small))
             }
 
-            // Viewport indicator rectangle
             let rx = CGFloat(visibleRect.minX / Double(max(1, slideWidth))) * size.width
             let ry = CGFloat(visibleRect.minY / Double(max(1, slideHeight))) * size.height
             let rw = max(8, CGFloat(visibleRect.width / Double(max(1, slideWidth))) * size.width)
             let rh = max(8, CGFloat(visibleRect.height / Double(max(1, slideHeight))) * size.height)
 
-            Rectangle()
-                .stroke(Color.accentColor, lineWidth: 1.75)
-                .background(Color.accentColor.opacity(0.12))
+            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                .stroke(OpenLoupeDesign.primaryTint, lineWidth: 2)
+                .background(
+                    RoundedRectangle(cornerRadius: 3, style: .continuous)
+                        .fill(OpenLoupeDesign.primaryTint.opacity(0.14))
+                )
                 .frame(width: min(rw, size.width), height: min(rh, size.height))
                 .offset(
                     x: min(max(rx, 0), max(0, size.width - min(rw, size.width))),
@@ -452,16 +487,14 @@ private struct MinimapNavigatorView: View {
                 )
         }
         .frame(width: size.width, height: size.height)
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-        .padding(5)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 11))
-        .overlay(RoundedRectangle(cornerRadius: 11).stroke(Color.primary.opacity(0.16), lineWidth: 0.75))
-        .shadow(color: .black.opacity(0.22), radius: 10, y: 3)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(7)
+        .floatingGlassCard(cornerRadius: 18)
         .gesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { value in
-                    let nx = min(max((value.location.x - 5) / size.width, 0), 1)
-                    let ny = min(max((value.location.y - 5) / size.height, 0), 1)
+                    let nx = min(max((value.location.x - 7) / size.width, 0), 1)
+                    let ny = min(max((value.location.y - 7) / size.height, 0), 1)
                     onJump(CGPoint(x: nx, y: ny))
                 }
         )

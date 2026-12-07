@@ -8,177 +8,174 @@ struct InspectorSidebarView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("", selection: $controller.inspectorTab) {
-                Text("Channels").tag(SlideDocumentController.InspectorTab.channels)
-                Text("Slide Info").tag(SlideDocumentController.InspectorTab.info)
-            }
-            .pickerStyle(.segmented)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
+            CapsuleSegmentedControl(
+                options: [
+                    (.channels, "Channels"),
+                    (.info, "Slide Info")
+                ],
+                selection: $controller.inspectorTab
+            )
+            .padding(.horizontal, OpenLoupeDesign.pageContentInset)
+            .padding(.top, 14)
+            .padding(.bottom, 10)
 
-            Divider()
-
-            switch controller.inspectorTab {
-            case .channels:
-                channelsTab
-            case .info:
-                infoTab
+            ScrollView {
+                VStack(alignment: .leading, spacing: OpenLoupeDesign.sectionSpacing) {
+                    switch controller.inspectorTab {
+                    case .channels:
+                        channelsTab
+                    case .info:
+                        infoTab
+                    }
+                }
+                .padding(.horizontal, OpenLoupeDesign.pageContentInset)
+                .padding(.bottom, OpenLoupeDesign.pageContentInset)
             }
         }
-        .frame(width: 296)
-        .background(.regularMaterial)
+        .frame(width: 316)
+        .background(.background)
     }
 
     // MARK: - Channels Tab
 
+    @ViewBuilder
     private var channelsTab: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                if let meta = controller.metadata {
-                    if meta.colorMode == .fluorescenceMultiChannel {
-                        HStack(spacing: 8) {
-                            Button {
-                                controller.applyAutoContrast()
-                            } label: {
-                                Label(
-                                    controller.isComputingAutoContrast ? "Analyzing…" : "Auto",
-                                    systemImage: "wand.and.stars"
-                                )
-                                .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(controller.isComputingAutoContrast)
+        if let meta = controller.metadata {
+            if meta.colorMode == .fluorescenceMultiChannel {
+                // Quick Actions Card
+                VStack(spacing: 10) {
+                    Button {
+                        controller.applyAutoContrast()
+                    } label: {
+                        Label(
+                            controller.isComputingAutoContrast ? "Analyzing…" : "Auto",
+                            systemImage: "wand.and.stars"
+                        )
+                    }
+                    .buttonStyle(ProminentCapsuleButtonStyle(height: 36))
+                    .disabled(controller.isComputingAutoContrast)
 
-                            Button {
-                                controller.showAllChannels()
-                            } label: {
-                                Text("All On")
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
+                    HStack(spacing: 8) {
+                        Button("All On") {
+                            controller.showAllChannels()
+                        }
+                        .buttonStyle(SoftCapsuleButtonStyle(height: 32))
 
-                            Button {
-                                controller.resetAllChannels()
-                            } label: {
-                                Text("Reset")
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
+                        Button("Reset") {
+                            controller.resetAllChannels()
                         }
-
-                        ForEach($controller.channelSettings) { $setting in
-                            let channelMeta = meta.channels.first(where: { $0.id == setting.id })
-                            ChannelControlCard(
-                                setting: $setting,
-                                channelMeta: channelMeta,
-                                onToggle: { controller.toggleChannelVisibility(id: setting.id) },
-                                onSolo: { controller.soloChannel(id: setting.id) },
-                                onChange: { controller.requestRender() }
-                            )
-                        }
-                    } else {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Label("Brightfield RGB Slide", systemImage: "sun.max")
-                                .font(.headline)
-                            Text("This slide is stored as brightfield RGB imagery (e.g., H&E or chromogenic IHC). Per-channel fluorescence controls appear automatically for multiplex fluorescence slides.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+                        .buttonStyle(SoftCapsuleButtonStyle(height: 32))
                     }
                 }
+                .workspaceSectionCard(padding: 14)
+
+                // Individual Fluorescence Channel Cards
+                ForEach($controller.channelSettings) { $setting in
+                    let channelMeta = meta.channels.first(where: { $0.id == setting.id })
+                    ChannelControlCard(
+                        setting: $setting,
+                        channelMeta: channelMeta,
+                        onToggle: { controller.toggleChannelVisibility(id: setting.id) },
+                        onSolo: { controller.soloChannel(id: setting.id) },
+                        onChange: { controller.requestRender() }
+                    )
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("Brightfield RGB Slide", systemImage: "sun.max")
+                        .font(OpenLoupeDesign.sectionTitleFont)
+                    Text("This slide is stored as brightfield RGB imagery (e.g., H&E or chromogenic IHC). Per-channel fluorescence controls appear automatically for multiplex fluorescence slides.")
+                        .font(OpenLoupeDesign.rowDetailFont)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .workspaceSectionCard()
             }
-            .padding(12)
         }
     }
 
-    // MARK: - Info Tab
+    // MARK: - Slide Info Tab
 
+    @ViewBuilder
     private var infoTab: some View {
-        ScrollView {
-            if let meta = controller.metadata {
-                VStack(alignment: .leading, spacing: 14) {
-                    GroupBox("Overview") {
-                        VStack(alignment: .leading, spacing: 6) {
-                            infoRow("Format", meta.format.rawValue)
-                            infoRow("Mode", meta.colorMode == .fluorescenceMultiChannel
-                                ? String(format: NSLocalizedString("Fluorescence (%lld ch)", comment: ""), Int64(meta.channels.count))
-                                : String(localized: "Brightfield RGB"))
-                            infoRow("Dimensions", "\(meta.baseWidth.formatted()) × \(meta.baseHeight.formatted()) px")
-                            if let pw = meta.physicalWidthMillimeters, let ph = meta.physicalHeightMillimeters {
-                                infoRow("Physical Size", String(format: "%.2f × %.2f mm", pw, ph))
-                            }
-                            if let obj = meta.objectiveMagnification {
-                                infoRow("Objective", "\(Int(obj))×")
-                            }
-                            if let mpp = meta.micronsPerPixelX {
-                                infoRow("Resolution", String(format: "%.4f µm/px", mpp))
-                            }
-                            infoRow("Pyramid Levels", "\(meta.levels.count)")
-                        }
-                        .padding(.vertical, 4)
+        if let meta = controller.metadata {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Overview")
+                    .font(OpenLoupeDesign.sectionTitleFont)
+                VStack(spacing: 8) {
+                    infoRow("Format", meta.format.rawValue)
+                    infoRow("Mode", meta.colorMode == .fluorescenceMultiChannel
+                        ? String(format: NSLocalizedString("Fluorescence (%lld ch)", comment: ""), Int64(meta.channels.count))
+                        : String(localized: "Brightfield RGB"))
+                    infoRow("Dimensions", "\(meta.baseWidth.formatted()) × \(meta.baseHeight.formatted()) px")
+                    if let pw = meta.physicalWidthMillimeters, let ph = meta.physicalHeightMillimeters {
+                        infoRow("Physical Size", String(format: "%.2f × %.2f mm", pw, ph))
                     }
-
-                    if !meta.properties.isEmpty {
-                        GroupBox("Scanner Properties") {
-                            VStack(alignment: .leading, spacing: 5) {
-                                ForEach(meta.properties.keys.sorted(), id: \.self) { key in
-                                    if let val = meta.properties[key] {
-                                        infoRow(LocalizedStringKey(key), val)
-                                    }
-                                }
-                            }
-                            .padding(.vertical, 4)
-                        }
+                    if let obj = meta.objectiveMagnification {
+                        infoRow("Objective", "\(Int(obj))×")
                     }
-
-                    if !controller.associatedImages.isEmpty {
-                        GroupBox("Associated Images") {
-                            VStack(alignment: .leading, spacing: 10) {
-                                ForEach(AssociatedImageKind.allCases) { kind in
-                                    if let img = controller.associatedImages[kind] {
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            Text(LocalizedStringKey(kind.rawValue.capitalized))
-                                                .font(.caption.weight(.semibold))
-                                                .foregroundStyle(.secondary)
-                                            Image(nsImage: NSImage(cgImage: img, size: NSSize(width: img.width, height: img.height)))
-                                                .resizable()
-                                                .aspectRatio(contentMode: .fit)
-                                                .frame(maxHeight: 110)
-                                                .frame(maxWidth: .infinity)
-                                                .background(Color.black.opacity(0.15))
-                                                .clipShape(RoundedRectangle(cornerRadius: 6))
-                                        }
-                                    }
-                                }
-                            }
-                            .padding(.vertical, 4)
-                        }
+                    if let mpp = meta.micronsPerPixelX {
+                        infoRow("Resolution", String(format: "%.4f µm/px", mpp))
                     }
-
-                    Text("OpenLoupe is intended for research and educational microscopy viewing only — not for clinical diagnosis.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .padding(.top, 4)
+                    infoRow("Pyramid Levels", "\(meta.levels.count)")
                 }
-                .padding(12)
             }
+            .workspaceSectionCard()
+
+            if !meta.properties.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Scanner Properties")
+                        .font(OpenLoupeDesign.sectionTitleFont)
+                    VStack(spacing: 7) {
+                        ForEach(meta.properties.keys.sorted(), id: \.self) { key in
+                            if let val = meta.properties[key] {
+                                infoRow(LocalizedStringKey(key), val)
+                            }
+                        }
+                    }
+                }
+                .workspaceSectionCard()
+            }
+
+            if !controller.associatedImages.isEmpty {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Associated Images")
+                        .font(OpenLoupeDesign.sectionTitleFont)
+                    ForEach(AssociatedImageKind.allCases) { kind in
+                        if let img = controller.associatedImages[kind] {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(LocalizedStringKey(kind.rawValue.capitalized))
+                                    .font(OpenLoupeDesign.rowDetailFont.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                Image(nsImage: NSImage(cgImage: img, size: NSSize(width: img.width, height: img.height)))
+                                    .resizable()
+                                    .aspectRatio(contentMode: .fit)
+                                    .frame(maxHeight: 112)
+                                    .frame(maxWidth: .infinity)
+                                    .background(Color.primary.opacity(0.05))
+                                    .clipShape(RoundedRectangle(cornerRadius: OpenLoupeDesign.rowHighlightCornerRadius, style: .continuous))
+                            }
+                        }
+                    }
+                }
+                .workspaceSectionCard()
+            }
+
+            Text("OpenLoupe is intended for research and educational microscopy viewing only — not for clinical diagnosis.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 4)
         }
     }
 
     private func infoRow(_ label: LocalizedStringKey, _ value: String) -> some View {
-        HStack(alignment: .firstTextBaseline) {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(label)
-                .font(.caption)
+                .font(OpenLoupeDesign.rowDetailFont)
                 .foregroundStyle(.secondary)
             Spacer(minLength: 8)
             Text(value)
-                .font(.caption.monospacedDigit())
+                .font(OpenLoupeDesign.rowDetailFont.monospacedDigit())
                 .multilineTextAlignment(.trailing)
                 .textSelection(.enabled)
         }
@@ -204,16 +201,8 @@ private struct ChannelControlCard: View {
     ]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Button(action: onToggle) {
-                    Image(systemName: setting.isVisible ? "eye.fill" : "eye.slash")
-                        .foregroundStyle(setting.isVisible ? swiftUIColor : .secondary)
-                        .frame(width: 20)
-                }
-                .buttonStyle(.plain)
-                .help("Toggle channel visibility")
-
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
                 Menu {
                     ForEach(Self.presetColors, id: \.0) { label, rgb in
                         Button(LocalizedStringKey(label)) {
@@ -224,34 +213,48 @@ private struct ChannelControlCard: View {
                 } label: {
                     Circle()
                         .fill(swiftUIColor)
-                        .frame(width: 14, height: 14)
-                        .overlay(Circle().stroke(Color.primary.opacity(0.25), lineWidth: 1))
+                        .frame(width: 16, height: 16)
+                        .overlay(Circle().stroke(Color.primary.opacity(0.18), lineWidth: 0.75))
                 }
                 .menuStyle(.borderlessButton)
-                .frame(width: 20)
+                .frame(width: 22)
                 .help("Change pseudocolor")
 
                 VStack(alignment: .leading, spacing: 1) {
                     Text(setting.name)
-                        .font(.subheadline.weight(.medium))
+                        .font(OpenLoupeDesign.rowTitleFont.weight(.medium))
                         .lineLimit(1)
                     if let em = channelMeta?.emissionWavelengthNm {
                         Text("Em \(Int(em)) nm · \(channelMeta?.bitDepth ?? 8)-bit")
-                            .font(.caption2)
+                            .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
 
-                Spacer()
+                Spacer(minLength: 4)
 
-                Button("S", action: onSolo)
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .help("Solo this channel (click again to restore)")
+                Button(action: onSolo) {
+                    Text("S")
+                        .font(.caption.weight(.semibold))
+                        .frame(width: 24, height: 22)
+                        .background(Capsule().fill(Color.primary.opacity(0.07)))
+                }
+                .buttonStyle(.plain)
+                .help("Solo this channel (click again to restore)")
+
+                Toggle("", isOn: Binding(
+                    get: { setting.isVisible },
+                    set: { _ in onToggle() }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .tint(OpenLoupeDesign.enabledSwitchTint)
+                .help("Toggle channel visibility")
             }
 
             if setting.isVisible {
-                VStack(spacing: 4) {
+                VStack(spacing: 6) {
                     sliderRow(
                         label: "Min",
                         value: Binding(
@@ -293,12 +296,7 @@ private struct ChannelControlCard: View {
                 }
             }
         }
-        .padding(10)
-        .background(Color.primary.opacity(setting.isVisible ? 0.055 : 0.025), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(setting.isVisible ? swiftUIColor.opacity(0.35) : Color.clear, lineWidth: 1)
-        )
+        .workspaceSectionCard(padding: 14)
     }
 
     private var swiftUIColor: Color {
@@ -306,17 +304,18 @@ private struct ChannelControlCard: View {
     }
 
     private func sliderRow(label: LocalizedStringKey, value: Binding<Double>, range: ClosedRange<Double>, format: String) -> some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 8) {
             Text(label)
-                .font(.caption2)
+                .font(.caption)
                 .foregroundStyle(.secondary)
-                .frame(width: 24, alignment: .leading)
+                .frame(width: 28, alignment: .leading)
             Slider(value: value, in: range)
-                .controlSize(.mini)
+                .controlSize(.small)
+                .tint(OpenLoupeDesign.primaryTint)
             Text(format)
-                .font(.caption2.monospacedDigit())
+                .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
-                .frame(width: 34, alignment: .trailing)
+                .frame(width: 36, alignment: .trailing)
         }
     }
 }
