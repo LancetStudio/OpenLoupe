@@ -75,10 +75,13 @@ struct ExportSnapshotSheet: View {
                     .buttonStyle(SoftCapsuleButtonStyle(height: 38))
                     .keyboardShortcut(.cancelAction)
 
-                Button(isExporting ? "Rendering…" : "Export…") {
+                Button {
                     performExport()
+                } label: {
+                    Text(isExporting ? "Rendering…" : "Export…")
+                        .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(ProminentCapsuleButtonStyle(height: 38))
+                .prominentCapsuleActionButton(controlSize: .large)
                 .keyboardShortcut(.defaultAction)
                 .disabled(isExporting)
             }

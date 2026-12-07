@@ -1330,6 +1330,217 @@ final class OpenLoupeCoreTests: XCTestCase {
         XCTAssertNil(SlideMagnification.parseInputToScale("abc", baseMagnification: 20))
     }
 
+    func testMRXSFourChannelCartesianFilterLevel3AndTitleColorHintsAndFeatheredSeam() async throws {
+        // Real 4-channel 3DHISTECH fluorescence layout:
+        // HIER_0_COUNT = 2 (ZoomLevel_0..1), HIER_1_COUNT = 4 (FilterLevel_0..3)
+        // Channels 0..2 live in FilterLevel_0 (Cartesian slots 0..1), FilterLevel_1 (slots 2..3) and
+        // FilterLevel_2 (slots 4..5) are EMPTY, and Channel 3 ("690") lives in FilterLevel_3 (slots 6..7)!
+        let stem = "Sample-CD14-520-GREEN+CD15-690-RED+CD11B-620-MAGENTA-20X"
+        let mrxsURL = tempDir.appendingPathComponent("\(stem).mrxs")
+        let dirURL = tempDir.appendingPathComponent(stem, isDirectory: true)
+        try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        try Data().write(to: mrxsURL)
+
+        let slideID = "TEST4CHFILTERLVL3"
+        let ini = """
+        [GENERAL]
+        SLIDE_ID = \(slideID)
+        SLIDE_VERSION = 01.02
+        CURRENT_SLIDE_VERSION = 2.2
+        SLIDE_TYPE = SLIDE_TYPE_FLUORESCENCE
+        OBJECTIVE_MAGNIFICATION = 20
+        VIMSLIDE_SLIDE_BITDEPTH = 8
+        IMAGENUMBER_X = 2
+        IMAGENUMBER_Y = 1
+        CameraImageDivisionsPerSide = 1
+
+        [HIERARCHICAL]
+        INDEXFILE = Index.dat
+        HIER_COUNT = 2
+        HIER_0_NAME = Slide zoom level
+        HIER_0_COUNT = 2
+        HIER_0_VAL_0 = ZoomLevel_0
+        HIER_0_VAL_0_SECTION = LAYER_0_LEVEL_0_SECTION
+        HIER_0_VAL_1 = ZoomLevel_1
+        HIER_0_VAL_1_SECTION = LAYER_0_LEVEL_1_SECTION
+        HIER_1_NAME = Slide filter level
+        HIER_1_COUNT = 4
+        HIER_1_VAL_0 = FilterLevel_0
+        HIER_1_VAL_0_SECTION = LAYER_1_LEVEL_0_SECTION
+        HIER_1_VAL_1 = FilterLevel_1
+        HIER_1_VAL_1_SECTION = LAYER_1_LEVEL_1_SECTION
+        HIER_1_VAL_2 = FilterLevel_2
+        HIER_1_VAL_2_SECTION = LAYER_1_LEVEL_2_SECTION
+        HIER_1_VAL_3 = FilterLevel_3
+        HIER_1_VAL_3_SECTION = LAYER_1_LEVEL_3_SECTION
+        NONHIER_COUNT = 1
+        NONHIER_0_NAME = VIMSLIDE_POSITION_BUFFER
+        NONHIER_0_COUNT = 1
+        NONHIER_0_VAL_0 = default
+
+        [DATAFILE]
+        FILE_COUNT = 1
+        FILE_0 = Data0000.dat
+
+        [LAYER_0_LEVEL_0_SECTION]
+        DIGITIZER_WIDTH = 64
+        DIGITIZER_HEIGHT = 64
+        IMAGE_CONCAT_FACTOR = 0
+        OVERLAP_X = 24
+        OVERLAP_Y = 0
+        MICROMETER_PER_PIXEL_X = 0.274
+        MICROMETER_PER_PIXEL_Y = 0.274
+        IMAGE_FORMAT = PNG
+        IMAGE_FILL_COLOR_BGR = 8421504
+
+        [LAYER_0_LEVEL_1_SECTION]
+        DIGITIZER_WIDTH = 64
+        DIGITIZER_HEIGHT = 64
+        IMAGE_CONCAT_FACTOR = 1
+        OVERLAP_X = 12
+        OVERLAP_Y = 0
+        IMAGE_FORMAT = PNG
+        IMAGE_FILL_COLOR_BGR = 8421504
+
+        [LAYER_1_LEVEL_0_SECTION]
+        FILTER_NAME = DAPI
+        COLOR_R = 0
+        COLOR_G = 0
+        COLOR_B = 255
+        MODIFIED_COLOR_R = 38
+        MODIFIED_COLOR_G = 115
+        MODIFIED_COLOR_B = 255
+        MODIFY = ON
+        STORING_CHANNEL_NUMBER = 0
+        DATA_IN_THIS_FILTER_LEVEL = FilterLevel_0
+
+        [LAYER_1_LEVEL_1_SECTION]
+        FILTER_NAME = 520
+        COLOR_R = 0
+        COLOR_G = 255
+        COLOR_B = 0
+        STORING_CHANNEL_NUMBER = 1
+        DATA_IN_THIS_FILTER_LEVEL = FilterLevel_0
+
+        [LAYER_1_LEVEL_2_SECTION]
+        FILTER_NAME = 620
+        COLOR_R = 255
+        COLOR_G = 128
+        COLOR_B = 0
+        MODIFIED_COLOR_R = 255
+        MODIFIED_COLOR_G = 128
+        MODIFIED_COLOR_B = 0
+        STORING_CHANNEL_NUMBER = 2
+        DATA_IN_THIS_FILTER_LEVEL = FilterLevel_0
+
+        [LAYER_1_LEVEL_3_SECTION]
+        FILTER_NAME = 690
+        COLOR_R = 255
+        COLOR_G = 0
+        COLOR_B = 0
+        STORING_CHANNEL_NUMBER = 0
+        DATA_IN_THIS_FILTER_LEVEL = FilterLevel_3
+        """
+        try ini.data(using: .utf8)!.write(to: dirURL.appendingPathComponent("Slidedat.ini"))
+
+        func makeSolidPNG8(width: Int, height: Int, r: UInt8, g: UInt8, b: UInt8) throws -> Data {
+            var rgba = Data(count: width * height * 4)
+            rgba.withUnsafeMutableBytes { ptr in
+                guard let p = ptr.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                for i in 0..<(width * height) {
+                    p[i * 4] = r; p[i * 4 + 1] = g; p[i * 4 + 2] = b; p[i * 4 + 3] = 255
+                }
+            }
+            let provider = CGDataProvider(data: rgba as CFData)!
+            let cg = CGImage(
+                width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.noneSkipLast.rawValue),
+                provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+            )!
+            let out = NSMutableData()
+            let dest = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil)!
+            CGImageDestinationAddImage(dest, cg, nil)
+            XCTAssertTrue(CGImageDestinationFinalize(dest))
+            return out as Data
+        }
+
+        // Two overlapping cameras (cam0 at x=0, cam1 at x=40 -> 24 px overlap [40..64]):
+        // FilterLevel_0: cam0 has intensity 80, cam1 has intensity 120 -> feathered midpoint x=52 should blend near 100!
+        // FilterLevel_3: cam0 & cam1 carry channel "690" (R=220) in storingChannel 0!
+        let fl0Cam0 = try makeSolidPNG8(width: 64, height: 64, r: 80, g: 40, b: 60)
+        let fl0Cam1 = try makeSolidPNG8(width: 64, height: 64, r: 120, g: 40, b: 60)
+        let fl3Cam0 = try makeSolidPNG8(width: 64, height: 64, r: 220, g: 0, b: 0)
+        let fl3Cam1 = try makeSolidPNG8(width: 64, height: 64, r: 220, g: 0, b: 0)
+
+        var posBuf = Data()
+        func appendPos(flag: UInt8, x: Int32, y: Int32) {
+            posBuf.append(flag)
+            var lx = x.littleEndian; withUnsafeBytes(of: &lx) { posBuf.append(contentsOf: $0) }
+            var ly = y.littleEndian; withUnsafeBytes(of: &ly) { posBuf.append(contentsOf: $0) }
+        }
+        appendPos(flag: 1, x: 0, y: 0)
+        appendPos(flag: 1, x: 40, y: 0)
+
+        var blob = Data(repeating: 0, count: 64)
+        let o00 = UInt32(blob.count); blob.append(fl0Cam0)
+        let o01 = UInt32(blob.count); blob.append(fl0Cam1)
+        let o30 = UInt32(blob.count); blob.append(fl3Cam0)
+        let o31 = UInt32(blob.count); blob.append(fl3Cam1)
+        let oPos = UInt32(blob.count); blob.append(posBuf)
+        try blob.write(to: dirURL.appendingPathComponent("Data0000.dat"))
+
+        // Cartesian hier table: 4 filter levels * 2 zoom levels = 8 slots.
+        // Slots 0..1 = FilterLevel_0; Slots 2..5 = empty FilterLevel_1 & FilterLevel_2; Slots 6..7 = FilterLevel_3!
+        let indexData = buildMRXSIndexDat(
+            slideID: slideID,
+            hierRecords: [
+                [(0, o00, UInt32(fl0Cam0.count), 0), (1, o01, UInt32(fl0Cam1.count), 0)], // slot 0: FL0 Z0
+                [(0, o00, UInt32(fl0Cam0.count), 0)],                                     // slot 1: FL0 Z1
+                [], [],                                                                   // slots 2..3: FL1 empty
+                [], [],                                                                   // slots 4..5: FL2 empty
+                [(0, o30, UInt32(fl3Cam0.count), 0), (1, o31, UInt32(fl3Cam1.count), 0)], // slot 6: FL3 Z0
+                [(0, o30, UInt32(fl3Cam0.count), 0)]                                      // slot 7: FL3 Z1
+            ],
+            nonHierRecords: [(oPos, UInt32(posBuf.count), 0)]
+        )
+        try indexData.write(to: dirURL.appendingPathComponent("Index.dat"))
+
+        let reader = try OpenLoupeLoader.open(url: mrxsURL)
+        let meta = reader.metadata
+        XCTAssertEqual(meta.channels.count, 4)
+
+        // 1. Explicit MODIFIED_COLOR (38, 115, 255) overrides raw COLOR (0, 0, 255) on DAPI
+        XCTAssertEqual(meta.channels[0].defaultColor.x, 38.0 / 255.0, accuracy: 0.01)
+        XCTAssertEqual(meta.channels[0].defaultColor.y, 115.0 / 255.0, accuracy: 0.01)
+
+        // 2. Title hint "620-MAGENTA" overrides unchanged factory Orange (255, 128, 0) on channel "620"
+        let ch620 = try XCTUnwrap(meta.channels.first(where: { $0.name == "620" }))
+        XCTAssertGreaterThan(ch620.defaultColor.x, 0.9)
+        XCTAssertLessThan(ch620.defaultColor.y, 0.25)
+        XCTAssertGreaterThan(ch620.defaultColor.z, 0.8)
+
+        // 3. Channel 4 ("690") loads from Cartesian FilterLevel_3 slot 6 (not empty FilterLevel_1 slot 2!)
+        let ch690 = try XCTUnwrap(meta.channels.first(where: { $0.name == "690" }))
+        let tileFL3 = try await reader.readTile(level: 0, col: 0, row: 0, planeGroup: ch690.planeGroup)
+        guard case .planar8(let w3, _, let planes3) = tileFL3 else {
+            XCTFail("Expected non-nil planar8 tile for 4th channel FilterLevel_3")
+            return
+        }
+        XCTAssertEqual(planes3[ch690.componentIndex][32 * w3 + 52], 220, "4th channel stored at Cartesian FilterLevel_3 slot must load intact")
+
+        // 4. Feathered seam blending: non-overlap cam0 (x=10) == 80, overlap midpoint (x=52) ~= 100, non-overlap cam1 (x=90) == 120
+        let tileFL0 = try await reader.readTile(level: 0, col: 0, row: 0, planeGroup: 0)
+        guard case .planar8(let w0, _, let planes0) = tileFL0 else {
+            XCTFail("Expected planar8 tile for FilterLevel_0")
+            return
+        }
+        let pR = planes0[0]
+        XCTAssertEqual(pR[32 * w0 + 10], 80, "Non-overlapping cam0 pixel must stay untouched")
+        XCTAssertEqual(Double(pR[32 * w0 + 52]), 100.0, accuracy: 4.0, "Midpoint of overlap band must feather smoothly between 80 and 120")
+        XCTAssertEqual(pR[32 * w0 + 90], 120, "Non-overlapping cam1 pixel must stay untouched")
+    }
+
     private func buildSyntheticRestartJPEG(bandJPEGs: [Data], width: Int, bandHeight: Int) throws -> (Data, [UInt32]) {
         // Parse header + entropy from band 0, compute mcusPerRow from SOF sampling factors,
         // inject DRI = mcusPerRow * (bandHeight / mcuH), and concatenate each band's entropy separated by RSTm.

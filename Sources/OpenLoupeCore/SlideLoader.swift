@@ -110,8 +110,9 @@ public enum SlideCompositor {
         currentSettings: [ChannelDisplaySetting]
     ) async throws -> [ChannelDisplaySetting] {
         let meta = reader.metadata
+        let sampleLevel = meta.levels.last(where: { max($0.width, $0.height) >= 512 }) ?? meta.levels.last
         guard meta.colorMode == .fluorescenceMultiChannel,
-              let coarseLevel = meta.levels.last else {
+              let coarseLevel = sampleLevel else {
             return currentSettings
         }
 

@@ -76,6 +76,7 @@ public final class SlideDocumentController {
     @ObservationIgnored private var pendingAutoFit = false
     @ObservationIgnored private var canvasRenderHook: (() -> Void)?
     private static let recentDefaultsKey = "OpenLoupe.RecentSlides.v1"
+    private static let customChannelNamesDefaultsKey = "OpenLoupe.CustomChannelNames.v1"
 
     public init() {
         loadRecentSlides()
@@ -146,9 +147,15 @@ public final class SlideDocumentController {
                 let nextShowInspector = (openedReader.metadata.colorMode == .fluorescenceMultiChannel)
                 let inspectorWillResizeCanvas = (self.metadata == nil) || (self.showInspector != nextShowInspector)
 
+                var nextSettings = ChannelDisplaySetting.defaultSettings(for: openedReader.metadata.channels)
+                self.applySavedCustomChannelNames(
+                    to: &nextSettings,
+                    slideKey: openedReader.metadata.sourceURL.standardizedFileURL.path
+                )
+
                 self.reader = openedReader
                 self.metadata = openedReader.metadata
-                self.channelSettings = ChannelDisplaySetting.defaultSettings(for: openedReader.metadata.channels)
+                self.channelSettings = nextSettings
                 self.overviewImage = nil
                 self.associatedImages = [:]
                 self.slideGeneration &+= 1
@@ -422,9 +429,71 @@ public final class SlideDocumentController {
     public func resetAllChannels() {
         guard let meta = metadata else { return }
         soloBackupVisibility = nil
-        channelSettings = ChannelDisplaySetting.defaultSettings(for: meta.channels)
+        var defaults = ChannelDisplaySetting.defaultSettings(for: meta.channels)
+        applySavedCustomChannelNames(to: &defaults, slideKey: meta.sourceURL.standardizedFileURL.path)
+        channelSettings = defaults
         requestRender()
         refreshOverviewForCurrentChannels()
+    }
+
+    public func renameChannel(id: Int, newName: String) {
+        guard let idx = channelSettings.firstIndex(where: { $0.id == id }) else { return }
+        let originalName = metadata?.channels.first(where: { $0.id == id })?.name ?? "Channel \(id + 1)"
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = trimmed.isEmpty ? originalName : trimmed
+        channelSettings[idx].name = resolvedName
+
+        if let slideKey = metadata?.sourceURL.standardizedFileURL.path {
+            saveCustomChannelName(
+                resolvedName == originalName ? nil : resolvedName,
+                forChannelID: id,
+                slideKey: slideKey
+            )
+        }
+    }
+
+    public func restoreDefaultChannelName(id: Int) {
+        renameChannel(id: id, newName: "")
+    }
+
+    private func loadCustomChannelNameStore() -> [String: [String: String]] {
+        guard let data = UserDefaults.standard.data(forKey: Self.customChannelNamesDefaultsKey),
+              let decoded = try? JSONDecoder().decode([String: [String: String]].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    private func applySavedCustomChannelNames(to settings: inout [ChannelDisplaySetting], slideKey: String) {
+        let store = loadCustomChannelNameStore()
+        guard let saved = store[slideKey], !saved.isEmpty else { return }
+        for i in settings.indices {
+            if let custom = saved[String(settings[i].id)],
+               !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                settings[i].name = custom
+            }
+        }
+    }
+
+    private func saveCustomChannelName(_ customName: String?, forChannelID id: Int, slideKey: String) {
+        var store = loadCustomChannelNameStore()
+        var perSlide = store[slideKey] ?? [:]
+        if let customName, !customName.isEmpty {
+            perSlide[String(id)] = customName
+        } else {
+            perSlide.removeValue(forKey: String(id))
+        }
+        if perSlide.isEmpty {
+            store.removeValue(forKey: slideKey)
+        } else {
+            store[slideKey] = perSlide
+            if store.count > 100, let oldest = store.keys.first(where: { $0 != slideKey }) {
+                store.removeValue(forKey: oldest)
+            }
+        }
+        if let encoded = try? JSONEncoder().encode(store) {
+            UserDefaults.standard.set(encoded, forKey: Self.customChannelNamesDefaultsKey)
+        }
     }
 
     public func applyAutoContrast() {

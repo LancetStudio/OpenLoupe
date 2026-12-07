@@ -2,7 +2,7 @@
 using namespace metal;
 
 struct TileVertexUniforms {
-    float4 tileRect;      // x, y, width, height in viewport pixels (top-left origin)
+    float4 tileRect;      // x0, y0, x1, y1 in viewport pixels (top-left origin; shared edges bit-identical)
     float4 uvRect;        // u0, v0, uWidth, vHeight in normalized [0, 1] texture coords
     float2 viewportSize;  // width, height in viewport pixels
 };
@@ -35,7 +35,7 @@ vertex VertexOut slideQuadVertex(
         float2(0.0, 1.0)
     };
     float2 c = corners[vertexID];
-    float2 px = u.tileRect.xy + c * u.tileRect.zw;
+    float2 px = mix(u.tileRect.xy, u.tileRect.zw, c);
 
     // Convert top-left pixel coordinates to Metal NDC [-1, 1]
     float2 ndc;

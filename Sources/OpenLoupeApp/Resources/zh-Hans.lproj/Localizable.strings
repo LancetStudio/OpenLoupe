@@ -73,6 +73,10 @@
 "Label" = "标签图";
 "Toggle channel visibility" = "显示或隐藏此通道";
 "Change pseudocolor" = "切换伪彩颜色";
+"Click to rename channel" = "点击自定义通道名称";
+"Rename Channel" = "重命名通道";
+"Restore default channel name" = "恢复原始通道名称";
+"Custom Color" = "自定义颜色";
 "Solo this channel (click again to restore)" = "仅查看此通道（再次点击恢复）";
 "Min" = "黑场";
 "Max" = "白场";

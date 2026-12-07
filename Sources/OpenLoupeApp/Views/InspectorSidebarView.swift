@@ -51,8 +51,9 @@ struct InspectorSidebarView: View {
                             controller.isComputingAutoContrast ? "Analyzing…" : "Auto",
                             systemImage: "wand.and.stars"
                         )
+                        .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(ProminentCapsuleButtonStyle(height: 36))
+                    .prominentCapsuleActionButton(controlSize: .large)
                     .disabled(controller.isComputingAutoContrast)
 
                     HStack(spacing: 8) {
@@ -77,7 +78,8 @@ struct InspectorSidebarView: View {
                         channelMeta: channelMeta,
                         onToggle: { controller.toggleChannelVisibility(id: setting.id) },
                         onSolo: { controller.soloChannel(id: setting.id) },
-                        onChange: { controller.notifyChannelParametersChanged() }
+                        onChange: { controller.notifyChannelParametersChanged() },
+                        onRename: { newName in controller.renameChannel(id: setting.id, newName: newName) }
                     )
                 }
             } else {
@@ -188,6 +190,12 @@ private struct ChannelControlCard: View {
     let onToggle: () -> Void
     let onSolo: () -> Void
     let onChange: () -> Void
+    let onRename: (String) -> Void
+
+    @State private var showColorPopover = false
+    @State private var isEditingName = false
+    @State private var nameDraft = ""
+    @FocusState private var isNameFieldFocused: Bool
 
     private static let presetColors: [(String, SIMD3<Float>)] = [
         ("DAPI Blue", SIMD3<Float>(0.15, 0.45, 1.00)),
@@ -200,30 +208,209 @@ private struct ChannelControlCard: View {
         ("White", SIMD3<Float>(0.96, 0.96, 0.96))
     ]
 
+    private var originalName: String {
+        channelMeta?.name ?? setting.name
+    }
+
+    private var isCustomNamed: Bool {
+        setting.name != originalName
+    }
+
+    private func beginRename() {
+        nameDraft = setting.name
+        isEditingName = true
+        DispatchQueue.main.async {
+            isNameFieldFocused = true
+        }
+    }
+
+    private func cancelRename() {
+        isEditingName = false
+        isNameFieldFocused = false
+    }
+
+    private func commitRename() {
+        guard isEditingName else { return }
+        let draft = nameDraft
+        isEditingName = false
+        isNameFieldFocused = false
+        onRename(draft)
+    }
+
+    private func restoreOriginalName() {
+        isEditingName = false
+        isNameFieldFocused = false
+        onRename("")
+    }
+
+    private func isColorClose(_ a: SIMD3<Float>, _ b: SIMD3<Float>) -> Bool {
+        abs(a.x - b.x) < 0.04 && abs(a.y - b.y) < 0.04 && abs(a.z - b.z) < 0.04
+    }
+
+    private var customColorBinding: Binding<Color> {
+        Binding(
+            get: { swiftUIColor },
+            set: { newColor in
+                let ns = NSColor(newColor)
+                if let rgb = ns.usingColorSpace(.deviceRGB) ?? ns.usingColorSpace(.sRGB) {
+                    setting.color = SIMD3<Float>(
+                        Float(rgb.redComponent),
+                        Float(rgb.greenComponent),
+                        Float(rgb.blueComponent)
+                    )
+                    onChange()
+                }
+            }
+        )
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
-                Menu {
-                    ForEach(Self.presetColors, id: \.0) { label, rgb in
-                        Button(LocalizedStringKey(label)) {
-                            setting.color = rgb
-                            onChange()
-                        }
-                    }
+                Button {
+                    showColorPopover.toggle()
                 } label: {
                     Circle()
                         .fill(swiftUIColor)
-                        .frame(width: 16, height: 16)
-                        .overlay(Circle().stroke(Color.primary.opacity(0.18), lineWidth: 0.75))
+                        .frame(width: 18, height: 18)
+                        .overlay(
+                            Circle()
+                                .strokeBorder(Color.primary.opacity(0.22), lineWidth: 1)
+                        )
+                        .shadow(color: swiftUIColor.opacity(0.35), radius: 2, y: 0.5)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Circle())
                 }
-                .menuStyle(.borderlessButton)
-                .frame(width: 22)
+                .buttonStyle(.plain)
                 .help("Change pseudocolor")
+                .popover(isPresented: $showColorPopover, arrowEdge: .leading) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(Self.presetColors, id: \.0) { label, rgb in
+                            Button {
+                                setting.color = rgb
+                                onChange()
+                                showColorPopover = false
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Circle()
+                                        .fill(Color(red: Double(rgb.x), green: Double(rgb.y), blue: Double(rgb.z)))
+                                        .frame(width: 13, height: 13)
+                                        .overlay(Circle().strokeBorder(Color.primary.opacity(0.2), lineWidth: 0.75))
+                                    Text(LocalizedStringKey(label))
+                                        .font(.subheadline)
+                                    Spacer(minLength: 10)
+                                    if isColorClose(setting.color, rgb) {
+                                        Image(systemName: "checkmark")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(OpenLoupeDesign.primaryTint)
+                                    }
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
 
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(setting.name)
-                        .font(OpenLoupeDesign.rowTitleFont.weight(.medium))
-                        .lineLimit(1)
+                        Divider()
+                            .padding(.vertical, 4)
+
+                        ColorPicker("Custom Color", selection: customColorBinding, supportsOpacity: false)
+                            .font(.subheadline)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                    }
+                    .padding(8)
+                    .frame(width: 196)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    if isEditingName {
+                        HStack(spacing: 4) {
+                            TextField(originalName, text: $nameDraft)
+                                .textFieldStyle(.plain)
+                                .font(OpenLoupeDesign.rowTitleFont.weight(.medium))
+                                .focused($isNameFieldFocused)
+                                .onSubmit {
+                                    commitRename()
+                                }
+                                .onExitCommand {
+                                    cancelRename()
+                                }
+
+                            if isCustomNamed || !nameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                Button {
+                                    restoreOriginalName()
+                                } label: {
+                                    Image(systemName: "arrow.counterclockwise")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 18, height: 18)
+                                        .contentShape(Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .help("Restore default channel name")
+                            }
+
+                            Button {
+                                commitRename()
+                            } label: {
+                                Image(systemName: "return")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(OpenLoupeDesign.primaryTint)
+                                    .frame(width: 18, height: 18)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("Rename Channel")
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(Color.primary.opacity(0.07))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(OpenLoupeDesign.primaryTint.opacity(0.75), lineWidth: 1)
+                        )
+                        .onAppear {
+                            DispatchQueue.main.async {
+                                isNameFieldFocused = true
+                            }
+                        }
+                        .onChange(of: isNameFieldFocused) { _, focused in
+                            if !focused && isEditingName {
+                                commitRename()
+                            }
+                        }
+                    } else {
+                        Button {
+                            beginRename()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text(setting.name)
+                                    .font(OpenLoupeDesign.rowTitleFont.weight(.medium))
+                                    .lineLimit(1)
+                                if isCustomNamed {
+                                    Text(originalName)
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Capsule().fill(Color.primary.opacity(0.06)))
+                                        .lineLimit(1)
+                                }
+                                Image(systemName: "pencil")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Click to rename channel")
+                    }
+
                     if let em = channelMeta?.emissionWavelengthNm {
                         Text(String(
                             format: NSLocalizedString("Em %lld nm · %lld-bit", comment: ""),

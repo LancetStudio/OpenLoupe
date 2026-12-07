@@ -116,8 +116,9 @@ struct ContentView: View {
                             controller.openPanelForFile()
                         } label: {
                             Label("Open Slide…", systemImage: "doc.badge.plus")
+                                .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(ProminentCapsuleButtonStyle(height: 40))
+                        .prominentCapsuleActionButton(controlSize: .large)
 
                         Button {
                             controller.openPanelForFolder()

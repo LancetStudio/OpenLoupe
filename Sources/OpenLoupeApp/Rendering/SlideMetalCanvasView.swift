@@ -553,11 +553,11 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         tx: Double, ty: Double, validW: Double, validH: Double,
         lx0: Double, ly0: Double, scale: Double
     ) -> SIMD4<Float> {
-        let sx = Float((tx - lx0) * scale)
-        let sy = Float((ty - ly0) * scale)
-        let sw = Float(validW * scale)
-        let sh = Float(validH * scale)
-        return SIMD4<Float>(sx, sy, sw, sh)
+        let x0 = Float((tx - lx0) * scale)
+        let y0 = Float((ty - ly0) * scale)
+        let x1 = Float((tx + validW - lx0) * scale)
+        let y1 = Float((ty + validH - ly0) * scale)
+        return SIMD4<Float>(x0, y0, x1, y1)
     }
 
     // MARK: - Async Tile Streaming & GPU Texture Upload
@@ -782,7 +782,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
     vertex VertexOut slideQuadVertex(uint vertexID [[vertex_id]], constant TileVertexUniforms &u [[buffer(0)]]) {
         constexpr float2 corners[6] = { float2(0,0), float2(1,0), float2(0,1), float2(1,0), float2(1,1), float2(0,1) };
         float2 c = corners[vertexID];
-        float2 px = u.tileRect.xy + c * u.tileRect.zw;
+        float2 px = mix(u.tileRect.xy, u.tileRect.zw, c);
         float2 ndc = float2((px.x / max(u.viewportSize.x, 1.0)) * 2.0 - 1.0, 1.0 - (px.y / max(u.viewportSize.y, 1.0)) * 2.0);
         VertexOut out; out.position = float4(ndc, 0.0, 1.0); out.uv = u.uvRect.xy + c * u.uvRect.zw; return out;
     }

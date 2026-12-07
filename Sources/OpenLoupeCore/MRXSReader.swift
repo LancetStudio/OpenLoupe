@@ -222,17 +222,25 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
     private struct MRXSFilterChannel: Sendable {
         let index: Int
         let name: String
-        let colorRGB: SIMD3<Float>
+        let rawColorRGB: SIMD3<Float>
+        let modifiedColorRGB: SIMD3<Float>
+        let modifyEnabled: Bool
         let storingChannel: Int
         let dataFilterLevel: String
         let excitationNm: Double?
         let emissionNm: Double?
+
+        var hasAnyDeclaredColor: Bool {
+            (rawColorRGB.x + rawColorRGB.y + rawColorRGB.z) > 0.01
+                || (modifiedColorRGB.x + modifiedColorRGB.y + modifiedColorRGB.z) > 0.01
+        }
     }
 
     private struct MRXSHierLayer: Sendable {
         let index: Int
         let name: String
         let count: Int
+        let values: [String]
     }
 
     private struct MRXSNonHierLayer: Sendable {
@@ -381,8 +389,7 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                 let trimmed = f.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let hasNamedFilter = !trimmed.isEmpty && trimmed != "default"
                 let hasWavelength = f.emissionNm != nil || f.excitationNm != nil
-                let hasColor = (f.colorRGB.x + f.colorRGB.y + f.colorRGB.z) > 0.01
-                return hasNamedFilter || hasWavelength || hasColor
+                return hasNamedFilter || hasWavelength || f.hasAnyDeclaredColor
             }
         }
         self.isFluorescence = isFluo
@@ -422,9 +429,20 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                 let group = filterLevelToGroup[f.dataFilterLevel] ?? 0
                 let comp = max(0, min(2, f.storingChannel))
                 groupPacked[group] = true
+                let rawSum = f.rawColorRGB.x + f.rawColorRGB.y + f.rawColorRGB.z
+                let modSum = f.modifiedColorRGB.x + f.modifiedColorRGB.y + f.modifiedColorRGB.z
+                let modifiedDiffers = abs(f.modifiedColorRGB.x - f.rawColorRGB.x) > 0.01
+                    || abs(f.modifiedColorRGB.y - f.rawColorRGB.y) > 0.01
+                    || abs(f.modifiedColorRGB.z - f.rawColorRGB.z) > 0.01
                 let color: SIMD3<Float>
-                if f.colorRGB.x + f.colorRGB.y + f.colorRGB.z > 0.01 {
-                    color = f.colorRGB
+                if f.modifyEnabled && modifiedDiffers && modSum > 0.01 {
+                    color = f.modifiedColorRGB
+                } else if let hinted = Self.colorHintFromSlideTitle(displayTitle, filterName: f.name) {
+                    color = hinted
+                } else if f.modifyEnabled && modSum > 0.01 {
+                    color = f.modifiedColorRGB
+                } else if rawSum > 0.01 {
+                    color = f.rawColorRGB
                 } else {
                     color = FluorophorePalette.colorForChannel(name: f.name, emissionNm: f.emissionNm, index: idx)
                 }
@@ -838,7 +856,11 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         guard !decodedByRecord.isEmpty else { return nil }
 
         let positionsPerImage = level < stitchedLevelPositionsPerImage.count ? stitchedLevelPositionsPerImage[level] : 1
-        var bestMargin = [Float](repeating: -Float.greatestFiniteMagnitude, count: vW * vH)
+        let pixelCount = vW * vH
+        var weightSum = [Float](repeating: 0, count: pixelCount)
+        var accumR = [Float](repeating: 0, count: pixelCount)
+        var accumG = [Float](repeating: 0, count: pixelCount)
+        var accumB = [Float](repeating: 0, count: pixelCount)
 
         if isFluorescence {
             let is16Bit = decodedByRecord.values.contains {
@@ -847,7 +869,6 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             }
 
             if is16Bit {
-                var outPlanes = [Data(count: vW * vH * 2), Data(count: vW * vH * 2), Data(count: vW * vH * 2)]
                 for sub in subtiles {
                     let rKey = RawRecordKey(fileNumber: sub.record.fileNumber, offset: sub.record.offset, size: sub.record.size)
                     guard let rawTile = decodedByRecord[rKey] else { continue }
@@ -857,13 +878,32 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                         positionsPerImage: positionsPerImage,
                         vOriginX: vOriginX, vOriginY: vOriginY,
                         vW: vW, validW: validW, validH: validH,
-                        bestMargin: &bestMargin,
-                        outPlanes: &outPlanes
+                        weightSum: &weightSum,
+                        accumR: &accumR, accumG: &accumG, accumB: &accumB
                     )
                 }
-                return .planar16(width: vW, height: vH, planes: outPlanes)
+                var outR = Data(count: pixelCount * 2)
+                var outG = Data(count: pixelCount * 2)
+                var outB = Data(count: pixelCount * 2)
+                outR.withUnsafeMutableBytes { drRaw in
+                    outG.withUnsafeMutableBytes { dgRaw in
+                        outB.withUnsafeMutableBytes { dbRaw in
+                            guard let dr = drRaw.baseAddress?.assumingMemoryBound(to: UInt16.self),
+                                  let dg = dgRaw.baseAddress?.assumingMemoryBound(to: UInt16.self),
+                                  let db = dbRaw.baseAddress?.assumingMemoryBound(to: UInt16.self) else { return }
+                            for i in 0..<pixelCount {
+                                let w = weightSum[i]
+                                guard w > 0 else { continue }
+                                let invW = 1.0 / w
+                                dr[i] = UInt16(clamping: Int(accumR[i] * invW + 0.5)).littleEndian
+                                dg[i] = UInt16(clamping: Int(accumG[i] * invW + 0.5)).littleEndian
+                                db[i] = UInt16(clamping: Int(accumB[i] * invW + 0.5)).littleEndian
+                            }
+                        }
+                    }
+                }
+                return .planar16(width: vW, height: vH, planes: [outR, outG, outB])
             } else {
-                var outPlanes = [Data(count: vW * vH), Data(count: vW * vH), Data(count: vW * vH)]
                 for sub in subtiles {
                     let rKey = RawRecordKey(fileNumber: sub.record.fileNumber, offset: sub.record.offset, size: sub.record.size)
                     guard let rawTile = decodedByRecord[rKey],
@@ -875,26 +915,37 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                         positionsPerImage: positionsPerImage,
                         vOriginX: vOriginX, vOriginY: vOriginY,
                         vW: vW, validW: validW, validH: validH,
-                        bestMargin: &bestMargin,
-                        outPlanes: &outPlanes
+                        weightSum: &weightSum,
+                        accumR: &accumR, accumG: &accumG, accumB: &accumB
                     )
                 }
-                return .planar8(width: vW, height: vH, planes: outPlanes)
+                var outR = Data(count: pixelCount)
+                var outG = Data(count: pixelCount)
+                var outB = Data(count: pixelCount)
+                outR.withUnsafeMutableBytes { drRaw in
+                    outG.withUnsafeMutableBytes { dgRaw in
+                        outB.withUnsafeMutableBytes { dbRaw in
+                            guard let dr = drRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                                  let dg = dgRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                                  let db = dbRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                            for i in 0..<pixelCount {
+                                let w = weightSum[i]
+                                guard w > 0 else { continue }
+                                let invW = 1.0 / w
+                                dr[i] = UInt8(clamping: Int(accumR[i] * invW + 0.5))
+                                dg[i] = UInt8(clamping: Int(accumG[i] * invW + 0.5))
+                                db[i] = UInt8(clamping: Int(accumB[i] * invW + 0.5))
+                            }
+                        }
+                    }
+                }
+                return .planar8(width: vW, height: vH, planes: [outR, outG, outB])
             }
         } else {
             let bg = metadata.backgroundColor
             let fillR = UInt8(clamping: Int((bg.x * 255).rounded()))
             let fillG = UInt8(clamping: Int((bg.y * 255).rounded()))
             let fillB = UInt8(clamping: Int((bg.z * 255).rounded()))
-            var outRGBA = Data(count: vW * vH * 4)
-            outRGBA.withUnsafeMutableBytes { dRaw in
-                guard let d = dRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                let count = vW * vH
-                for i in 0..<count {
-                    let o = i * 4
-                    d[o] = fillR; d[o + 1] = fillG; d[o + 2] = fillB; d[o + 3] = 255
-                }
-            }
             for sub in subtiles {
                 let rKey = RawRecordKey(fileNumber: sub.record.fileNumber, offset: sub.record.offset, size: sub.record.size)
                 guard let rawTile = decodedByRecord[rKey],
@@ -905,9 +956,28 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                     positionsPerImage: positionsPerImage,
                     vOriginX: vOriginX, vOriginY: vOriginY,
                     vW: vW, validW: validW, validH: validH,
-                    bestMargin: &bestMargin,
-                    outRGBA: &outRGBA
+                    weightSum: &weightSum,
+                    accumR: &accumR, accumG: &accumG, accumB: &accumB
                 )
+            }
+            var outRGBA = Data(count: pixelCount * 4)
+            outRGBA.withUnsafeMutableBytes { dRaw in
+                guard let d = dRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                for i in 0..<pixelCount {
+                    let o = i * 4
+                    let w = weightSum[i]
+                    if w > 0 {
+                        let invW = 1.0 / w
+                        d[o] = UInt8(clamping: Int(accumR[i] * invW + 0.5))
+                        d[o + 1] = UInt8(clamping: Int(accumG[i] * invW + 0.5))
+                        d[o + 2] = UInt8(clamping: Int(accumB[i] * invW + 0.5))
+                    } else {
+                        d[o] = fillR
+                        d[o + 1] = fillG
+                        d[o + 2] = fillB
+                    }
+                    d[o + 3] = 255
+                }
             }
             return .rgba8(width: vW, height: vH, data: outRGBA)
         }
@@ -993,7 +1063,12 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         for i in 0..<hierCount {
             let name = hier["HIER_\(i)_NAME"] ?? ""
             let count = Int(hier["HIER_\(i)_COUNT"] ?? "") ?? 0
-            hierLayers.append(MRXSHierLayer(index: i, name: name, count: count))
+            var vals: [String] = []
+            vals.reserveCapacity(count)
+            for j in 0..<count {
+                vals.append(hier["HIER_\(i)_VAL_\(j)"] ?? "")
+            }
+            hierLayers.append(MRXSHierLayer(index: i, name: name, count: count, values: vals))
             let lower = name.lowercased()
             if lower.contains("zoom") && !lower.contains("mask") {
                 zoomHierIndex = i
@@ -1072,17 +1147,13 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                 let secName = (hier["HIER_\(fHier)_VAL_\(fIdx)_SECTION"] ?? "LAYER_\(fHier)_LEVEL_\(fIdx)_SECTION").uppercased()
                 guard let sec = sections[secName] else { continue }
                 let filterName = sec["FILTER_NAME"] ?? hier["HIER_\(fHier)_VAL_\(fIdx)"] ?? "Channel \(fIdx + 1)"
-                var r = Float(Int(sec["COLOR_R"] ?? "") ?? 0) / 255.0
-                var g = Float(Int(sec["COLOR_G"] ?? "") ?? 0) / 255.0
-                var b = Float(Int(sec["COLOR_B"] ?? "") ?? 0) / 255.0
-                if (r + g + b) <= 0.01 {
-                    let mr = Float(Int(sec["MODIFIED_COLOR_R"] ?? "") ?? 0) / 255.0
-                    let mg = Float(Int(sec["MODIFIED_COLOR_G"] ?? "") ?? 0) / 255.0
-                    let mb = Float(Int(sec["MODIFIED_COLOR_B"] ?? "") ?? 0) / 255.0
-                    if (mr + mg + mb) > 0.01 {
-                        r = mr; g = mg; b = mb
-                    }
-                }
+                let r = Float(Int(sec["COLOR_R"] ?? "") ?? 0) / 255.0
+                let g = Float(Int(sec["COLOR_G"] ?? "") ?? 0) / 255.0
+                let b = Float(Int(sec["COLOR_B"] ?? "") ?? 0) / 255.0
+                let mr = Float(Int(sec["MODIFIED_COLOR_R"] ?? "") ?? 0) / 255.0
+                let mg = Float(Int(sec["MODIFIED_COLOR_G"] ?? "") ?? 0) / 255.0
+                let mb = Float(Int(sec["MODIFIED_COLOR_B"] ?? "") ?? 0) / 255.0
+                let modifyEnabled = (sec["MODIFY"] ?? "ON").trimmingCharacters(in: .whitespacesAndNewlines).uppercased() != "OFF"
                 let storingCh = Int(sec["STORING_CHANNEL_NUMBER"] ?? "") ?? (fIdx % 3)
                 let dataFL = sec["DATA_IN_THIS_FILTER_LEVEL"] ?? "FilterLevel_\(fIdx / 3)"
                 let exNm = parseWavelengthCenter(sec["EXCITATION_WAVELENGTH"])
@@ -1091,7 +1162,9 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                 filters.append(MRXSFilterChannel(
                     index: fIdx,
                     name: filterName,
-                    colorRGB: SIMD3<Float>(r, g, b),
+                    rawColorRGB: SIMD3<Float>(r, g, b),
+                    modifiedColorRGB: SIMD3<Float>(mr, mg, mb),
+                    modifyEnabled: modifyEnabled,
                     storingChannel: storingCh,
                     dataFilterLevel: dataFL,
                     excitationNm: exNm,
@@ -1258,16 +1331,22 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             return map
         }
 
-        // Compute base record offset for each HIER layer.
-        // Primary rule (3DHISTECH fluorescence & brightfield): each HIER layer allocates `zoomCount`
-        // sequential slots in the hier offset table (`order * zoomCount`).
+        // Compute base record offset and Cartesian product stride for each HIER layer.
+        // In 3DHISTECH Index.dat, hier_root is a multi-dimensional array [hier_N]...[hier_1][hier_0]
+        // where HIER_0 (zoom levels) has stride 1 and HIER_1 (filter levels) has stride HIER_0_COUNT.
+        // On 4+ channel fluorescence slides, Filter 3 often references DATA_IN_THIS_FILTER_LEVEL = FilterLevel_3
+        // (slot 3 * zoomCount), leaving FilterLevel_1 and FilterLevel_2 empty!
         var hierBases: [Int: Int] = [:]
         var cumulativeBases: [Int: Int] = [:]
+        var productStrides: [Int: Int] = [:]
         var runningCount = 0
+        var runningProduct = 1
         for (order, layer) in ini.hierLayers.enumerated() {
             hierBases[layer.index] = order * zoomCount
             cumulativeBases[layer.index] = runningCount
+            productStrides[layer.index] = runningProduct
             runningCount += layer.count
+            runningProduct *= max(1, layer.count)
         }
 
         let zoomBase = hierBases[ini.zoomHierIndex] ?? 0
@@ -1279,10 +1358,19 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             }
         }
 
-        // Additional FilterLevel groups (FilterLevel_1, FilterLevel_2, ...)
+        // Additional FilterLevel groups (FilterLevel_1, FilterLevel_3, ...)
         if filterLevelNames.count > 1, let fHier = ini.filterHierIndex {
+            let filterLayer = ini.hierLayers.first(where: { $0.index == fHier })
+            let filterStride = max(zoomCount, productStrides[fHier] ?? zoomCount)
             let cumulativeFilterBase = cumulativeBases[fHier] ?? (hierBases[fHier] ?? (2 * zoomCount))
             let strideFilterBase = hierBases[fHier] ?? cumulativeFilterBase
+
+            func baseHasLevel0Tiles(_ baseSlot: Int) -> Bool {
+                if let map = readHierRecord(at: baseSlot), !map.isEmpty {
+                    return true
+                }
+                return false
+            }
 
             func baseHasAnyTiles(_ baseSlot: Int) -> Bool {
                 for lvl in 0..<zoomCount {
@@ -1294,19 +1382,35 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             }
 
             for groupIdx in 1..<filterLevelNames.count {
-                let groupOffset = (groupIdx - 1) * zoomCount
-                // Prefer exact MIRAX cumulative HIER_k_COUNT offset across all zoom levels;
-                // fall back to fixed `order * zoomCount` only if cumulative slots are completely empty.
-                let cumCandidate = cumulativeFilterBase + groupOffset
-                let strideCandidate = strideFilterBase + groupOffset
-                let chosenBase: Int
-                if baseHasAnyTiles(cumCandidate) {
-                    chosenBase = cumCandidate
-                } else if strideCandidate != cumCandidate && baseHasAnyTiles(strideCandidate) {
-                    chosenBase = strideCandidate
-                } else {
-                    chosenBase = cumCandidate
+                let flName = filterLevelNames[groupIdx]
+                let flLower = flName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+                // Resolve exact HIER_1_VAL_k index (e.g., "FilterLevel_3" -> k = 3)
+                var exactValIdx: Int? = filterLayer?.values.firstIndex(where: {
+                    $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == flLower
+                })
+                if exactValIdx == nil, flLower.hasPrefix("filterlevel_"),
+                   let parsed = Int(flLower.dropFirst("filterlevel_".count)), parsed >= 0 {
+                    exactValIdx = parsed
                 }
+
+                var candidates: [Int] = []
+                func addCandidate(_ slot: Int) {
+                    if slot >= 0 && !candidates.contains(slot) {
+                        candidates.append(slot)
+                    }
+                }
+                if let k = exactValIdx {
+                    addCandidate(zoomBase + k * filterStride)
+                }
+                addCandidate(zoomBase + groupIdx * filterStride)
+                let groupOffset = (groupIdx - 1) * zoomCount
+                addCandidate(cumulativeFilterBase + groupOffset)
+                addCandidate(strideFilterBase + groupOffset)
+
+                let chosenBase = candidates.first(where: { baseHasLevel0Tiles($0) })
+                    ?? candidates.first(where: { baseHasAnyTiles($0) })
+                    ?? (candidates.first ?? (cumulativeFilterBase + groupOffset))
 
                 for lvl in 0..<zoomCount {
                     if let map = readHierRecord(at: chosenBase + lvl) {
@@ -1456,8 +1560,10 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         positionsPerImage: Int,
         vOriginX: Int, vOriginY: Int,
         vW: Int, validW: Int, validH: Int,
-        bestMargin: inout [Float],
-        outRGBA: inout Data
+        weightSum: inout [Float],
+        accumR: inout [Float],
+        accumG: inout [Float],
+        accumB: inout [Float]
     ) {
         let ox0 = max(0, Int(floor(sub.dstX)) - vOriginX)
         let ox1 = min(validW - 1, Int(ceil(sub.dstX + sub.width)) - vOriginX)
@@ -1482,67 +1588,67 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             && abs(sub.srcY - sub.srcY.rounded()) < 1e-4
 
         srcRGBA.withUnsafeBytes { sRaw in
-            outRGBA.withUnsafeMutableBytes { dRaw in
-                bestMargin.withUnsafeMutableBufferPointer { mBuf in
-                    guard let s = sRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                          let d = dRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                          let m = mBuf.baseAddress else { return }
-                    for oy in oy0...oy1 {
-                        let gy = Float(vOriginY + oy) + 0.5
-                        guard gy >= sub.dstY, gy < dstMaxY else { continue }
-                        let my = min(gy - sub.camDstY, camMaxY - gy)
-                        let sy = sub.srcY + (gy - sub.dstY)
-                        let rowBase = oy * vW
+            weightSum.withUnsafeMutableBufferPointer { wBuf in
+                accumR.withUnsafeMutableBufferPointer { rBuf in
+                    accumG.withUnsafeMutableBufferPointer { gBuf in
+                        accumB.withUnsafeMutableBufferPointer { bBuf in
+                            guard let s = sRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                                  let wPtr = wBuf.baseAddress,
+                                  let ar = rBuf.baseAddress,
+                                  let ag = gBuf.baseAddress,
+                                  let ab = bBuf.baseAddress else { return }
+                            for oy in oy0...oy1 {
+                                let gy = Float(vOriginY + oy) + 0.5
+                                guard gy >= sub.dstY, gy < dstMaxY else { continue }
+                                let my = min(gy - sub.camDstY, camMaxY - gy)
+                                let sy = sub.srcY + (gy - sub.dstY)
+                                let rowBase = oy * vW
 
-                        if useNearest {
-                            let iy = min(sHiY, max(sLoY, Int(floor(sy))))
-                            let sRow = iy * rawW
-                            for ox in ox0...ox1 {
-                                let gx = Float(vOriginX + ox) + 0.5
-                                guard gx >= sub.dstX, gx < dstMaxX else { continue }
-                                let margin = min(min(gx - sub.camDstX, camMaxX - gx), my)
-                                let idx = rowBase + ox
-                                guard margin > m[idx] else { continue }
-                                m[idx] = margin
-                                let ix = min(sHiX, max(sLoX, Int(floor(sub.srcX + (gx - sub.dstX)))))
-                                let sIdx = (sRow + ix) * 4
-                                let dIdx = idx * 4
-                                d[dIdx] = s[sIdx]
-                                d[dIdx + 1] = s[sIdx + 1]
-                                d[dIdx + 2] = s[sIdx + 2]
-                                d[dIdx + 3] = 255
-                            }
-                        } else {
-                            let fy = min(Float(sHiY), max(Float(sLoY), sy - 0.5))
-                            let y0 = Int(floor(fy))
-                            let y1 = min(sHiY, y0 + 1)
-                            let ty = fy - Float(y0)
-                            let ity = 1.0 - ty
-                            let sRow0 = y0 * rawW
-                            let sRow1 = y1 * rawW
-                            for ox in ox0...ox1 {
-                                let gx = Float(vOriginX + ox) + 0.5
-                                guard gx >= sub.dstX, gx < dstMaxX else { continue }
-                                let margin = min(min(gx - sub.camDstX, camMaxX - gx), my)
-                                let idx = rowBase + ox
-                                guard margin > m[idx] else { continue }
-                                m[idx] = margin
-                                let fx = min(Float(sHiX), max(Float(sLoX), sub.srcX + (gx - sub.dstX) - 0.5))
-                                let x0 = Int(floor(fx))
-                                let x1 = min(sHiX, x0 + 1)
-                                let tx = fx - Float(x0)
-                                let itx = 1.0 - tx
-                                let w00 = itx * ity, w10 = tx * ity, w01 = itx * ty, w11 = tx * ty
-                                let i00 = (sRow0 + x0) * 4, i10 = (sRow0 + x1) * 4
-                                let i01 = (sRow1 + x0) * 4, i11 = (sRow1 + x1) * 4
-                                let r = Float(s[i00]) * w00 + Float(s[i10]) * w10 + Float(s[i01]) * w01 + Float(s[i11]) * w11
-                                let g = Float(s[i00 + 1]) * w00 + Float(s[i10 + 1]) * w10 + Float(s[i01 + 1]) * w01 + Float(s[i11 + 1]) * w11
-                                let b = Float(s[i00 + 2]) * w00 + Float(s[i10 + 2]) * w10 + Float(s[i01 + 2]) * w01 + Float(s[i11 + 2]) * w11
-                                let dIdx = idx * 4
-                                d[dIdx] = UInt8(clamping: Int(r + 0.5))
-                                d[dIdx + 1] = UInt8(clamping: Int(g + 0.5))
-                                d[dIdx + 2] = UInt8(clamping: Int(b + 0.5))
-                                d[dIdx + 3] = 255
+                                if useNearest {
+                                    let iy = min(sHiY, max(sLoY, Int(floor(sy))))
+                                    let sRow = iy * rawW
+                                    for ox in ox0...ox1 {
+                                        let gx = Float(vOriginX + ox) + 0.5
+                                        guard gx >= sub.dstX, gx < dstMaxX else { continue }
+                                        let w = max(1e-3, min(min(gx - sub.camDstX, camMaxX - gx), my))
+                                        let idx = rowBase + ox
+                                        let ix = min(sHiX, max(sLoX, Int(floor(sub.srcX + (gx - sub.dstX)))))
+                                        let sIdx = (sRow + ix) * 4
+                                        wPtr[idx] += w
+                                        ar[idx] += Float(s[sIdx]) * w
+                                        ag[idx] += Float(s[sIdx + 1]) * w
+                                        ab[idx] += Float(s[sIdx + 2]) * w
+                                    }
+                                } else {
+                                    let fy = min(Float(sHiY), max(Float(sLoY), sy - 0.5))
+                                    let y0 = Int(floor(fy))
+                                    let y1 = min(sHiY, y0 + 1)
+                                    let ty = fy - Float(y0)
+                                    let ity = 1.0 - ty
+                                    let sRow0 = y0 * rawW
+                                    let sRow1 = y1 * rawW
+                                    for ox in ox0...ox1 {
+                                        let gx = Float(vOriginX + ox) + 0.5
+                                        guard gx >= sub.dstX, gx < dstMaxX else { continue }
+                                        let w = max(1e-3, min(min(gx - sub.camDstX, camMaxX - gx), my))
+                                        let idx = rowBase + ox
+                                        let fx = min(Float(sHiX), max(Float(sLoX), sub.srcX + (gx - sub.dstX) - 0.5))
+                                        let x0 = Int(floor(fx))
+                                        let x1 = min(sHiX, x0 + 1)
+                                        let tx = fx - Float(x0)
+                                        let itx = 1.0 - tx
+                                        let w00 = itx * ity, w10 = tx * ity, w01 = itx * ty, w11 = tx * ty
+                                        let i00 = (sRow0 + x0) * 4, i10 = (sRow0 + x1) * 4
+                                        let i01 = (sRow1 + x0) * 4, i11 = (sRow1 + x1) * 4
+                                        let r = Float(s[i00]) * w00 + Float(s[i10]) * w10 + Float(s[i01]) * w01 + Float(s[i11]) * w11
+                                        let g = Float(s[i00 + 1]) * w00 + Float(s[i10 + 1]) * w10 + Float(s[i01 + 1]) * w01 + Float(s[i11 + 1]) * w11
+                                        let b = Float(s[i00 + 2]) * w00 + Float(s[i10 + 2]) * w10 + Float(s[i01 + 2]) * w01 + Float(s[i11 + 2]) * w11
+                                        wPtr[idx] += w
+                                        ar[idx] += r * w
+                                        ag[idx] += g * w
+                                        ab[idx] += b * w
+                                    }
+                                }
                             }
                         }
                     }
@@ -1557,8 +1663,10 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         positionsPerImage: Int,
         vOriginX: Int, vOriginY: Int,
         vW: Int, validW: Int, validH: Int,
-        bestMargin: inout [Float],
-        outPlanes: inout [Data]
+        weightSum: inout [Float],
+        accumR: inout [Float],
+        accumG: inout [Float],
+        accumB: inout [Float]
     ) {
         let ox0 = max(0, Int(floor(sub.dstX)) - vOriginX)
         let ox1 = min(validW - 1, Int(ceil(sub.dstX + sub.width)) - vOriginX)
@@ -1582,23 +1690,20 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             && abs(sub.srcX - sub.srcX.rounded()) < 1e-4
             && abs(sub.srcY - sub.srcY.rounded()) < 1e-4
 
-        var outR = outPlanes[0]
-        var outG = outPlanes[1]
-        var outB = outPlanes[2]
         srcPlanes[0].withUnsafeBytes { srRaw in
             srcPlanes[1].withUnsafeBytes { sgRaw in
                 srcPlanes[2].withUnsafeBytes { sbRaw in
-                    outR.withUnsafeMutableBytes { drRaw in
-                        outG.withUnsafeMutableBytes { dgRaw in
-                            outB.withUnsafeMutableBytes { dbRaw in
-                                bestMargin.withUnsafeMutableBufferPointer { mBuf in
+                    weightSum.withUnsafeMutableBufferPointer { wBuf in
+                        accumR.withUnsafeMutableBufferPointer { rBuf in
+                            accumG.withUnsafeMutableBufferPointer { gBuf in
+                                accumB.withUnsafeMutableBufferPointer { bBuf in
                                     guard let sr = srRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
                                           let sg = sgRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
                                           let sb = sbRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                                          let dr = drRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                                          let dg = dgRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                                          let db = dbRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                                          let m = mBuf.baseAddress else { return }
+                                          let wPtr = wBuf.baseAddress,
+                                          let ar = rBuf.baseAddress,
+                                          let ag = gBuf.baseAddress,
+                                          let ab = bBuf.baseAddress else { return }
                                     for oy in oy0...oy1 {
                                         let gy = Float(vOriginY + oy) + 0.5
                                         guard gy >= sub.dstY, gy < dstMaxY else { continue }
@@ -1612,15 +1717,14 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                                             for ox in ox0...ox1 {
                                                 let gx = Float(vOriginX + ox) + 0.5
                                                 guard gx >= sub.dstX, gx < dstMaxX else { continue }
-                                                let margin = min(min(gx - sub.camDstX, camMaxX - gx), my)
+                                                let w = max(1e-3, min(min(gx - sub.camDstX, camMaxX - gx), my))
                                                 let idx = rowBase + ox
-                                                guard margin > m[idx] else { continue }
-                                                m[idx] = margin
                                                 let ix = min(sHiX, max(sLoX, Int(floor(sub.srcX + (gx - sub.dstX)))))
                                                 let sIdx = sRow + ix
-                                                dr[idx] = sr[sIdx]
-                                                dg[idx] = sg[sIdx]
-                                                db[idx] = sb[sIdx]
+                                                wPtr[idx] += w
+                                                ar[idx] += Float(sr[sIdx]) * w
+                                                ag[idx] += Float(sg[sIdx]) * w
+                                                ab[idx] += Float(sb[sIdx]) * w
                                             }
                                         } else {
                                             let fy = min(Float(sHiY), max(Float(sLoY), sy - 0.5))
@@ -1633,10 +1737,8 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                                             for ox in ox0...ox1 {
                                                 let gx = Float(vOriginX + ox) + 0.5
                                                 guard gx >= sub.dstX, gx < dstMaxX else { continue }
-                                                let margin = min(min(gx - sub.camDstX, camMaxX - gx), my)
+                                                let w = max(1e-3, min(min(gx - sub.camDstX, camMaxX - gx), my))
                                                 let idx = rowBase + ox
-                                                guard margin > m[idx] else { continue }
-                                                m[idx] = margin
                                                 let fx = min(Float(sHiX), max(Float(sLoX), sub.srcX + (gx - sub.dstX) - 0.5))
                                                 let x0 = Int(floor(fx))
                                                 let x1 = min(sHiX, x0 + 1)
@@ -1648,9 +1750,10 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                                                 let r = Float(sr[i00]) * w00 + Float(sr[i10]) * w10 + Float(sr[i01]) * w01 + Float(sr[i11]) * w11
                                                 let g = Float(sg[i00]) * w00 + Float(sg[i10]) * w10 + Float(sg[i01]) * w01 + Float(sg[i11]) * w11
                                                 let b = Float(sb[i00]) * w00 + Float(sb[i10]) * w10 + Float(sb[i01]) * w01 + Float(sb[i11]) * w11
-                                                dr[idx] = UInt8(clamping: Int(r + 0.5))
-                                                dg[idx] = UInt8(clamping: Int(g + 0.5))
-                                                db[idx] = UInt8(clamping: Int(b + 0.5))
+                                                wPtr[idx] += w
+                                                ar[idx] += r * w
+                                                ag[idx] += g * w
+                                                ab[idx] += b * w
                                             }
                                         }
                                     }
@@ -1661,9 +1764,6 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                 }
             }
         }
-        outPlanes[0] = outR
-        outPlanes[1] = outG
-        outPlanes[2] = outB
     }
 
     private static func compositeSubtileFluorescence16(
@@ -1672,8 +1772,10 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         positionsPerImage: Int,
         vOriginX: Int, vOriginY: Int,
         vW: Int, validW: Int, validH: Int,
-        bestMargin: inout [Float],
-        outPlanes: inout [Data]
+        weightSum: inout [Float],
+        accumR: inout [Float],
+        accumG: inout [Float],
+        accumB: inout [Float]
     ) {
         let rawW = rawTile.width
         let rawH = rawTile.height
@@ -1719,23 +1821,20 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             return
         }
 
-        var outR = outPlanes[0]
-        var outG = outPlanes[1]
-        var outB = outPlanes[2]
         srcPlanes16[0].withUnsafeBytes { srRaw in
             srcPlanes16[1].withUnsafeBytes { sgRaw in
                 srcPlanes16[2].withUnsafeBytes { sbRaw in
-                    outR.withUnsafeMutableBytes { drRaw in
-                        outG.withUnsafeMutableBytes { dgRaw in
-                            outB.withUnsafeMutableBytes { dbRaw in
-                                bestMargin.withUnsafeMutableBufferPointer { mBuf in
+                    weightSum.withUnsafeMutableBufferPointer { wBuf in
+                        accumR.withUnsafeMutableBufferPointer { rBuf in
+                            accumG.withUnsafeMutableBufferPointer { gBuf in
+                                accumB.withUnsafeMutableBufferPointer { bBuf in
                                     guard let sr = srRaw.baseAddress?.assumingMemoryBound(to: UInt16.self),
                                           let sg = sgRaw.baseAddress?.assumingMemoryBound(to: UInt16.self),
                                           let sb = sbRaw.baseAddress?.assumingMemoryBound(to: UInt16.self),
-                                          let dr = drRaw.baseAddress?.assumingMemoryBound(to: UInt16.self),
-                                          let dg = dgRaw.baseAddress?.assumingMemoryBound(to: UInt16.self),
-                                          let db = dbRaw.baseAddress?.assumingMemoryBound(to: UInt16.self),
-                                          let m = mBuf.baseAddress else { return }
+                                          let wPtr = wBuf.baseAddress,
+                                          let ar = rBuf.baseAddress,
+                                          let ag = gBuf.baseAddress,
+                                          let ab = bBuf.baseAddress else { return }
                                     for oy in oy0...oy1 {
                                         let gy = Float(vOriginY + oy) + 0.5
                                         guard gy >= sub.dstY, gy < dstMaxY else { continue }
@@ -1749,15 +1848,14 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                                             for ox in ox0...ox1 {
                                                 let gx = Float(vOriginX + ox) + 0.5
                                                 guard gx >= sub.dstX, gx < dstMaxX else { continue }
-                                                let margin = min(min(gx - sub.camDstX, camMaxX - gx), my)
+                                                let w = max(1e-3, min(min(gx - sub.camDstX, camMaxX - gx), my))
                                                 let idx = rowBase + ox
-                                                guard margin > m[idx] else { continue }
-                                                m[idx] = margin
                                                 let ix = min(sHiX, max(sLoX, Int(floor(sub.srcX + (gx - sub.dstX)))))
                                                 let sIdx = sRow + ix
-                                                dr[idx] = sr[sIdx]
-                                                dg[idx] = sg[sIdx]
-                                                db[idx] = sb[sIdx]
+                                                wPtr[idx] += w
+                                                ar[idx] += Float(UInt16(littleEndian: sr[sIdx])) * w
+                                                ag[idx] += Float(UInt16(littleEndian: sg[sIdx])) * w
+                                                ab[idx] += Float(UInt16(littleEndian: sb[sIdx])) * w
                                             }
                                         } else {
                                             let fy = min(Float(sHiY), max(Float(sLoY), sy - 0.5))
@@ -1770,10 +1868,8 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                                             for ox in ox0...ox1 {
                                                 let gx = Float(vOriginX + ox) + 0.5
                                                 guard gx >= sub.dstX, gx < dstMaxX else { continue }
-                                                let margin = min(min(gx - sub.camDstX, camMaxX - gx), my)
+                                                let w = max(1e-3, min(min(gx - sub.camDstX, camMaxX - gx), my))
                                                 let idx = rowBase + ox
-                                                guard margin > m[idx] else { continue }
-                                                m[idx] = margin
                                                 let fx = min(Float(sHiX), max(Float(sLoX), sub.srcX + (gx - sub.dstX) - 0.5))
                                                 let x0 = Int(floor(fx))
                                                 let x1 = min(sHiX, x0 + 1)
@@ -1794,9 +1890,10 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                                                     + Float(UInt16(littleEndian: sb[i10])) * w10
                                                     + Float(UInt16(littleEndian: sb[i01])) * w01
                                                     + Float(UInt16(littleEndian: sb[i11])) * w11
-                                                dr[idx] = UInt16(clamping: Int(r + 0.5)).littleEndian
-                                                dg[idx] = UInt16(clamping: Int(g + 0.5)).littleEndian
-                                                db[idx] = UInt16(clamping: Int(b + 0.5)).littleEndian
+                                                wPtr[idx] += w
+                                                ar[idx] += r * w
+                                                ag[idx] += g * w
+                                                ab[idx] += b * w
                                             }
                                         }
                                     }
@@ -1807,12 +1904,39 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                 }
             }
         }
-        outPlanes[0] = outR
-        outPlanes[1] = outG
-        outPlanes[2] = outB
     }
 
     // MARK: - Helpers
+
+    /// Detects explicit `<filterName>-<color>` annotations in microscopy slide filenames
+    /// (e.g. `CD14-520-GREEN+CD15-690-RED+CD11B-620-MAGENTA`).
+    private static func colorHintFromSlideTitle(_ title: String, filterName: String) -> SIMD3<Float>? {
+        let cleanFilter = filterName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard cleanFilter.count >= 2 else { return nil }
+        let tokens = title.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        guard tokens.count >= 2 else { return nil }
+        let colorMap: [String: SIMD3<Float>] = [
+            "blue": SIMD3<Float>(0.15, 0.45, 1.00),
+            "dapi": SIMD3<Float>(0.15, 0.45, 1.00),
+            "green": SIMD3<Float>(0.10, 0.95, 0.25),
+            "yellow": SIMD3<Float>(1.00, 0.85, 0.10),
+            "gold": SIMD3<Float>(1.00, 0.85, 0.10),
+            "orange": SIMD3<Float>(1.00, 0.45, 0.10),
+            "magenta": SIMD3<Float>(1.00, 0.15, 0.90),
+            "purple": SIMD3<Float>(0.80, 0.20, 1.00),
+            "pink": SIMD3<Float>(1.00, 0.25, 0.75),
+            "red": SIMD3<Float>(1.00, 0.15, 0.18),
+            "cyan": SIMD3<Float>(0.05, 0.92, 0.98),
+            "aqua": SIMD3<Float>(0.05, 0.92, 0.98),
+            "white": SIMD3<Float>(0.96, 0.96, 0.96)
+        ]
+        for i in 0..<(tokens.count - 1) where tokens[i] == cleanFilter {
+            if let rgb = colorMap[tokens[i + 1]] {
+                return rgb
+            }
+        }
+        return nil
+    }
 
     private static func buildCaseInsensitiveLookupMap(in directory: URL) -> [String: URL] {
         guard let items = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else {

@@ -73,6 +73,10 @@
 "Label" = "Label";
 "Toggle channel visibility" = "Toggle channel visibility";
 "Change pseudocolor" = "Change pseudocolor";
+"Click to rename channel" = "Click to rename channel";
+"Rename Channel" = "Rename Channel";
+"Restore default channel name" = "Restore default channel name";
+"Custom Color" = "Custom Color";
 "Solo this channel (click again to restore)" = "Solo this channel (click again to restore)";
 "Min" = "Min";
 "Max" = "Max";

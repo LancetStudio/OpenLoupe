@@ -16,7 +16,7 @@ enum OpenLoupeDesign {
     static let sheetContentInset: CGFloat = 24
     static let formMaxWidth: CGFloat = 680
 
-    static let primaryTint: Color = .blue
+    static let primaryTint: Color = .accentColor
     static let enabledSwitchTint: Color = .green
 }
 
@@ -88,7 +88,39 @@ extension View {
     }
 }
 
-// MARK: - Capsule Action Buttons (Prominent Blue + Soft Neutral Pill)
+// MARK: - Capsule Action Buttons (Native Prominent + Soft Neutral Pill)
+
+struct ProminentCapsuleActionModifier: ViewModifier {
+    var controlSize: ControlSize = .large
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            content
+                .controlSize(controlSize)
+                .buttonBorderShape(.capsule)
+                .buttonStyle(.glassProminent)
+        } else {
+            content
+                .controlSize(controlSize)
+                .buttonBorderShape(.capsule)
+                .buttonStyle(.borderedProminent)
+        }
+        #else
+        content
+            .controlSize(controlSize)
+            .buttonBorderShape(.capsule)
+            .buttonStyle(.borderedProminent)
+        #endif
+    }
+}
+
+extension View {
+    func prominentCapsuleActionButton(controlSize: ControlSize = .large) -> some View {
+        modifier(ProminentCapsuleActionModifier(controlSize: controlSize))
+    }
+}
 
 struct ProminentCapsuleButtonStyle: ButtonStyle {
     var tint: Color = OpenLoupeDesign.primaryTint
@@ -96,32 +128,17 @@ struct ProminentCapsuleButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
-        let base = configuration.label
+        configuration.label
             .font(.body.weight(.semibold))
             .foregroundStyle(.white)
             .frame(maxWidth: .infinity)
             .frame(height: height)
             .padding(.horizontal, 16)
+            .background(Capsule().fill(tint))
             .contentShape(Capsule())
-
-        Group {
-            #if compiler(>=6.2)
-            if #available(macOS 26.0, *) {
-                base
-                    .background(Capsule().fill(tint))
-                    .glassEffect(.clear.tint(tint).interactive(isEnabled), in: Capsule())
-            } else {
-                base
-                    .background(Capsule().fill(tint))
-            }
-            #else
-            base
-                .background(Capsule().fill(tint))
-            #endif
-        }
-        .opacity(isEnabled ? (configuration.isPressed ? 0.84 : 1.0) : 0.45)
-        .scaleEffect(configuration.isPressed ? 0.99 : 1.0)
-        .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+            .opacity(isEnabled ? (configuration.isPressed ? 0.84 : 1.0) : 0.45)
+            .scaleEffect(configuration.isPressed ? 0.99 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }
 
