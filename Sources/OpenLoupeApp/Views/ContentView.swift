@@ -183,24 +183,10 @@ struct ContentView: View {
             Spacer()
 
             VStack(spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 22, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [Color.accentColor.opacity(0.22), Color.cyan.opacity(0.12)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                        .frame(width: 82, height: 82)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                                .stroke(Color.accentColor.opacity(0.35), lineWidth: 1)
-                        )
-                    Image(systemName: "magnifyingglass.circle.fill")
-                        .font(.system(size: 42, weight: .light))
-                        .foregroundStyle(Color.accentColor)
-                }
+                Image(nsImage: NSApp.applicationIconImage)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: 92, height: 92)
 
                 Text("OpenLoupe")
                     .font(.system(size: 28, weight: .semibold, design: .rounded))
