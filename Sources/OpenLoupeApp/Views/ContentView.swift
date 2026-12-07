@@ -227,7 +227,18 @@ struct ContentView: View {
 
     @ToolbarContentBuilder
     private var viewerToolbar: some ToolbarContent {
-        ToolbarItemGroup(placement: .navigation) {
+        if controller.metadata != nil {
+            ToolbarItem(placement: .navigation) {
+                Button {
+                    controller.closeSlide()
+                } label: {
+                    Label("Back", systemImage: "chevron.backward")
+                }
+                .help("Back to Recent Slides (⌥⌘W)")
+            }
+        }
+
+        ToolbarItem(placement: .navigation) {
             Button {
                 controller.openPanelForFile()
             } label: {
@@ -290,12 +301,45 @@ struct ContentView: View {
 
 private struct ViewerHUDOverlay: View {
     var controller: SlideDocumentController
+    @State private var isEditingMagnification = false
+    @State private var magnificationDraft = ""
+    @FocusState private var isMagnificationFieldFocused: Bool
 
     private var zoomLabelText: String {
-        if let mag = controller.currentEffectiveMagnification {
-            return mag >= 10 ? String(format: "%.1f×", mag) : String(format: "%.2f×", mag)
+        SlideMagnification.formatMagnification(controller.currentDisplayMagnification)
+    }
+
+    private func beginMagnificationEdit() {
+        magnificationDraft = SlideMagnification.formatEditableDraft(controller.currentDisplayMagnification)
+        isEditingMagnification = true
+        DispatchQueue.main.async {
+            isMagnificationFieldFocused = true
         }
-        return "\(Int((controller.viewport.scale * 100).rounded()))%"
+    }
+
+    private func cancelMagnificationEdit() {
+        isEditingMagnification = false
+        isMagnificationFieldFocused = false
+    }
+
+    private func commitMagnificationEdit() {
+        guard isEditingMagnification else { return }
+        let draft = magnificationDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        isEditingMagnification = false
+        isMagnificationFieldFocused = false
+        if !draft.isEmpty {
+            controller.applyMagnificationInput(draft)
+        }
+    }
+
+    private func isPresetActive(_ preset: Double) -> Bool {
+        let current = controller.currentDisplayMagnification
+        guard preset > 0, current.isFinite else { return false }
+        return abs(current - preset) / preset < 0.015
+    }
+
+    private var isOneToOneActive: Bool {
+        abs(controller.viewport.scale - 1.0) < 0.015
     }
 
     var body: some View {
@@ -334,11 +378,15 @@ private struct ViewerHUDOverlay: View {
             }
         }
         .padding(OpenLoupeDesign.pageContentInset)
+        .onChange(of: controller.slideGeneration) { _, _ in
+            cancelMagnificationEdit()
+        }
     }
 
     private var bottomControlCapsule: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             Button {
+                cancelMagnificationEdit()
                 controller.zoom(by: 0.65)
             } label: {
                 Image(systemName: "minus")
@@ -349,18 +397,10 @@ private struct ViewerHUDOverlay: View {
             .buttonStyle(.plain)
             .help("Zoom Out (⌘-)")
 
-            Button {
-                controller.fitToWindow()
-            } label: {
-                Text(zoomLabelText)
-                    .font(.subheadline.monospacedDigit().weight(.medium))
-                    .frame(minWidth: 56, minHeight: 28)
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .help("Fit Slide to Window (⌘0)")
+            magnificationInputPill
 
             Button {
+                cancelMagnificationEdit()
                 controller.zoom(by: 1.54)
             } label: {
                 Image(systemName: "plus")
@@ -375,12 +415,38 @@ private struct ViewerHUDOverlay: View {
                 .frame(height: 16)
                 .padding(.horizontal, 2)
 
+            ForEach(SlideDocumentController.defaultMagnificationPresets, id: \.self) { preset in
+                let active = isPresetActive(preset)
+                Button {
+                    cancelMagnificationEdit()
+                    controller.zoomToMagnification(preset)
+                } label: {
+                    Text("\(Int(preset))×")
+                        .font(.footnote.monospacedDigit().weight(active ? .semibold : .medium))
+                        .foregroundStyle(active ? OpenLoupeDesign.primaryTint : Color.primary)
+                        .padding(.horizontal, 7)
+                        .frame(height: 28)
+                        .background(
+                            Capsule()
+                                .fill(active ? OpenLoupeDesign.primaryTint.opacity(0.16) : Color.clear)
+                        )
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help(String(format: NSLocalizedString("Zoom to %lld×", comment: ""), Int64(preset)))
+            }
+
+            Divider()
+                .frame(height: 16)
+                .padding(.horizontal, 2)
+
             Button {
+                cancelMagnificationEdit()
                 controller.fitToWindow()
             } label: {
                 Text("Fit")
                     .font(.footnote.weight(.medium))
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, 7)
                     .frame(height: 28)
                     .contentShape(Capsule())
             }
@@ -388,12 +454,18 @@ private struct ViewerHUDOverlay: View {
             .help("Fit to Window (⌘0)")
 
             Button {
+                cancelMagnificationEdit()
                 controller.zoomTo1To1()
             } label: {
                 Text("1:1")
-                    .font(.footnote.monospacedDigit().weight(.medium))
-                    .padding(.horizontal, 8)
+                    .font(.footnote.monospacedDigit().weight(isOneToOneActive ? .semibold : .medium))
+                    .foregroundStyle(isOneToOneActive ? OpenLoupeDesign.primaryTint : Color.primary)
+                    .padding(.horizontal, 7)
                     .frame(height: 28)
+                    .background(
+                        Capsule()
+                            .fill(isOneToOneActive ? OpenLoupeDesign.primaryTint.opacity(0.16) : Color.clear)
+                    )
                     .contentShape(Capsule())
             }
             .buttonStyle(.plain)
@@ -402,6 +474,83 @@ private struct ViewerHUDOverlay: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
         .floatingGlassCapsule(interactive: true)
+    }
+
+    @ViewBuilder
+    private var magnificationInputPill: some View {
+        if isEditingMagnification {
+            HStack(spacing: 3) {
+                TextField("10", text: $magnificationDraft)
+                    .textFieldStyle(.plain)
+                    .font(.subheadline.monospacedDigit().weight(.medium))
+                    .multilineTextAlignment(.trailing)
+                    .frame(width: 46)
+                    .focused($isMagnificationFieldFocused)
+                    .onSubmit {
+                        commitMagnificationEdit()
+                    }
+                    .onExitCommand {
+                        cancelMagnificationEdit()
+                    }
+
+                Text("×")
+                    .font(.subheadline.monospacedDigit().weight(.medium))
+                    .foregroundStyle(.secondary)
+
+                Button {
+                    commitMagnificationEdit()
+                } label: {
+                    Image(systemName: "return")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(OpenLoupeDesign.primaryTint)
+                        .frame(width: 18, height: 18)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("Apply Magnification")
+            }
+            .padding(.leading, 8)
+            .padding(.trailing, 5)
+            .frame(height: 28)
+            .background(
+                Capsule()
+                    .fill(Color.primary.opacity(0.10))
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(OpenLoupeDesign.primaryTint.opacity(0.75), lineWidth: 1.25)
+            )
+            .onAppear {
+                DispatchQueue.main.async {
+                    isMagnificationFieldFocused = true
+                }
+            }
+            .onChange(of: isMagnificationFieldFocused) { _, focused in
+                if !focused && isEditingMagnification {
+                    commitMagnificationEdit()
+                }
+            }
+        } else {
+            Button {
+                beginMagnificationEdit()
+            } label: {
+                Text(zoomLabelText)
+                    .font(.subheadline.monospacedDigit().weight(.medium))
+                    .padding(.horizontal, 8)
+                    .frame(minWidth: 62, minHeight: 28)
+                    .background(
+                        Capsule()
+                            .fill(Color.primary.opacity(0.07))
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
+                    )
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("Click to enter custom magnification")
+        }
     }
 }
 

@@ -30,6 +30,12 @@
 "Toggle Channels & Info Inspector (⌥⌘I)" = "Toggle Channels & Info Inspector (⌥⌘I)";
 "Zoom Out (⌘-)" = "Zoom Out (⌘-)";
 "Zoom In (⌘+)" = "Zoom In (⌘+)";
+"Back" = "Back";
+"Back to Recent Slides" = "Back to Recent Slides";
+"Back to Recent Slides (⌥⌘W)" = "Back to Recent Slides (⌥⌘W)";
+"Click to enter custom magnification" = "Click to enter custom magnification";
+"Apply Magnification" = "Apply Magnification";
+"Zoom to %lld×" = "Zoom to %lld×";
 
 /* Welcome & Alerts */
 "Drop a whole-slide image or MRXS folder here to inspect" = "Drop a whole-slide image or MRXS folder here to inspect";

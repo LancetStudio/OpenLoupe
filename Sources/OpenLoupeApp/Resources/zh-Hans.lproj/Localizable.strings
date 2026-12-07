@@ -30,6 +30,12 @@
 "Toggle Channels & Info Inspector (⌥⌘I)" = "显示/隐藏荧光通道与信息侧栏 (⌥⌘I)";
 "Zoom Out (⌘-)" = "缩小 (⌘-)";
 "Zoom In (⌘+)" = "放大 (⌘+)";
+"Back" = "返回";
+"Back to Recent Slides" = "返回最近切片";
+"Back to Recent Slides (⌥⌘W)" = "返回欢迎页与最近切片 (⌥⌘W)";
+"Click to enter custom magnification" = "点击手动输入放大倍率";
+"Apply Magnification" = "应用放大倍率";
+"Zoom to %lld×" = "缩放到 %lld×";
 
 /* Welcome & Alerts */
 "Drop a whole-slide image or MRXS folder here to inspect" = "将全景病理/荧光切片或 MRXS 数据文件夹拖入此处浏览";

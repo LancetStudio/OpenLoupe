@@ -216,6 +216,8 @@ public final class SlideDocumentController {
         autoContrastTask?.cancel()
         isComputingAutoContrast = false
         pendingAutoFit = false
+        showExportSheet = false
+        canvasPointSize = .zero
         reader = nil
         metadata = nil
         channelSettings = []
@@ -252,6 +254,17 @@ public final class SlideDocumentController {
 
     // MARK: - Viewport Controls
 
+    public static let defaultMagnificationPresets: [Double] = SlideMagnification.defaultPresets
+
+    private var scaleBounds: (min: Double, max: Double) {
+        guard let meta = metadata else { return (0.002, 25.0) }
+        let effectiveW = canvasPointSize.width > 10 ? Double(canvasPointSize.width) : 1200.0
+        let effectiveH = canvasPointSize.height > 10 ? Double(canvasPointSize.height) : 800.0
+        let minScale = min(0.002, (min(effectiveW, effectiveH) * 0.25) / Double(max(1, max(meta.baseWidth, meta.baseHeight))))
+        let maxScale = 25.0
+        return (minScale, maxScale)
+    }
+
     public func fitToWindow() {
         guard let meta = metadata else { return }
         let viewW = max(200.0, Double(canvasPointSize.width))
@@ -267,25 +280,17 @@ public final class SlideDocumentController {
         requestRender()
     }
 
-    public func zoomTo1To1() {
-        guard metadata != nil else { return }
-        pendingAutoFit = false
-        viewport.scale = 1.0
-        requestRender()
-    }
-
-    public func zoom(by factor: Double, anchorInView: CGPoint? = nil) {
-        guard let meta = metadata else { return }
+    public func setScale(_ proposedScale: Double, anchorInView: CGPoint? = nil) {
+        guard metadata != nil, proposedScale.isFinite, proposedScale > 0 else { return }
         pendingAutoFit = false
         let oldScale = viewport.scale
-        let effectiveW = canvasPointSize.width > 10 ? Double(canvasPointSize.width) : 1200.0
-        let effectiveH = canvasPointSize.height > 10 ? Double(canvasPointSize.height) : 800.0
-        let minScale = min(0.002, (min(effectiveW, effectiveH) * 0.25) / Double(max(meta.baseWidth, meta.baseHeight)))
-        let maxScale = 16.0
-        let newScale = min(max(oldScale * factor, minScale), maxScale)
+        let bounds = scaleBounds
+        let newScale = min(max(proposedScale, bounds.min), bounds.max)
         guard abs(newScale - oldScale) > 1e-9 else { return }
 
         if let anchor = anchorInView {
+            let effectiveW = canvasPointSize.width > 10 ? Double(canvasPointSize.width) : 1200.0
+            let effectiveH = canvasPointSize.height > 10 ? Double(canvasPointSize.height) : 800.0
             let dxView = Double(anchor.x) - effectiveW * 0.5
             let dyView = Double(anchor.y) - effectiveH * 0.5
             let slideX = viewport.centerX + dxView / oldScale
@@ -296,6 +301,32 @@ public final class SlideDocumentController {
         viewport.scale = newScale
         clampViewportCenter()
         requestRender()
+    }
+
+    public func zoomTo1To1() {
+        setScale(1.0)
+    }
+
+    public func zoomToMagnification(_ magnification: Double) {
+        guard magnification.isFinite, magnification > 0 else { return }
+        setScale(magnification / effectiveBaseMagnification)
+    }
+
+    @discardableResult
+    public func applyMagnificationInput(_ rawText: String) -> Bool {
+        guard let targetScale = SlideMagnification.parseInputToScale(
+            rawText,
+            baseMagnification: effectiveBaseMagnification
+        ) else {
+            return false
+        }
+        setScale(targetScale)
+        return true
+    }
+
+    public func zoom(by factor: Double, anchorInView: CGPoint? = nil) {
+        guard factor.isFinite, factor > 0 else { return }
+        setScale(viewport.scale * factor, anchorInView: anchorInView)
     }
 
     public func pan(deltaViewPoints: CGSize) {
@@ -325,9 +356,20 @@ public final class SlideDocumentController {
         viewport.centerY = min(max(viewport.centerY, -marginY), Double(meta.baseHeight) + marginY)
     }
 
+    public var effectiveBaseMagnification: Double {
+        SlideMagnification.effectiveBaseMagnification(
+            objectiveMagnification: metadata?.objectiveMagnification,
+            micronsPerPixelX: metadata?.micronsPerPixelX
+        )
+    }
+
+    public var currentDisplayMagnification: Double {
+        effectiveBaseMagnification * viewport.scale
+    }
+
     public var currentEffectiveMagnification: Double? {
-        guard let obj = metadata?.objectiveMagnification, obj > 0 else { return nil }
-        return obj * viewport.scale
+        guard metadata != nil else { return nil }
+        return currentDisplayMagnification
     }
 
     public var currentScaleBar: (pixels: Double, label: String)? {

@@ -105,6 +105,14 @@ private struct SlideMenuCommands: Commands {
         }
 
         CommandMenu("View") {
+            Button("Back to Recent Slides") {
+                controller?.closeSlide()
+            }
+            .keyboardShortcut("[", modifiers: [.command])
+            .disabled(controller?.metadata == nil)
+
+            Divider()
+
             Button("Zoom In") {
                 controller?.zoom(by: 1.5)
             }
@@ -128,6 +136,15 @@ private struct SlideMenuCommands: Commands {
             }
             .keyboardShortcut("1", modifiers: [.command])
             .disabled(controller?.metadata == nil)
+
+            Divider()
+
+            ForEach(SlideDocumentController.defaultMagnificationPresets, id: \.self) { preset in
+                Button("\(Int(preset))×") {
+                    controller?.zoomToMagnification(preset)
+                }
+                .disabled(controller?.metadata == nil)
+            }
 
             Divider()
 

@@ -1280,6 +1280,56 @@ final class OpenLoupeCoreTests: XCTestCase {
         XCTAssertEqual(gVal, 42000)
     }
 
+    func testSlideMagnificationPresetsFormattingAndChineseIMEInputParsing() {
+        XCTAssertEqual(SlideMagnification.defaultPresets, [5, 10, 15, 20])
+
+        // Base magnification precedence: objective > 10/mpp > 20x default
+        XCTAssertEqual(
+            SlideMagnification.effectiveBaseMagnification(objectiveMagnification: 20, micronsPerPixelX: 0.274),
+            20.0,
+            accuracy: 1e-9
+        )
+        XCTAssertEqual(
+            SlideMagnification.effectiveBaseMagnification(objectiveMagnification: nil, micronsPerPixelX: 0.25),
+            40.0,
+            accuracy: 1e-9
+        )
+        XCTAssertEqual(
+            SlideMagnification.effectiveBaseMagnification(objectiveMagnification: nil, micronsPerPixelX: nil),
+            20.0,
+            accuracy: 1e-9
+        )
+
+        // Formatting
+        XCTAssertEqual(SlideMagnification.formatMagnification(0.14), "0.14×")
+        XCTAssertEqual(SlideMagnification.formatMagnification(5.0), "5.0×")
+        XCTAssertEqual(SlideMagnification.formatMagnification(12.5), "12.5×")
+        XCTAssertEqual(SlideMagnification.formatMagnification(120.0), "120×")
+        XCTAssertEqual(SlideMagnification.formatEditableDraft(0.14), "0.14")
+        XCTAssertEqual(SlideMagnification.formatEditableDraft(10.0), "10")
+        XCTAssertEqual(SlideMagnification.formatEditableDraft(12.5), "12.5")
+
+        // Parsing ASCII, suffixes, percentages, and Chinese IME full-width punctuation
+        XCTAssertEqual(SlideMagnification.parseInputToScale("5", baseMagnification: 20) ?? -1, 0.25, accuracy: 1e-9)
+        XCTAssertEqual(SlideMagnification.parseInputToScale("10x", baseMagnification: 20) ?? -1, 0.50, accuracy: 1e-9)
+        XCTAssertEqual(SlideMagnification.parseInputToScale("15×", baseMagnification: 20) ?? -1, 0.75, accuracy: 1e-9)
+        XCTAssertEqual(SlideMagnification.parseInputToScale("20X", baseMagnification: 20) ?? -1, 1.00, accuracy: 1e-9)
+        XCTAssertEqual(SlideMagnification.parseInputToScale("12.5", baseMagnification: 20) ?? -1, 0.625, accuracy: 1e-9)
+        XCTAssertEqual(SlideMagnification.parseInputToScale("0.14", baseMagnification: 20) ?? -1, 0.007, accuracy: 1e-9)
+        XCTAssertEqual(SlideMagnification.parseInputToScale("10倍", baseMagnification: 20) ?? -1, 0.50, accuracy: 1e-9)
+        XCTAssertEqual(SlideMagnification.parseInputToScale(" １２。５× ", baseMagnification: 20) ?? -1, 0.625, accuracy: 1e-9)
+        XCTAssertEqual(SlideMagnification.parseInputToScale("7,5", baseMagnification: 20) ?? -1, 0.375, accuracy: 1e-9)
+        XCTAssertEqual(SlideMagnification.parseInputToScale("50%", baseMagnification: 20) ?? -1, 0.50, accuracy: 1e-9)
+        XCTAssertEqual(SlideMagnification.parseInputToScale("５０％", baseMagnification: 40) ?? -1, 0.50, accuracy: 1e-9)
+
+        // Invalid input rejection
+        XCTAssertNil(SlideMagnification.parseInputToScale("", baseMagnification: 20))
+        XCTAssertNil(SlideMagnification.parseInputToScale("   ", baseMagnification: 20))
+        XCTAssertNil(SlideMagnification.parseInputToScale("0", baseMagnification: 20))
+        XCTAssertNil(SlideMagnification.parseInputToScale("-5", baseMagnification: 20))
+        XCTAssertNil(SlideMagnification.parseInputToScale("abc", baseMagnification: 20))
+    }
+
     private func buildSyntheticRestartJPEG(bandJPEGs: [Data], width: Int, bandHeight: Int) throws -> (Data, [UInt32]) {
         // Parse header + entropy from band 0, compute mcusPerRow from SOF sampling factors,
         // inject DRI = mcusPerRow * (bandHeight / mcuH), and concatenate each band's entropy separated by RSTm.

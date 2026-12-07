@@ -395,3 +395,93 @@ public enum FluorophorePalette {
         return fallback[abs(index) % fallback.count]
     }
 }
+
+/// Magnification presets, display formatting, and custom text input parsing for whole-slide viewing.
+public enum SlideMagnification {
+    public static let defaultPresets: [Double] = [5, 10, 15, 20]
+
+    public static func effectiveBaseMagnification(
+        objectiveMagnification: Double?,
+        micronsPerPixelX: Double?
+    ) -> Double {
+        if let obj = objectiveMagnification, obj.isFinite, obj > 0 {
+            return obj
+        }
+        if let mpp = micronsPerPixelX, mpp.isFinite, mpp > 0, mpp <= 20.0 {
+            return 10.0 / mpp
+        }
+        return 20.0
+    }
+
+    public static func formatMagnification(_ magnification: Double) -> String {
+        guard magnification.isFinite, magnification > 0 else { return "0.00×" }
+        if magnification < 1.0 {
+            return String(format: "%.2f×", magnification)
+        } else if magnification < 100.0 {
+            return String(format: "%.1f×", magnification)
+        } else {
+            return String(format: "%.0f×", magnification)
+        }
+    }
+
+    public static func formatEditableDraft(_ magnification: Double) -> String {
+        guard magnification.isFinite, magnification > 0 else { return "" }
+        if magnification < 1.0 {
+            var formatted = String(format: "%.2f", magnification)
+            while formatted.contains(".") && (formatted.hasSuffix("0") || formatted.hasSuffix(".")) {
+                formatted.removeLast()
+            }
+            return formatted
+        }
+        if abs(magnification - magnification.rounded()) < 0.05 {
+            return "\(Int(magnification.rounded()))"
+        }
+        return String(format: "%.1f", magnification)
+    }
+
+    /// Parses user-typed magnification (`"5"`, `"12.5"`, `"20x"`, `"15×"`, `"10倍"`, Chinese IME `"１２。５×"`)
+    /// or explicit percentage (`"50%"`, `"５０％"`) into a viewport `scale` relative to `baseMagnification`.
+    public static func parseInputToScale(_ rawInput: String, baseMagnification: Double) -> Double? {
+        guard baseMagnification.isFinite, baseMagnification > 0 else { return nil }
+
+        var normalized = String()
+        normalized.reserveCapacity(rawInput.count)
+        for scalar in rawInput.unicodeScalars {
+            switch scalar.value {
+            case 0xFF10...0xFF19: // Full-width ０..９
+                if let ascii = UnicodeScalar(scalar.value - 0xFF10 + 0x30) {
+                    normalized.unicodeScalars.append(ascii)
+                }
+            case 0x3002, 0xFF0E, 0x002C, 0xFF0C: // 。 ． , ，
+                normalized.append(".")
+            case 0xFF05: // ％
+                normalized.append("%")
+            case 0xFF58, 0xFF38: // ｘ Ｘ
+                normalized.append("x")
+            case 0xFF0A: // ＊
+                normalized.append("*")
+            default:
+                normalized.unicodeScalars.append(scalar)
+            }
+        }
+
+        let trimmed = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        if trimmed.hasSuffix("%") {
+            let numberPart = trimmed.dropLast().trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let pct = Double(numberPart), pct.isFinite, pct > 0 else { return nil }
+            return pct / 100.0
+        }
+
+        var magString = trimmed
+        let suffixes = ["x", "X", "×", "*", "倍"]
+        for suffix in suffixes where magString.hasSuffix(suffix) {
+            magString = String(magString.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            break
+        }
+
+        guard let targetMag = Double(magString), targetMag.isFinite, targetMag > 0 else { return nil }
+        return targetMag / baseMagnification
+    }
+}
