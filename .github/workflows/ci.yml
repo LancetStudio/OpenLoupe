@@ -14,10 +14,15 @@ jobs:
         run: swift test
       - name: Build OpenLoupe macOS app (unsigned)
         run: |
+          ICON_ARG=""
+          if ! xcrun --find ictool >/dev/null 2>&1; then
+            ICON_ARG="ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon"
+          fi
           xcodebuild \
             -project OpenLoupe.xcodeproj \
             -scheme OpenLoupe \
             -configuration Release \
             -destination 'generic/platform=macOS' \
             CODE_SIGNING_ALLOWED=NO \
+            $ICON_ARG \
             build
