@@ -44,7 +44,7 @@ public final class SlideDocumentController {
     public private(set) var tileCache = TileCache(maxBytes: 512 * 1024 * 1024)
     public var channelSettings: [ChannelDisplaySetting] = []
     public var viewport = SlideViewportState()
-    public var canvasPointSize: CGSize = CGSize(width: 1200, height: 800)
+    public var canvasPointSize: CGSize = .zero
 
     public private(set) var overviewImage: CGImage?
     public private(set) var associatedImages: [AssociatedImageKind: CGImage] = [:]
@@ -61,8 +61,6 @@ public final class SlideDocumentController {
     public private(set) var recentSlides: [RecentSlideEntry] = []
     /// Incremented whenever the active slide changes so Metal view discards old GPU textures.
     public private(set) var slideGeneration: UInt64 = 0
-    /// Incremented whenever display parameters or viewport change to trigger on-demand Metal redraw.
-    public private(set) var renderTick: UInt64 = 0
 
     public enum InspectorTab: String, CaseIterable, Identifiable {
         case channels
@@ -70,13 +68,30 @@ public final class SlideDocumentController {
         public var id: String { rawValue }
     }
 
-    private var openTask: Task<Void, Never>?
-    private var overviewTask: Task<Void, Never>?
-    private var soloBackupVisibility: [Int: Bool]?
+    @ObservationIgnored private var openTask: Task<Void, Never>?
+    @ObservationIgnored private var overviewTask: Task<Void, Never>?
+    @ObservationIgnored private var associatedImagesTask: Task<Void, Never>?
+    @ObservationIgnored private var autoContrastTask: Task<Void, Never>?
+    @ObservationIgnored private var soloBackupVisibility: [Int: Bool]?
+    @ObservationIgnored private var pendingAutoFit = false
+    @ObservationIgnored private var canvasRenderHook: (() -> Void)?
     private static let recentDefaultsKey = "OpenLoupe.RecentSlides.v1"
 
     public init() {
         loadRecentSlides()
+    }
+
+    public func attachCanvasRenderHook(_ hook: @escaping () -> Void) {
+        self.canvasRenderHook = hook
+    }
+
+    public func updateCanvasSize(_ newSize: CGSize) {
+        guard newSize.width > 10 && newSize.height > 10 && newSize != canvasPointSize else { return }
+        canvasPointSize = newSize
+        if pendingAutoFit && metadata != nil {
+            pendingAutoFit = false
+            fitToWindow()
+        }
     }
 
     // MARK: - Open & Sandbox Companion Folder Grant
@@ -109,6 +124,9 @@ public final class SlideDocumentController {
     public func openSlide(at url: URL, companionDirectoryURL: URL? = nil) {
         openTask?.cancel()
         overviewTask?.cancel()
+        associatedImagesTask?.cancel()
+        autoContrastTask?.cancel()
+        isComputingAutoContrast = false
         errorMessage = nil
         isLoading = true
         soloBackupVisibility = nil
@@ -125,22 +143,34 @@ public final class SlideDocumentController {
                 guard !Task.isCancelled else { return }
                 await tileCache.removeAll()
 
+                let nextShowInspector = (openedReader.metadata.colorMode == .fluorescenceMultiChannel)
+                let inspectorWillResizeCanvas = (self.metadata == nil) || (self.showInspector != nextShowInspector)
+
                 self.reader = openedReader
                 self.metadata = openedReader.metadata
                 self.channelSettings = ChannelDisplaySetting.defaultSettings(for: openedReader.metadata.channels)
                 self.overviewImage = nil
                 self.associatedImages = [:]
                 self.slideGeneration &+= 1
-                self.inspectorTab = openedReader.metadata.colorMode == .fluorescenceMultiChannel ? .channels : .info
-                self.showInspector = openedReader.metadata.colorMode == .fluorescenceMultiChannel
+                self.inspectorTab = nextShowInspector ? .channels : .info
+                self.showInspector = nextShowInspector
                 self.isLoading = false
-                self.fitToWindow()
+                self.pendingAutoFit = true
+
+                if self.canvasPointSize.width > 10 && self.canvasPointSize.height > 10 {
+                    self.fitToWindow()
+                    if !inspectorWillResizeCanvas {
+                        self.pendingAutoFit = false
+                    }
+                }
+
                 self.recordRecentSlide(
                     url: targetURL,
                     companionURL: companionURL,
                     metadata: openedReader.metadata
                 )
-                self.loadOverviewAndAssociatedImages(for: openedReader, generation: self.slideGeneration)
+                self.loadOverview(for: openedReader, generation: self.slideGeneration)
+                self.loadAssociatedImages(for: openedReader, generation: self.slideGeneration)
             } catch SlideError.companionDirectoryAccessRequired(let expectedDirURL) {
                 guard !Task.isCancelled else { return }
                 self.isLoading = false
@@ -182,6 +212,10 @@ public final class SlideDocumentController {
     public func closeSlide() {
         openTask?.cancel()
         overviewTask?.cancel()
+        associatedImagesTask?.cancel()
+        autoContrastTask?.cancel()
+        isComputingAutoContrast = false
+        pendingAutoFit = false
         reader = nil
         metadata = nil
         channelSettings = []
@@ -189,7 +223,7 @@ public final class SlideDocumentController {
         associatedImages = [:]
         errorMessage = nil
         slideGeneration &+= 1
-        renderTick &+= 1
+        requestRender()
         Task { await tileCache.removeAll() }
     }
 
@@ -235,21 +269,25 @@ public final class SlideDocumentController {
 
     public func zoomTo1To1() {
         guard metadata != nil else { return }
+        pendingAutoFit = false
         viewport.scale = 1.0
         requestRender()
     }
 
     public func zoom(by factor: Double, anchorInView: CGPoint? = nil) {
         guard let meta = metadata else { return }
+        pendingAutoFit = false
         let oldScale = viewport.scale
-        let minScale = min(0.002, (min(Double(canvasPointSize.width), Double(canvasPointSize.height)) * 0.25) / Double(max(meta.baseWidth, meta.baseHeight)))
+        let effectiveW = canvasPointSize.width > 10 ? Double(canvasPointSize.width) : 1200.0
+        let effectiveH = canvasPointSize.height > 10 ? Double(canvasPointSize.height) : 800.0
+        let minScale = min(0.002, (min(effectiveW, effectiveH) * 0.25) / Double(max(meta.baseWidth, meta.baseHeight)))
         let maxScale = 16.0
         let newScale = min(max(oldScale * factor, minScale), maxScale)
         guard abs(newScale - oldScale) > 1e-9 else { return }
 
         if let anchor = anchorInView {
-            let dxView = Double(anchor.x) - Double(canvasPointSize.width) * 0.5
-            let dyView = Double(anchor.y) - Double(canvasPointSize.height) * 0.5
+            let dxView = Double(anchor.x) - effectiveW * 0.5
+            let dyView = Double(anchor.y) - effectiveH * 0.5
             let slideX = viewport.centerX + dxView / oldScale
             let slideY = viewport.centerY + dyView / oldScale
             viewport.centerX = slideX - dxView / newScale
@@ -262,6 +300,7 @@ public final class SlideDocumentController {
 
     public func pan(deltaViewPoints: CGSize) {
         guard metadata != nil else { return }
+        pendingAutoFit = false
         let s = max(viewport.scale, 1e-6)
         viewport.centerX -= Double(deltaViewPoints.width) / s
         viewport.centerY -= Double(deltaViewPoints.height) / s
@@ -271,6 +310,7 @@ public final class SlideDocumentController {
 
     public func jumpToNormalizedPoint(_ norm: CGPoint) {
         guard let meta = metadata else { return }
+        pendingAutoFit = false
         viewport.centerX = Double(min(max(norm.x, 0), 1)) * Double(meta.baseWidth)
         viewport.centerY = Double(min(max(norm.y, 0), 1)) * Double(meta.baseHeight)
         clampViewportCenter()
@@ -347,32 +387,42 @@ public final class SlideDocumentController {
 
     public func applyAutoContrast() {
         guard let reader, !isComputingAutoContrast else { return }
+        autoContrastTask?.cancel()
         isComputingAutoContrast = true
         let current = channelSettings
         let gen = slideGeneration
-        Task {
+        autoContrastTask = Task {
+            defer {
+                if gen == self.slideGeneration {
+                    self.isComputingAutoContrast = false
+                }
+            }
             do {
                 let auto = try await Task.detached(priority: .userInitiated) {
                     try await SlideCompositor.computeAutoContrast(reader: reader, currentSettings: current)
                 }.value
-                guard gen == self.slideGeneration else { return }
+                guard !Task.isCancelled, gen == self.slideGeneration else { return }
                 self.channelSettings = auto
-                self.isComputingAutoContrast = false
                 self.requestRender()
                 self.refreshOverviewForCurrentChannels()
             } catch {
-                self.isComputingAutoContrast = false
+                // Handled cleanly via defer
             }
         }
     }
 
+    public func notifyChannelParametersChanged() {
+        requestRender()
+        refreshOverviewForCurrentChannels()
+    }
+
     public func requestRender() {
-        renderTick &+= 1
+        canvasRenderHook?()
     }
 
     // MARK: - Overview, Associated Images & Recent Persistence
 
-    private func loadOverviewAndAssociatedImages(for reader: any SlideReader, generation: UInt64) {
+    private func loadOverview(for reader: any SlideReader, generation: UInt64) {
         let settings = channelSettings
         overviewTask?.cancel()
         overviewTask = Task {
@@ -381,8 +431,14 @@ public final class SlideDocumentController {
             }.value
             guard !Task.isCancelled, generation == self.slideGeneration else { return }
             self.overviewImage = overview
+        }
+    }
 
+    private func loadAssociatedImages(for reader: any SlideReader, generation: UInt64) {
+        associatedImagesTask?.cancel()
+        associatedImagesTask = Task {
             for kind in reader.metadata.availableAssociatedImages {
+                guard !Task.isCancelled else { return }
                 let img = try? await Task.detached(priority: .background) {
                     try await reader.readAssociatedImage(kind)
                 }.value

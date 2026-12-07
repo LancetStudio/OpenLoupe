@@ -1,4 +1,5 @@
 /* App Menu & Toolbar */
+"New Window" = "新建窗口";
 "Open Slide…" = "打开切片…";
 "Open MRXS Folder…" = "打开 MRXS 文件夹…";
 "Export Snapshot…" = "导出当前视野截图…";
@@ -22,6 +23,7 @@
 "Inspector" = "检查器";
 "Open Slide or MRXS Folder (⌘O)" = "打开切片或 MRXS 文件夹 (⌘O)";
 "Fit to Window (⌘0)" = "适配窗口 (⌘0)";
+"Fit Slide to Window (⌘0)" = "适配窗口大小 (⌘0)";
 "Actual Pixels 1:1 (⌘1)" = "1:1 原始像素 (⌘1)";
 "Toggle Minimap Navigator (M)" = "显示/隐藏导航缩略图 (M)";
 "Export Current View Snapshot (⌘E)" = "导出当前视野高清图 (⌘E)";
@@ -68,6 +70,21 @@
 "Solo this channel (click again to restore)" = "仅查看此通道（再次点击恢复）";
 "Min" = "黑场";
 "Max" = "白场";
+"γ" = "γ";
+"Em %lld nm · %lld-bit" = "发射 %lld nm · %lld 位";
+
+/* Scanner Properties */
+"Slide Version" = "切片版本";
+"Slide Type" = "切片类型";
+"Tile Grid" = "瓦片网格";
+"Data Files" = "数据文件数";
+"TIFF Layout" = "TIFF 结构";
+"Directories (IFDs)" = "图像目录 (IFD)";
+"Compression" = "压缩方式";
+"Bit Depth" = "位深";
+"AppMag" = "物镜倍率";
+"MPP" = "像素分辨率";
+"SourceLens" = "扫描物镜";
 
 /* Fluorophore Presets */
 "DAPI Blue" = "DAPI 蓝";
@@ -101,3 +118,15 @@
 "Grant Folder Access" = "允许访问文件夹";
 "macOS App Sandbox needs your permission to read the companion folder '%@' containing Slidedat.ini and Index.dat." = "macOS 沙盒需要你的授权，才能读取包含 Slidedat.ini 与 Index.dat 的配套文件夹「%@」。";
 "Folder access cancelled. You can also drag the '%@' folder directly into OpenLoupe." = "已取消文件夹授权。你也可以直接把「%@」文件夹拖入 OpenLoupe 窗口打开。";
+
+/* Errors */
+"Unsupported slide format: %@" = "不支持的切片格式：%@";
+"File not found: %@" = "未找到文件：%@";
+"Missing companion MRXS data folder '%@'. Keep the .mrxs file and its same-name folder in the same directory." = "缺少配套 MRXS 数据文件夹「%@」。请将 .mrxs 文件与其同名文件夹放在同一目录下。";
+"macOS Sandbox requires permission to read the companion MRXS folder '%@'." = "macOS 沙盒需要你的授权，才能读取配套 MRXS 文件夹「%@」。";
+"Invalid slide header: %@" = "切片文件头无效：%@";
+"Invalid or incomplete slide metadata: %@" = "切片元数据无效或不完整：%@";
+"Invalid slide index structure: %@" = "切片索引结构损坏：%@";
+"Unsupported image compression codec: %@" = "不支持的图像压缩编码：%@";
+"Slide I/O error: %@" = "切片读写错误：%@";
+"Tile decoding failed: %@" = "瓦片解码失败：%@";

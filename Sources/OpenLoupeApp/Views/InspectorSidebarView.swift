@@ -77,7 +77,7 @@ struct InspectorSidebarView: View {
                         channelMeta: channelMeta,
                         onToggle: { controller.toggleChannelVisibility(id: setting.id) },
                         onSolo: { controller.soloChannel(id: setting.id) },
-                        onChange: { controller.requestRender() }
+                        onChange: { controller.notifyChannelParametersChanged() }
                     )
                 }
             } else {
@@ -225,9 +225,13 @@ private struct ChannelControlCard: View {
                         .font(OpenLoupeDesign.rowTitleFont.weight(.medium))
                         .lineLimit(1)
                     if let em = channelMeta?.emissionWavelengthNm {
-                        Text("Em \(Int(em)) nm · \(channelMeta?.bitDepth ?? 8)-bit")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        Text(String(
+                            format: NSLocalizedString("Em %lld nm · %lld-bit", comment: ""),
+                            Int64(em.rounded()),
+                            Int64(channelMeta?.bitDepth ?? 8)
+                        ))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     }
                 }
 
@@ -260,12 +264,12 @@ private struct ChannelControlCard: View {
                         value: Binding(
                             get: { Double(setting.minLevel) },
                             set: { v in
-                                setting.minLevel = Float(min(v, Double(setting.maxLevel) - 0.02))
+                                setting.minLevel = Float(min(v, Double(setting.maxLevel) - 0.002))
                                 onChange()
                             }
                         ),
-                        range: 0...0.95,
-                        format: "\(Int((setting.minLevel * 100).rounded()))%"
+                        range: 0...0.995,
+                        format: formatPercent(setting.minLevel)
                     )
 
                     sliderRow(
@@ -273,12 +277,12 @@ private struct ChannelControlCard: View {
                         value: Binding(
                             get: { Double(setting.maxLevel) },
                             set: { v in
-                                setting.maxLevel = Float(max(v, Double(setting.minLevel) + 0.02))
+                                setting.maxLevel = Float(max(v, Double(setting.minLevel) + 0.002))
                                 onChange()
                             }
                         ),
-                        range: 0.05...1.0,
-                        format: "\(Int((setting.maxLevel * 100).rounded()))%"
+                        range: 0.002...1.0,
+                        format: formatPercent(setting.maxLevel)
                     )
 
                     sliderRow(
@@ -299,6 +303,14 @@ private struct ChannelControlCard: View {
         .workspaceSectionCard(padding: 14)
     }
 
+    private func formatPercent(_ value: Float) -> String {
+        let pct = Double(value) * 100.0
+        if value > 0.0005 && value < 0.10 {
+            return String(format: "%.1f%%", pct)
+        }
+        return "\(Int(pct.rounded()))%"
+    }
+
     private var swiftUIColor: Color {
         Color(red: Double(setting.color.x), green: Double(setting.color.y), blue: Double(setting.color.z))
     }
@@ -315,7 +327,7 @@ private struct ChannelControlCard: View {
             Text(format)
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
-                .frame(width: 36, alignment: .trailing)
+                .frame(width: 42, alignment: .trailing)
         }
     }
 }

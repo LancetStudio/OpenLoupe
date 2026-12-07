@@ -13,10 +13,82 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
     private let ini: MRXSIniData
     private let tileMaps: [TileGroupLevelKey: [Int: TileRecord]]
     private let levelSteps: [Int]
-    private let dataFiles: [RandomAccessFile]
+    private let dataFilePool: DataFilePool
     private let associatedEntries: [AssociatedImageKind: TileRecord]
     private let isFluorescence: Bool
     private let planeGroupIsPackedRGB: [Int: Bool]
+
+    internal var debugOpenDataFileCount: Int {
+        dataFilePool.currentOpenFileCount
+    }
+
+    /// Bounded LRU pool of `RandomAccessFile` descriptors so slides with 100–400+ `Data*.dat`
+    /// files never hit macOS's default per-process `RLIMIT_NOFILE` limit (`EMFILE`).
+    /// Evicted handles drop out of the dictionary without explicit `close()`, letting ARC
+    /// close each FD in `RandomAccessFile.deinit` only after any concurrent `pread` finishes.
+    private final class DataFilePool: @unchecked Sendable {
+        private struct OpenEntry {
+            let file: RandomAccessFile
+            var stamp: UInt64
+        }
+
+        private let urls: [URL]
+        private let maxOpenFiles: Int
+        private let lock = NSLock()
+        private var openFiles: [Int: OpenEntry] = [:]
+        private var tick: UInt64 = 0
+
+        init(urls: [URL], maxOpenFiles: Int = 24) {
+            self.urls = urls
+            self.maxOpenFiles = max(4, maxOpenFiles)
+        }
+
+        var count: Int { urls.count }
+
+        var currentOpenFileCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return openFiles.count
+        }
+
+        func read(fileNumber: Int, offset: UInt64, length: Int) throws -> Data {
+            guard fileNumber >= 0, fileNumber < urls.count else {
+                throw SlideError.ioFailure("Invalid MRXS data file index \(fileNumber)")
+            }
+
+            let raf: RandomAccessFile
+            lock.lock()
+            if var hit = openFiles[fileNumber] {
+                tick &+= 1
+                hit.stamp = tick
+                openFiles[fileNumber] = hit
+                raf = hit.file
+                lock.unlock()
+            } else {
+                let targetURL = urls[fileNumber]
+                lock.unlock()
+                let opened = try RandomAccessFile(url: targetURL)
+                lock.lock()
+                if var existing = openFiles[fileNumber] {
+                    tick &+= 1
+                    existing.stamp = tick
+                    openFiles[fileNumber] = existing
+                    raf = existing.file
+                } else {
+                    tick &+= 1
+                    openFiles[fileNumber] = OpenEntry(file: opened, stamp: tick)
+                    if openFiles.count > maxOpenFiles,
+                       let oldestKey = openFiles.min(by: { $0.value.stamp < $1.value.stamp })?.key {
+                        openFiles.removeValue(forKey: oldestKey)
+                    }
+                    raf = opened
+                }
+                lock.unlock()
+            }
+
+            return try raf.read(offset: offset, length: length)
+        }
+    }
 
     private struct TileGroupLevelKey: Hashable, Sendable {
         let planeGroup: Int
@@ -123,12 +195,10 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             if let companionDirectoryURL {
                 heldTokens.append(SecurityScopedToken(url: companionDirectoryURL))
                 // User might have selected either the companion folder itself or its parent folder.
-                let directIni = companionDirectoryURL.appendingPathComponent("Slidedat.ini")
                 let nestedDir = companionDirectoryURL.appendingPathComponent(expectedDir.lastPathComponent)
-                let nestedIni = nestedDir.appendingPathComponent("Slidedat.ini")
-                if fm.fileExists(atPath: directIni.path) {
+                if Self.findFileCaseInsensitive(named: "Slidedat.ini", in: companionDirectoryURL) != nil {
                     resolvedDataDir = companionDirectoryURL
-                } else if fm.fileExists(atPath: nestedIni.path) {
+                } else if Self.findFileCaseInsensitive(named: "Slidedat.ini", in: nestedDir) != nil {
                     resolvedDataDir = nestedDir
                 } else {
                     throw SlideError.companionDirectoryMissing(expectedDirectoryURL: expectedDir)
@@ -137,11 +207,13 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                 // Attempt to read sibling directory (succeeds outside sandbox or when parent was already granted).
                 var siblingIsDir: ObjCBool = false
                 if fm.fileExists(atPath: expectedDir.path, isDirectory: &siblingIsDir), siblingIsDir.boolValue {
-                    let probeIni = expectedDir.appendingPathComponent("Slidedat.ini")
-                    if fm.isReadableFile(atPath: probeIni.path) {
+                    if let probeIni = Self.findFileCaseInsensitive(named: "Slidedat.ini", in: expectedDir),
+                       fm.isReadableFile(atPath: probeIni.path) {
                         resolvedDataDir = expectedDir
-                    } else {
+                    } else if !fm.isReadableFile(atPath: expectedDir.path) {
                         throw SlideError.companionDirectoryAccessRequired(expectedDirectoryURL: expectedDir)
+                    } else {
+                        throw SlideError.corruptMetadata("Slidedat.ini not found inside '\(expectedDir.lastPathComponent)'")
                     }
                 } else {
                     // Under macOS App Sandbox, `fileExists` returns false for sibling folders without permission.
@@ -161,8 +233,11 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         self.accessGroup = SecurityScopedAccessGroup(tokens: heldTokens)
         self.dataDirectoryURL = resolvedDataDir
 
-        // Locate Slidedat.ini (case-insensitive search in data directory)
-        guard let iniURL = Self.findFileCaseInsensitive(named: "Slidedat.ini", in: resolvedDataDir) else {
+        // Build a single case-insensitive lookup map for the data directory (O(N) instead of O(N^2))
+        let dirMap = Self.buildCaseInsensitiveLookupMap(in: resolvedDataDir)
+
+        // Locate Slidedat.ini
+        guard let iniURL = dirMap["slidedat.ini"] ?? Self.findFileCaseInsensitive(named: "Slidedat.ini", in: resolvedDataDir) else {
             throw SlideError.corruptMetadata("Slidedat.ini not found inside '\(resolvedDataDir.lastPathComponent)'")
         }
 
@@ -170,28 +245,40 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         self.ini = ini
 
         // Locate Index.dat
-        guard let indexURL = Self.findFileCaseInsensitive(named: ini.indexFileName, in: resolvedDataDir) else {
+        guard let indexURL = dirMap[ini.indexFileName.lowercased()] ?? Self.findFileCaseInsensitive(named: ini.indexFileName, in: resolvedDataDir) else {
             throw SlideError.corruptIndex("\(ini.indexFileName) not found inside '\(resolvedDataDir.lastPathComponent)'")
         }
 
-        // Open Data*.dat files
-        var openedFiles: [RandomAccessFile] = []
-        openedFiles.reserveCapacity(ini.dataFileNames.count)
+        // Validate Data*.dat file paths without eagerly opening all file descriptors
+        var resolvedDataURLs: [URL] = []
+        resolvedDataURLs.reserveCapacity(ini.dataFileNames.count)
         for name in ini.dataFileNames {
-            guard let fileURL = Self.findFileCaseInsensitive(named: name, in: resolvedDataDir) else {
+            guard let fileURL = dirMap[name.lowercased()] ?? Self.findFileCaseInsensitive(named: name, in: resolvedDataDir) else {
                 throw SlideError.ioFailure("Missing MRXS data file '\(name)' in '\(resolvedDataDir.lastPathComponent)'")
             }
-            openedFiles.append(try RandomAccessFile(url: fileURL))
+            resolvedDataURLs.append(fileURL)
         }
-        self.dataFiles = openedFiles
+        self.dataFilePool = DataFilePool(urls: resolvedDataURLs, maxOpenFiles: 24)
 
-        // Determine fluorescence vs brightfield mode and map FilterLevels -> planeGroup indices
+        // Determine fluorescence vs brightfield mode and map FilterLevels -> planeGroup indices.
+        // Real 3DHISTECH brightfield slides also include a 3-entry "Default" filter hierarchy,
+        // so explicit SLIDE_TYPE_BRIGHTFIELD must always take precedence.
         let distinctFilterLevels = Self.orderedDistinctFilterLevels(from: ini.filters)
-        let isFluo = !ini.filters.isEmpty && (
-            ini.filters.count > 1 ||
-            ini.slideType.lowercased().contains("fluo") ||
-            ini.filters.contains { $0.emissionNm != nil || $0.excitationNm != nil || !$0.name.lowercased().contains("default") }
-        )
+        let slideTypeLower = ini.slideType.lowercased()
+        let isFluo: Bool
+        if slideTypeLower.contains("brightfield") {
+            isFluo = false
+        } else if slideTypeLower.contains("fluo") {
+            isFluo = true
+        } else {
+            isFluo = ini.filters.contains { f in
+                let trimmed = f.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let hasNamedFilter = !trimmed.isEmpty && trimmed != "default"
+                let hasWavelength = f.emissionNm != nil || f.excitationNm != nil
+                let hasColor = (f.colorRGB.x + f.colorRGB.y + f.colorRGB.z) > 0.01
+                return hasNamedFilter || hasWavelength || hasColor
+            }
+        }
         self.isFluorescence = isFluo
 
         var filterLevelToGroup: [String: Int] = [:]
@@ -256,29 +343,31 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         }
         self.planeGroupIsPackedRGB = groupPacked
 
-        // Build PyramidLevels
+        // Build PyramidLevels (normalize downsample relative to Level 0's concat step so sub-sampled
+        // quick-save MRXS files whose Level 0 has IMAGE_CONCAT_FACTOR > 0 still report L0 downsample == 1.0)
         guard let baseZoom = ini.zoomLevels.first else {
             throw SlideError.corruptMetadata("Slidedat.ini contains no zoom levels")
         }
-        let baseWidth = max(1, ini.tileCountX * baseZoom.tileWidth)
+        let baseStep = max(1, steps[0])
+        let baseWidth = max(1, Int(ceil((Double(ini.tileCountX) / Double(baseStep)) * Double(baseZoom.tileWidth))))
+        let baseHeight = max(1, Int(ceil((Double(ini.tileCountY) / Double(baseStep)) * Double(baseZoom.tileHeight))))
 
         var pyramidLevels: [PyramidLevel] = []
         for (idx, z) in ini.zoomLevels.enumerated() {
-            let step = steps[idx]
-            let gridX = max(1, (ini.tileCountX + step - 1) / step)
-            let gridY = max(1, (ini.tileCountY + step - 1) / step)
-            let levelW = max(1, gridX * z.tileWidth)
-            let levelH = max(1, gridY * z.tileHeight)
-            let downsample = Double(baseWidth) / Double(levelW)
+            let relStep = Double(steps[idx]) / Double(baseStep)
+            let dsX = max(1.0, (relStep * Double(baseZoom.tileWidth)) / Double(max(1, z.tileWidth)))
+            let dsY = max(1.0, (relStep * Double(baseZoom.tileHeight)) / Double(max(1, z.tileHeight)))
+            let levelW = max(1, Int(ceil(Double(baseWidth) / dsX)))
+            let levelH = max(1, Int(ceil(Double(baseHeight) / dsY)))
             pyramidLevels.append(PyramidLevel(
                 index: idx,
                 width: levelW,
                 height: levelH,
-                downsample: max(1.0, downsample),
+                downsample: dsX,
                 tileWidth: z.tileWidth,
                 tileHeight: z.tileHeight,
-                micronsPerPixelX: z.mppX,
-                micronsPerPixelY: z.mppY ?? z.mppX
+                micronsPerPixelX: z.mppX ?? baseZoom.mppX.map { $0 * dsX },
+                micronsPerPixelY: (z.mppY ?? z.mppX) ?? (baseZoom.mppY ?? baseZoom.mppX).map { $0 * dsY }
             ))
         }
 
@@ -320,11 +409,11 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             return nil
         }
 
-        guard record.fileNumber >= 0, record.fileNumber < dataFiles.count, record.size > 0 else {
+        guard record.fileNumber >= 0, record.fileNumber < dataFilePool.count, record.size > 0 else {
             return nil
         }
 
-        let rawPayload = try dataFiles[record.fileNumber].read(offset: record.offset, length: record.size)
+        let rawPayload = try dataFilePool.read(fileNumber: record.fileNumber, offset: record.offset, length: record.size)
         let targetW = ini.zoomLevels[level].tileWidth
         let targetH = ini.zoomLevels[level].tileHeight
 
@@ -355,11 +444,11 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
 
     public func readAssociatedImage(_ kind: AssociatedImageKind) async throws -> CGImage? {
         guard let record = associatedEntries[kind],
-              record.fileNumber >= 0, record.fileNumber < dataFiles.count,
+              record.fileNumber >= 0, record.fileNumber < dataFilePool.count,
               record.size > 0 else {
             return nil
         }
-        let payload = try dataFiles[record.fileNumber].read(offset: record.offset, length: record.size)
+        let payload = try dataFilePool.read(fileNumber: record.fileNumber, offset: record.offset, length: record.size)
         return ImageCodec.decodeCGImage(payload)
     }
 
@@ -434,7 +523,7 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             let lower = name.lowercased()
             if lower.contains("zoom") && !lower.contains("mask") {
                 zoomHierIndex = i
-            } else if lower.contains("filter") {
+            } else if lower.contains("filter") && filterHierIndex == nil {
                 filterHierIndex = i
             }
         }
@@ -572,14 +661,30 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
     }
 
     private static func orderedDistinctFilterLevels(from filters: [MRXSFilterChannel]) -> [String] {
-        var result: [String] = []
+        var unique: [(name: String, parsedIndex: Int?, order: Int)] = []
         var seen = Set<String>()
-        for f in filters {
+        for (idx, f) in filters.enumerated() {
             if seen.insert(f.dataFilterLevel).inserted {
-                result.append(f.dataFilterLevel)
+                let lower = f.dataFilterLevel.lowercased()
+                let parsed: Int?
+                if lower.hasPrefix("filterlevel_"),
+                   let num = Int(lower.dropFirst("filterlevel_".count)) {
+                    parsed = num
+                } else {
+                    parsed = nil
+                }
+                unique.append((f.dataFilterLevel, parsed, idx))
             }
         }
-        return result
+        unique.sort { lhs, rhs in
+            switch (lhs.parsedIndex, rhs.parsedIndex) {
+            case (let l?, let r?) where l != r: return l < r
+            case (_?, nil): return true
+            case (nil, _?): return false
+            default: return lhs.order < rhs.order
+            }
+        }
+        return unique.map(\.name)
     }
 
     // MARK: - Index.dat Binary Parser
@@ -691,19 +796,31 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
 
         // Additional FilterLevel groups (FilterLevel_1, FilterLevel_2, ...)
         if filterLevelNames.count > 1, let fHier = ini.filterHierIndex {
-            let primaryFilterBase = hierBases[fHier] ?? (2 * zoomCount)
-            let altFilterBase = cumulativeBases[fHier] ?? primaryFilterBase
+            let cumulativeFilterBase = cumulativeBases[fHier] ?? (hierBases[fHier] ?? (2 * zoomCount))
+            let strideFilterBase = hierBases[fHier] ?? cumulativeFilterBase
+
+            func baseHasAnyTiles(_ baseSlot: Int) -> Bool {
+                for lvl in 0..<zoomCount {
+                    if let map = readHierRecord(at: baseSlot + lvl), !map.isEmpty {
+                        return true
+                    }
+                }
+                return false
+            }
 
             for groupIdx in 1..<filterLevelNames.count {
                 let groupOffset = (groupIdx - 1) * zoomCount
-                // Probe level 0 (or coarsest level) to verify primaryFilterBase vs cumulative fallback
+                // Prefer exact MIRAX cumulative HIER_k_COUNT offset across all zoom levels;
+                // fall back to fixed `order * zoomCount` only if cumulative slots are completely empty.
+                let cumCandidate = cumulativeFilterBase + groupOffset
+                let strideCandidate = strideFilterBase + groupOffset
                 let chosenBase: Int
-                if let probe = readHierRecord(at: primaryFilterBase + groupOffset), !probe.isEmpty {
-                    chosenBase = primaryFilterBase + groupOffset
-                } else if let probeAlt = readHierRecord(at: altFilterBase + groupOffset), !probeAlt.isEmpty {
-                    chosenBase = altFilterBase + groupOffset
+                if baseHasAnyTiles(cumCandidate) {
+                    chosenBase = cumCandidate
+                } else if strideCandidate != cumCandidate && baseHasAnyTiles(strideCandidate) {
+                    chosenBase = strideCandidate
                 } else {
-                    chosenBase = primaryFilterBase + groupOffset
+                    chosenBase = cumCandidate
                 }
 
                 for lvl in 0..<zoomCount {
@@ -721,10 +838,10 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             for layer in ini.nonHierLayers {
                 for valName in layer.values {
                     let kind: AssociatedImageKind?
-                    switch valName {
-                    case "ScanDataLayer_SlidePreview": kind = .thumbnail
-                    case "ScanDataLayer_SlideThumbnail": kind = .macro
-                    case "ScanDataLayer_SlideBarcode": kind = .label
+                    switch valName.lowercased() {
+                    case "scandatalayer_slidepreview": kind = .thumbnail
+                    case "scandatalayer_slidethumbnail": kind = .macro
+                    case "scandatalayer_slidebarcode": kind = .label
                     default: kind = nil
                     }
                     if let kind {
@@ -755,6 +872,18 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
     }
 
     // MARK: - Helpers
+
+    private static func buildCaseInsensitiveLookupMap(in directory: URL) -> [String: URL] {
+        guard let items = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else {
+            return [:]
+        }
+        var map: [String: URL] = [:]
+        map.reserveCapacity(items.count)
+        for item in items {
+            map[item.lastPathComponent.lowercased()] = item
+        }
+        return map
+    }
 
     private static func findFileCaseInsensitive(named targetName: String, in directory: URL) -> URL? {
         let direct = directory.appendingPathComponent(targetName)

@@ -67,7 +67,7 @@ public struct ChannelDisplaySetting: Identifiable, Hashable, Sendable {
     public var minLevel: Float
     /// Normalized white point in `[0, 1]`, strictly greater than `minLevel`.
     public var maxLevel: Float
-    /// Display gamma (`1.0` = linear, `< 1.0` brightens dim signal, `> 1.0` darkens midtones).
+    /// Display gamma (`1.0` = linear, `> 1.0` brightens midtones/dim signal, `< 1.0` darkens midtones).
     public var gamma: Float
 
     public init(
@@ -302,25 +302,25 @@ public enum SlideError: LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .unsupportedFormat(let detail):
-            return "Unsupported slide format: \(detail)"
+            return String(format: NSLocalizedString("Unsupported slide format: %@", bundle: .main, comment: ""), detail)
         case .fileNotFound(let url):
-            return "File not found: \(url.lastPathComponent)"
+            return String(format: NSLocalizedString("File not found: %@", bundle: .main, comment: ""), url.lastPathComponent)
         case .companionDirectoryMissing(let dirURL):
-            return "Missing companion MRXS data folder '\(dirURL.lastPathComponent)'. Keep the .mrxs file and its same-name folder in the same directory."
+            return String(format: NSLocalizedString("Missing companion MRXS data folder '%@'. Keep the .mrxs file and its same-name folder in the same directory.", bundle: .main, comment: ""), dirURL.lastPathComponent)
         case .companionDirectoryAccessRequired(let dirURL):
-            return "macOS Sandbox requires permission to read the companion MRXS folder '\(dirURL.lastPathComponent)'."
+            return String(format: NSLocalizedString("macOS Sandbox requires permission to read the companion MRXS folder '%@'.", bundle: .main, comment: ""), dirURL.lastPathComponent)
         case .invalidHeader(let detail):
-            return "Invalid slide header: \(detail)"
+            return String(format: NSLocalizedString("Invalid slide header: %@", bundle: .main, comment: ""), detail)
         case .corruptMetadata(let detail):
-            return "Invalid or incomplete slide metadata: \(detail)"
+            return String(format: NSLocalizedString("Invalid or incomplete slide metadata: %@", bundle: .main, comment: ""), detail)
         case .corruptIndex(let detail):
-            return "Invalid slide index structure: \(detail)"
+            return String(format: NSLocalizedString("Invalid slide index structure: %@", bundle: .main, comment: ""), detail)
         case .unsupportedCompression(let detail):
-            return "Unsupported image compression codec: \(detail)"
+            return String(format: NSLocalizedString("Unsupported image compression codec: %@", bundle: .main, comment: ""), detail)
         case .ioFailure(let detail):
-            return "Slide I/O error: \(detail)"
+            return String(format: NSLocalizedString("Slide I/O error: %@", bundle: .main, comment: ""), detail)
         case .decodingFailure(let detail):
-            return "Tile decoding failed: \(detail)"
+            return String(format: NSLocalizedString("Tile decoding failed: %@", bundle: .main, comment: ""), detail)
         }
     }
 }

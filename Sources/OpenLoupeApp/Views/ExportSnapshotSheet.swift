@@ -88,10 +88,25 @@ struct ExportSnapshotSheet: View {
         .background(.background)
     }
 
+    private func resolvedPixelDimensions(for factor: Double) -> (width: Int, height: Int) {
+        let baseSize = controller.canvasPointSize.width > 10 && controller.canvasPointSize.height > 10
+            ? controller.canvasPointSize
+            : CGSize(width: 1200, height: 800)
+        let maxEdge = 8192.0
+        var outW = max(1.0, Double(baseSize.width) * factor)
+        var outH = max(1.0, Double(baseSize.height) * factor)
+        let largest = max(outW, outH)
+        if largest > maxEdge {
+            let ratio = maxEdge / largest
+            outW *= ratio
+            outH *= ratio
+        }
+        return (max(1, Int(outW.rounded())), max(1, Int(outH.rounded())))
+    }
+
     private func outputPixelSize(_ factor: Double) -> String {
-        let w = min(8192, max(1, Int((Double(controller.canvasPointSize.width) * factor).rounded())))
-        let h = min(8192, max(1, Int((Double(controller.canvasPointSize.height) * factor).rounded())))
-        return "\(w) × \(h) px"
+        let dims = resolvedPixelDimensions(for: factor)
+        return "\(dims.width) × \(dims.height) px"
     }
 
     private func performExport() {
@@ -103,17 +118,12 @@ struct ExportSnapshotSheet: View {
         panel.nameFieldStringValue = "\(meta.title)_snapshot.\(ext)"
         guard panel.runModal() == .OK, let destURL = panel.url else { return }
 
-        let rectL0 = controller.viewport.visibleLevel0Rect(viewSize: controller.canvasPointSize)
-        let maxEdge = 8192.0
-        var outW = max(1.0, Double(controller.canvasPointSize.width) * scaleMultiplier)
-        var outH = max(1.0, Double(controller.canvasPointSize.height) * scaleMultiplier)
-        let largest = max(outW, outH)
-        if largest > maxEdge {
-            let ratio = maxEdge / largest
-            outW *= ratio
-            outH *= ratio
-        }
-        let finalSize = CGSize(width: outW, height: outH)
+        let effectiveCanvas = controller.canvasPointSize.width > 10 && controller.canvasPointSize.height > 10
+            ? controller.canvasPointSize
+            : CGSize(width: 1200, height: 800)
+        let rectL0 = controller.viewport.visibleLevel0Rect(viewSize: effectiveCanvas)
+        let dims = resolvedPixelDimensions(for: scaleMultiplier)
+        let finalSize = CGSize(width: dims.width, height: dims.height)
         let settings = controller.channelSettings
         let asTIFF = (exportFormat == .tiff)
         let drawBar = includeScaleBar

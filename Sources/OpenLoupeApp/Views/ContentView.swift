@@ -76,7 +76,7 @@ struct ContentView: View {
                     .ignoresSafeArea(.container, edges: .bottom)
 
                 if controller.showHUD {
-                    hudOverlays
+                    ViewerHUDOverlay(controller: controller)
                 }
             }
 
@@ -86,119 +86,6 @@ struct ContentView: View {
             }
         }
         .animation(.easeOut(duration: 0.16), value: controller.showInspector)
-    }
-
-    private var hudOverlays: some View {
-        VStack {
-            // Top-left floating status & calibrated scale card
-            HStack(alignment: .top) {
-                if let meta = controller.metadata {
-                    TopSlideStatusHUD(
-                        formatLabel: meta.format.shortLabel,
-                        dimensionsText: "\(meta.baseWidth.formatted()) × \(meta.baseHeight.formatted())",
-                        scaleBar: controller.currentScaleBar
-                    )
-                }
-                Spacer()
-            }
-
-            Spacer()
-
-            // Bottom floating glass capsule bar + bottom-right minimap card
-            HStack(alignment: .bottom, spacing: 14) {
-                bottomControlCapsule
-
-                Spacer()
-
-                if controller.showMinimap, let meta = controller.metadata {
-                    MinimapNavigatorView(
-                        overviewImage: controller.overviewImage,
-                        slideWidth: meta.baseWidth,
-                        slideHeight: meta.baseHeight,
-                        visibleRect: controller.viewport.visibleLevel0Rect(viewSize: controller.canvasPointSize),
-                        onJump: { normPt in
-                            controller.jumpToNormalizedPoint(normPt)
-                        }
-                    )
-                }
-            }
-        }
-        .padding(OpenLoupeDesign.pageContentInset)
-    }
-
-    private var bottomControlCapsule: some View {
-        HStack(spacing: 6) {
-            Button {
-                controller.zoom(by: 0.65)
-            } label: {
-                Image(systemName: "minus")
-                    .font(.system(size: 13, weight: .medium))
-                    .frame(width: 28, height: 28)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .help("Zoom Out (⌘-)")
-
-            Button {
-                controller.fitToWindow()
-            } label: {
-                Text(zoomLabelText)
-                    .font(.subheadline.monospacedDigit().weight(.medium))
-                    .frame(minWidth: 56, minHeight: 28)
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .help("Fit Slide to Window (⌘0)")
-
-            Button {
-                controller.zoom(by: 1.54)
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 13, weight: .medium))
-                    .frame(width: 28, height: 28)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .help("Zoom In (⌘+)")
-
-            Divider()
-                .frame(height: 16)
-                .padding(.horizontal, 2)
-
-            Button {
-                controller.fitToWindow()
-            } label: {
-                Text("Fit")
-                    .font(.footnote.weight(.medium))
-                    .padding(.horizontal, 8)
-                    .frame(height: 28)
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .help("Fit to Window (⌘0)")
-
-            Button {
-                controller.zoomTo1To1()
-            } label: {
-                Text("1:1")
-                    .font(.footnote.monospacedDigit().weight(.medium))
-                    .padding(.horizontal, 8)
-                    .frame(height: 28)
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .help("Actual Pixels 1:1 (⌘1)")
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .floatingGlassCapsule(interactive: true)
-    }
-
-    private var zoomLabelText: String {
-        if let mag = controller.currentEffectiveMagnification {
-            return mag >= 10 ? String(format: "%.1f×", mag) : String(format: "%.2f×", mag)
-        }
-        return "\(Int((controller.viewport.scale * 100).rounded()))%"
     }
 
     // MARK: - Welcome Workspace
@@ -399,6 +286,125 @@ struct ContentView: View {
     }
 }
 
+// MARK: - Isolated HUD Overlay (Prevents 120 Hz Pan/Zoom Re-Evaluation of ContentView)
+
+private struct ViewerHUDOverlay: View {
+    var controller: SlideDocumentController
+
+    private var zoomLabelText: String {
+        if let mag = controller.currentEffectiveMagnification {
+            return mag >= 10 ? String(format: "%.1f×", mag) : String(format: "%.2f×", mag)
+        }
+        return "\(Int((controller.viewport.scale * 100).rounded()))%"
+    }
+
+    var body: some View {
+        VStack {
+            // Top-left floating status & calibrated scale card
+            HStack(alignment: .top) {
+                if let meta = controller.metadata {
+                    TopSlideStatusHUD(
+                        formatLabel: meta.format.shortLabel,
+                        dimensionsText: "\(meta.baseWidth.formatted()) × \(meta.baseHeight.formatted())",
+                        scaleBar: controller.currentScaleBar
+                    )
+                }
+                Spacer()
+            }
+
+            Spacer()
+
+            // Bottom floating glass capsule bar + bottom-right minimap card
+            HStack(alignment: .bottom, spacing: 14) {
+                bottomControlCapsule
+
+                Spacer()
+
+                if controller.showMinimap, let meta = controller.metadata {
+                    MinimapNavigatorView(
+                        overviewImage: controller.overviewImage,
+                        slideWidth: meta.baseWidth,
+                        slideHeight: meta.baseHeight,
+                        visibleRect: controller.viewport.visibleLevel0Rect(viewSize: controller.canvasPointSize),
+                        onJump: { normPt in
+                            controller.jumpToNormalizedPoint(normPt)
+                        }
+                    )
+                }
+            }
+        }
+        .padding(OpenLoupeDesign.pageContentInset)
+    }
+
+    private var bottomControlCapsule: some View {
+        HStack(spacing: 6) {
+            Button {
+                controller.zoom(by: 0.65)
+            } label: {
+                Image(systemName: "minus")
+                    .font(.system(size: 13, weight: .medium))
+                    .frame(width: 28, height: 28)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Zoom Out (⌘-)")
+
+            Button {
+                controller.fitToWindow()
+            } label: {
+                Text(zoomLabelText)
+                    .font(.subheadline.monospacedDigit().weight(.medium))
+                    .frame(minWidth: 56, minHeight: 28)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("Fit Slide to Window (⌘0)")
+
+            Button {
+                controller.zoom(by: 1.54)
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 13, weight: .medium))
+                    .frame(width: 28, height: 28)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Zoom In (⌘+)")
+
+            Divider()
+                .frame(height: 16)
+                .padding(.horizontal, 2)
+
+            Button {
+                controller.fitToWindow()
+            } label: {
+                Text("Fit")
+                    .font(.footnote.weight(.medium))
+                    .padding(.horizontal, 8)
+                    .frame(height: 28)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("Fit to Window (⌘0)")
+
+            Button {
+                controller.zoomTo1To1()
+            } label: {
+                Text("1:1")
+                    .font(.footnote.monospacedDigit().weight(.medium))
+                    .padding(.horizontal, 8)
+                    .frame(height: 28)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("Actual Pixels 1:1 (⌘1)")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .floatingGlassCapsule(interactive: true)
+    }
+}
+
 // MARK: - Top-Left Floating Status & Calibrated Scale Card
 
 private struct TopSlideStatusHUD: View {
@@ -421,7 +427,7 @@ private struct TopSlideStatusHUD: View {
                 HStack(spacing: 8) {
                     Capsule()
                         .fill(Color.primary)
-                        .frame(width: min(max(scaleBar.pixels, 28), 220), height: 3.5)
+                        .frame(width: CGFloat(scaleBar.pixels), height: 3.5)
                     Text(scaleBar.label)
                         .font(.caption.monospacedDigit().weight(.semibold))
                 }
@@ -458,7 +464,7 @@ private struct MinimapNavigatorView: View {
         let size = mapSize
         ZStack(alignment: .topLeading) {
             if let img = overviewImage {
-                Image(nsImage: NSImage(cgImage: img, size: NSSize(width: img.width, height: img.height)))
+                Image(decorative: img, scale: 1.0)
                     .resizable()
                     .interpolation(.medium)
                     .frame(width: size.width, height: size.height)

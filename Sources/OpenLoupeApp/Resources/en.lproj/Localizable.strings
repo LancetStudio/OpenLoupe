@@ -1,4 +1,5 @@
 /* App Menu & Toolbar */
+"New Window" = "New Window";
 "Open Slide…" = "Open Slide…";
 "Open MRXS Folder…" = "Open MRXS Folder…";
 "Export Snapshot…" = "Export Snapshot…";
@@ -22,6 +23,7 @@
 "Inspector" = "Inspector";
 "Open Slide or MRXS Folder (⌘O)" = "Open Slide or MRXS Folder (⌘O)";
 "Fit to Window (⌘0)" = "Fit to Window (⌘0)";
+"Fit Slide to Window (⌘0)" = "Fit Slide to Window (⌘0)";
 "Actual Pixels 1:1 (⌘1)" = "Actual Pixels 1:1 (⌘1)";
 "Toggle Minimap Navigator (M)" = "Toggle Minimap Navigator (M)";
 "Export Current View Snapshot (⌘E)" = "Export Current View Snapshot (⌘E)";
@@ -68,6 +70,21 @@
 "Solo this channel (click again to restore)" = "Solo this channel (click again to restore)";
 "Min" = "Min";
 "Max" = "Max";
+"γ" = "γ";
+"Em %lld nm · %lld-bit" = "Em %lld nm · %lld-bit";
+
+/* Scanner Properties */
+"Slide Version" = "Slide Version";
+"Slide Type" = "Slide Type";
+"Tile Grid" = "Tile Grid";
+"Data Files" = "Data Files";
+"TIFF Layout" = "TIFF Layout";
+"Directories (IFDs)" = "Directories (IFDs)";
+"Compression" = "Compression";
+"Bit Depth" = "Bit Depth";
+"AppMag" = "AppMag";
+"MPP" = "MPP";
+"SourceLens" = "SourceLens";
 
 /* Fluorophore Presets */
 "DAPI Blue" = "DAPI Blue";
@@ -101,3 +118,15 @@
 "Grant Folder Access" = "Grant Folder Access";
 "macOS App Sandbox needs your permission to read the companion folder '%@' containing Slidedat.ini and Index.dat." = "macOS App Sandbox needs your permission to read the companion folder '%@' containing Slidedat.ini and Index.dat.";
 "Folder access cancelled. You can also drag the '%@' folder directly into OpenLoupe." = "Folder access cancelled. You can also drag the '%@' folder directly into OpenLoupe.";
+
+/* Errors */
+"Unsupported slide format: %@" = "Unsupported slide format: %@";
+"File not found: %@" = "File not found: %@";
+"Missing companion MRXS data folder '%@'. Keep the .mrxs file and its same-name folder in the same directory." = "Missing companion MRXS data folder '%@'. Keep the .mrxs file and its same-name folder in the same directory.";
+"macOS Sandbox requires permission to read the companion MRXS folder '%@'." = "macOS Sandbox requires permission to read the companion MRXS folder '%@'.";
+"Invalid slide header: %@" = "Invalid slide header: %@";
+"Invalid or incomplete slide metadata: %@" = "Invalid or incomplete slide metadata: %@";
+"Invalid slide index structure: %@" = "Invalid slide index structure: %@";
+"Unsupported image compression codec: %@" = "Unsupported image compression codec: %@";
+"Slide I/O error: %@" = "Slide I/O error: %@";
+"Tile decoding failed: %@" = "Tile decoding failed: %@";

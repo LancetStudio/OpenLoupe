@@ -4,26 +4,119 @@ import ImageIO
 import zlib
 
 public enum ImageCodec {
+    /// Wraps a raw JPEG 2000 codestream (`FF 4F FF 51 ...`, as stored in Aperio SVS 33003/33005)
+    /// inside a minimal ISO/IEC 15444-1 `.jp2` container with an explicit `colr` enumerated color space
+    /// (`18` = sYCC for 33003 YCbCr 4:2:0, `16` = sRGB for 33005 RGB, `17` = grayscale for 1-component).
+    /// Without this container, Apple ImageIO drops subsampled chroma planes on raw `FF 4F` codestreams
+    /// and decodes YCbCr tiles as monochrome grayscale.
+    public static func wrapRawJ2KInJP2(_ data: Data, isYCbCr: Bool) -> Data {
+        guard data.count >= 45 else { return data }
+        let s = data.startIndex
+        // Only wrap raw J2K codestreams starting with SOC (FF 4F) + SIZ (FF 51)
+        guard data[s] == 0xFF, data[s + 1] == 0x4F, data[s + 2] == 0xFF, data[s + 3] == 0x51 else {
+            return data
+        }
+
+        func readU16BE(_ off: Int) -> UInt16 {
+            (UInt16(data[s + off]) << 8) | UInt16(data[s + off + 1])
+        }
+        func readU32BE(_ off: Int) -> UInt32 {
+            (UInt32(data[s + off]) << 24)
+                | (UInt32(data[s + off + 1]) << 16)
+                | (UInt32(data[s + off + 2]) << 8)
+                | UInt32(data[s + off + 3])
+        }
+
+        // SIZ marker layout relative to SOC at s:
+        // 0..1: FF 4F (SOC), 2..3: FF 51 (SIZ), 4..5: Lsiz, 6..7: Rsiz,
+        // 8..11: Xsiz, 12..15: Ysiz, 16..19: XOsiz, 20..23: YOsiz,
+        // 24..27: XTsiz, 28..31: YTsiz, 32..35: XTOsiz, 36..39: YTOsiz,
+        // 40..41: Csiz, 42..: [Ssiz, XRsiz, YRsiz] * Csiz
+        let xsiz = readU32BE(8)
+        let ysiz = readU32BE(12)
+        let xosiz = readU32BE(16)
+        let yosiz = readU32BE(20)
+        let csiz = readU16BE(40)
+        guard xsiz > xosiz, ysiz > yosiz, csiz >= 1, csiz <= 4 else { return data }
+
+        let width = xsiz - xosiz
+        let height = ysiz - yosiz
+        let bpcField = data[s + 42] // (bitDepth - 1) in low 7 bits, sign in bit 7
+
+        let enumCS: UInt32
+        if csiz == 1 {
+            enumCS = 17 // Greyscale
+        } else if isYCbCr {
+            enumCS = 18 // sYCC (handles 4:2:0 chroma upsampling + YCbCr->sRGB natively in ImageIO)
+        } else {
+            enumCS = 16 // sRGB
+        }
+
+        func u32BE(_ v: UInt32) -> [UInt8] {
+            [UInt8((v >> 24) & 0xFF), UInt8((v >> 16) & 0xFF), UInt8((v >> 8) & 0xFF), UInt8(v & 0xFF)]
+        }
+        func makeBox(_ type: [UInt8], body: Data) -> Data {
+            var box = Data()
+            box.reserveCapacity(8 + body.count)
+            box.append(contentsOf: u32BE(UInt32(8 + body.count)))
+            box.append(contentsOf: type)
+            box.append(body)
+            return box
+        }
+
+        var out = Data()
+        out.reserveCapacity(data.count + 96)
+        // 1. Signature box ('jP  ')
+        out.append(contentsOf: [0x00, 0x00, 0x00, 0x0C, 0x6A, 0x50, 0x20, 0x20, 0x0D, 0x0A, 0x87, 0x0A])
+        // 2. File Type box ('ftyp')
+        let ftypBody = Data([0x6A, 0x70, 0x32, 0x20, 0x00, 0x00, 0x00, 0x00, 0x6A, 0x70, 0x32, 0x20])
+        out.append(makeBox([0x66, 0x74, 0x79, 0x70], body: ftypBody))
+        // 3. JP2 Header superbox ('jp2h' = 'ihdr' + 'colr')
+        var ihdr = Data()
+        ihdr.append(contentsOf: u32BE(height))
+        ihdr.append(contentsOf: u32BE(width))
+        ihdr.append(UInt8((csiz >> 8) & 0xFF))
+        ihdr.append(UInt8(csiz & 0xFF))
+        ihdr.append(bpcField)
+        ihdr.append(7) // Compression type = 7 (JPEG 2000)
+        ihdr.append(0) // Colorspace unknown = 0
+        ihdr.append(0) // IPR = 0
+        var colr = Data([1, 0, 0]) // METH=1 (Enumerated), PREC=0, APPROX=0
+        colr.append(contentsOf: u32BE(enumCS))
+        var jp2h = Data()
+        jp2h.append(makeBox([0x69, 0x68, 0x64, 0x72], body: ihdr))
+        jp2h.append(makeBox([0x63, 0x6F, 0x6C, 0x72], body: colr))
+        out.append(makeBox([0x6A, 0x70, 0x32, 0x68], body: jp2h))
+        // 4. Contiguous Codestream box ('jp2c')
+        out.append(contentsOf: u32BE(UInt32(8 + data.count)))
+        out.append(contentsOf: [0x6A, 0x70, 0x32, 0x63])
+        out.append(data)
+        return out
+    }
+
     /// Decodes a JPEG, PNG, BMP, or JPEG 2000 tile blob into raw RGBA8 bytes using
     /// device-RGB color space (no ColorSync cross-channel bleed) and `noneSkipLast` alpha.
     public static func decodeToRGBA8(
         _ data: Data,
         convertRawJ2KYCbCr: Bool = false
     ) throws -> (width: Int, height: Int, rgba: Data) {
-        guard let cgImage = decodeCGImage(data) else {
+        let decodeInput = (data.count >= 4 && data[data.startIndex] == 0xFF && data[data.startIndex + 1] == 0x4F)
+            ? wrapRawJ2KInJP2(data, isYCbCr: convertRawJ2KYCbCr)
+            : data
+        guard let cgImage = decodeCGImage(decodeInput) else {
             throw SlideError.decodingFailure("ImageIO could not decode compressed tile (\(data.count) bytes)")
         }
-        var (w, h, rgba) = try extractRGBA8(from: cgImage)
-        if convertRawJ2KYCbCr && isJ2KWithoutMCT(data) {
-            convertYCbCrToRGBInPlace(&rgba, pixelCount: w * h)
-        }
-        return (w, h, rgba)
+        return try extractRGBA8(from: cgImage)
     }
 
     /// Decodes a JPEG, PNG, BMP, or JPEG 2000 tile blob into 3 independent 8-bit planar channels (R, G, B)
     /// without ColorSync conversion — ideal for MRXS fluorescence RGB-packed tiles.
+    /// Automatically detects unmarked 4:4:4 raw-channel fluorescence JPEGs (e.g. 3DHISTECH IJL 1.5
+    /// tiles written with JFIF APP0, `sf=11` on all 3 components, and identical quantization table `qt`)
+    /// and patches an Adobe APP14 `transform=0` header so ImageIO does not apply a bogus YCbCr→RGB matrix.
     public static func decodeToPlanarRGB8(_ data: Data) throws -> (width: Int, height: Int, planes: [Data]) {
-        let (w, h, rgba) = try decodeToRGBA8(data, convertRawJ2KYCbCr: false)
+        let normalized = patchUnmarkedRawFluorescenceJPEG(data)
+        let (w, h, rgba) = try decodeToRGBA8(normalized, convertRawJ2KYCbCr: false)
         let count = w * h
         var rPlane = Data(count: count)
         var gPlane = Data(count: count)
@@ -48,6 +141,88 @@ public enum ImageCodec {
             }
         }
         return (w, h, [rPlane, gPlane, bPlane])
+    }
+
+    /// Detects 3-channel 4:4:4 raw-plane fluorescence JPEGs (such as 3DHISTECH MRXS tiles encoded by
+    /// Intel JPEG Library with `sf=11` and shared `qt` across all 3 components, yet carrying a `JFIF`
+    /// APP0 tag and no Adobe APP14 tag). Strips `APP0` and injects Adobe `APP14 (colorTransform = 0)`
+    /// so ImageIO decodes the 3 fluorescence planes directly without applying YCbCr→RGB conversion.
+    public static func patchUnmarkedRawFluorescenceJPEG(_ data: Data) -> Data {
+        guard data.count >= 24 else { return data }
+        let s = data.startIndex
+        guard data[s] == 0xFF, data[s + 1] == 0xD8 else { return data }
+
+        var i = s + 2
+        let end = data.endIndex
+        var app0Ranges: [Range<Int>] = []
+        var isRawThreePlane444 = false
+
+        while i + 2 <= end {
+            guard data[i] == 0xFF else { break }
+            // Skip fill 0xFF bytes
+            while i + 1 < end && data[i + 1] == 0xFF { i += 1 }
+            guard i + 1 < end else { break }
+            let mk = data[i + 1]
+            if mk == 0xD9 || mk == 0xDA { break } // EOI or SOS
+            if mk == 0x01 || (mk >= 0xD0 && mk <= 0xD8) {
+                i += 2
+                continue
+            }
+            guard i + 4 <= end else { break }
+            let segLen = (Int(data[i + 2]) << 8) | Int(data[i + 3])
+            guard segLen >= 2, i + 2 + segLen <= end else { break }
+            let segEnd = i + 2 + segLen
+
+            if mk == 0xEE && segLen >= 14 {
+                // Existing Adobe APP14 marker -> trust the stream's explicit color transform
+                if data[i + 4] == 0x41, data[i + 5] == 0x64, data[i + 6] == 0x6F,
+                   data[i + 7] == 0x62, data[i + 8] == 0x65 {
+                    return data
+                }
+            } else if mk == 0xE0 && segLen >= 7 {
+                // JFIF APP0 marker
+                if data[i + 4] == 0x4A, data[i + 5] == 0x46, data[i + 6] == 0x49, data[i + 7] == 0x46 {
+                    app0Ranges.append(i..<segEnd)
+                }
+            } else if (mk == 0xC0 || mk == 0xC1 || mk == 0xC2) && segLen >= 17 {
+                let nComp = Int(data[i + 9])
+                if nComp == 3 {
+                    let sf0 = data[i + 11], qt0 = data[i + 12]
+                    let sf1 = data[i + 14], qt1 = data[i + 15]
+                    let sf2 = data[i + 17], qt2 = data[i + 18]
+                    if sf0 == 0x11 && sf1 == 0x11 && sf2 == 0x11 && qt0 == qt1 && qt1 == qt2 {
+                        isRawThreePlane444 = true
+                    }
+                }
+            }
+            i = segEnd
+        }
+
+        guard isRawThreePlane444 else { return data }
+
+        var out = Data()
+        out.reserveCapacity(data.count + 16)
+        out.append(contentsOf: [0xFF, 0xD8])
+        // Adobe APP14 with colorTransform = 0 (raw 3-component RGB / no YCbCr conversion)
+        out.append(contentsOf: [
+            0xFF, 0xEE, 0x00, 0x0E,
+            0x41, 0x64, 0x6F, 0x62, 0x65, // "Adobe"
+            0x00, 0x64, // version 100
+            0x00, 0x00, // flags0
+            0x00, 0x00, // flags1
+            0x00        // transform = 0 (RGB / independent channels)
+        ])
+        var cursor = s + 2
+        for r in app0Ranges {
+            if cursor < r.lowerBound {
+                out.append(data[cursor..<r.lowerBound])
+            }
+            cursor = r.upperBound
+        }
+        if cursor < end {
+            out.append(data[cursor..<end])
+        }
+        return out
     }
 
     /// Decodes a compressed grayscale (or single-channel) image into 8-bit or 16-bit intensity bytes.
@@ -217,33 +392,6 @@ public enum ImageCodec {
     private static func containsAdobeAPP14(_ data: Data) -> Bool {
         let needle: [UInt8] = [0xFF, 0xEE, 0x00, 0x0E, 0x41, 0x64, 0x6F, 0x62, 0x65]
         return data.range(of: Data(needle)) != nil
-    }
-
-    /// Inspects a raw J2K codestream (`FF 4F FF 51`) COD marker (`FF 52`) to detect
-    /// whether Multiple Component Transform (MCT) is 0 (raw YCbCr planes in Aperio 33003).
-    private static func isJ2KWithoutMCT(_ data: Data) -> Bool {
-        guard data.count >= 16 else { return false }
-        let s = data.startIndex
-        // Only apply to raw J2K codestreams starting with SOC (FF 4F)
-        guard data[s] == 0xFF, data[s + 1] == 0x4F else { return false }
-        // Scan headers until SOD (FF 93)
-        var pos = s + 2
-        let limit = min(data.endIndex, s + 2048)
-        while pos + 4 <= limit {
-            if data[pos] != 0xFF { break }
-            let marker = data[pos + 1]
-            if marker == 0x93 { break } // SOD
-            let segLen = (Int(data[pos + 2]) << 8) | Int(data[pos + 3])
-            if segLen < 2 || pos + 2 + segLen > data.endIndex { break }
-            if marker == 0x52 && segLen >= 10 {
-                // COD segment layout after marker(2) + Lcod(2):
-                // Scod(1), SGcod: progressionOrder(1), numLayers(2), mct(1)
-                let mct = data[pos + 2 + 2 + 1 + 1 + 2]
-                return mct == 0
-            }
-            pos += 2 + segLen
-        }
-        return false
     }
 
     public static func convertYCbCrToRGBInPlace(_ rgba: inout Data, pixelCount: Int) {

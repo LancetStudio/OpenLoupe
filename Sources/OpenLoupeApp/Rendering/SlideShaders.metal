@@ -12,7 +12,7 @@ struct FluorescenceUniforms {
     float minLevel;
     float invRange;
     float invGamma;
-    int componentIndex;   // 0=R, 1=G, 2=B (for single-channel textures use 0)
+    int componentIndex;   // 0=R, 1=G, 2=B, 3=A (for single-channel textures use 0)
     int _pad;
 };
 
@@ -69,6 +69,8 @@ fragment float4 fluorescenceTileFragment(
         raw = sampled.g;
     } else if (u.componentIndex == 2) {
         raw = sampled.b;
+    } else if (u.componentIndex == 3) {
+        raw = sampled.a;
     }
     float norm = clamp((raw - u.minLevel) * u.invRange, 0.0, 1.0);
     float val = (abs(u.invGamma - 1.0) < 0.001) ? norm : pow(norm, u.invGamma);
