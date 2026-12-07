@@ -1,0 +1,103 @@
+/* App Menu & Toolbar */
+"Open Slide…" = "打开切片…";
+"Open MRXS Folder…" = "打开 MRXS 文件夹…";
+"Export Snapshot…" = "导出当前视野截图…";
+"Close Slide" = "关闭切片";
+"View" = "显示";
+"Zoom In" = "放大";
+"Zoom Out" = "缩小";
+"Fit Slide to Window" = "适配窗口大小";
+"Actual Pixels (1:1)" = "原始像素 (1:1)";
+"Hide Inspector" = "隐藏侧栏";
+"Show Inspector" = "显示侧栏";
+"Hide Minimap" = "隐藏导航缩略图";
+"Show Minimap" = "显示导航缩略图";
+"Hide HUD Overlays" = "隐藏浮层信息";
+"Show HUD Overlays" = "显示浮层信息";
+"Open" = "打开";
+"Fit" = "适配";
+"1:1" = "1:1";
+"Navigator" = "导航图";
+"Export" = "导出";
+"Inspector" = "检查器";
+"Open Slide or MRXS Folder (⌘O)" = "打开切片或 MRXS 文件夹 (⌘O)";
+"Fit to Window (⌘0)" = "适配窗口 (⌘0)";
+"Actual Pixels 1:1 (⌘1)" = "1:1 原始像素 (⌘1)";
+"Toggle Minimap Navigator (M)" = "显示/隐藏导航缩略图 (M)";
+"Export Current View Snapshot (⌘E)" = "导出当前视野高清图 (⌘E)";
+"Toggle Channels & Info Inspector (⌥⌘I)" = "显示/隐藏荧光通道与信息侧栏 (⌥⌘I)";
+"Zoom Out (⌘-)" = "缩小 (⌘-)";
+"Zoom In (⌘+)" = "放大 (⌘+)";
+
+/* Welcome & Alerts */
+"Drop a whole-slide image or MRXS folder here to inspect" = "将全景病理/荧光切片或 MRXS 数据文件夹拖入此处浏览";
+"Recent Slides" = "最近打开的切片";
+"Clear" = "清空";
+"Opening slide…" = "正在打开切片…";
+"Unable to Open Slide" = "无法打开切片";
+"OK" = "好";
+"Open-source MIT microscopy viewer · Research & educational use only — not for clinical diagnosis." = "MIT 开源显微切片阅片器 · 仅供科研与教学浏览，非医疗器械，不用于临床诊断。";
+"OpenLoupe is intended for research and educational microscopy viewing only — not for clinical diagnosis." = "OpenLoupe 仅供科研与教学显微图像浏览，非医疗器械，不可用于临床诊断。";
+
+/* Inspector */
+"Channels" = "通道";
+"Slide Info" = "切片信息";
+"Auto" = "自动对比度";
+"Analyzing…" = "分析中…";
+"All On" = "全部开启";
+"Reset" = "重置";
+"Brightfield RGB Slide" = "明场 RGB 切片";
+"This slide is stored as brightfield RGB imagery (e.g., H&E or chromogenic IHC). Per-channel fluorescence controls appear automatically for multiplex fluorescence slides." = "当前切片为明场 RGB 图像（如 H&E 或常规免疫组化）。打开多通道免疫荧光切片时会自动显示各通道调色面板。";
+"Overview" = "基本信息";
+"Format" = "格式";
+"Mode" = "成像模式";
+"Brightfield RGB" = "明场 RGB";
+"Fluorescence (%lld ch)" = "多通道荧光 (%lld 通道)";
+"Dimensions" = "像素尺寸";
+"Physical Size" = "物理尺寸";
+"Objective" = "物镜倍率";
+"Resolution" = "分辨率";
+"Pyramid Levels" = "金字塔层级";
+"Scanner Properties" = "扫描仪属性";
+"Associated Images" = "附属图像";
+"Thumbnail" = "缩略图";
+"Macro" = "宏观图";
+"Label" = "标签图";
+"Toggle channel visibility" = "显示或隐藏此通道";
+"Change pseudocolor" = "切换伪彩颜色";
+"Solo this channel (click again to restore)" = "仅查看此通道（再次点击恢复）";
+"Min" = "黑场";
+"Max" = "白场";
+
+/* Fluorophore Presets */
+"DAPI Blue" = "DAPI 蓝";
+"Green (520)" = "绿色 (520)";
+"Yellow (570)" = "黄色 (570)";
+"Orange (620)" = "橙色 (620)";
+"Magenta" = "品红 (Magenta)";
+"Red (690)" = "红色 (690)";
+"Cyan" = "青色 (Cyan)";
+"White" = "白色";
+
+/* Export Sheet */
+"Export Current View" = "导出当前视野";
+"File Format" = "图片格式";
+"PNG (Lossless)" = "PNG（无损）";
+"TIFF (Lossless)" = "TIFF（无损）";
+"Include Calibrated Scale Bar" = "叠加物理微米标尺";
+"Cancel" = "取消";
+"Rendering…" = "正在渲染…";
+"Export…" = "导出…";
+"1× Viewport (%@)" = "1× 屏幕分辨率 (%@)";
+"2× High-DPI (%@)" = "2× 高清 (%@)";
+"4× Publication (%@)" = "4× 发表级高清 (%@)";
+
+/* Open Panels & Sandbox */
+"Open Whole-Slide Image" = "打开全景切片";
+"Select a .mrxs, .svs, .ndpi, .ome.tif, .tif file, or an MRXS data folder." = "请选择 .mrxs、.svs、.ndpi、.ome.tif、.tif 文件，或直接选择 MRXS 同名数据文件夹。";
+"Open MRXS Slide Folder" = "打开 MRXS 数据文件夹";
+"Select the folder containing Slidedat.ini (or the parent folder containing both .mrxs and its data folder)." = "请选择包含 Slidedat.ini 的同名文件夹（或同时包含 .mrxs 与数据文件夹的上级目录）。";
+"Grant Access to MRXS Data Folder" = "授权访问 MRXS 数据文件夹";
+"Grant Folder Access" = "允许访问文件夹";
+"macOS App Sandbox needs your permission to read the companion folder '%@' containing Slidedat.ini and Index.dat." = "macOS 沙盒需要你的授权，才能读取包含 Slidedat.ini 与 Index.dat 的配套文件夹「%@」。";
+"Folder access cancelled. You can also drag the '%@' folder directly into OpenLoupe." = "已取消文件夹授权。你也可以直接把「%@」文件夹拖入 OpenLoupe 窗口打开。";

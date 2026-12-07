@@ -1,0 +1,388 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+/* Begin PBXBuildFile section */
+		010101010101010100001002 /* BinaryIO.swift */ = {isa = PBXBuildFile; fileRef = 010101010101010100001001 /* BinaryIO.swift */; };
+		010101010101010100001004 /* ImageCodec.swift */ = {isa = PBXBuildFile; fileRef = 010101010101010100001003 /* ImageCodec.swift */; };
+		010101010101010100001006 /* MRXSReader.swift */ = {isa = PBXBuildFile; fileRef = 010101010101010100001005 /* MRXSReader.swift */; };
+		010101010101010100001008 /* SecurityScopedAccess.swift */ = {isa = PBXBuildFile; fileRef = 010101010101010100001007 /* SecurityScopedAccess.swift */; };
+		01010101010101010000100A /* SlideLoader.swift */ = {isa = PBXBuildFile; fileRef = 010101010101010100001009 /* SlideLoader.swift */; };
+		01010101010101010000100C /* SlideModels.swift */ = {isa = PBXBuildFile; fileRef = 01010101010101010000100B /* SlideModels.swift */; };
+		01010101010101010000100E /* TIFFPyramidReader.swift */ = {isa = PBXBuildFile; fileRef = 01010101010101010000100D /* TIFFPyramidReader.swift */; };
+		010101010101010100001010 /* TileCache.swift */ = {isa = PBXBuildFile; fileRef = 01010101010101010000100F /* TileCache.swift */; };
+		010101010101010100001012 /* OpenLoupeApp.swift */ = {isa = PBXBuildFile; fileRef = 010101010101010100001011 /* OpenLoupeApp.swift */; };
+		010101010101010100001014 /* SlideDocumentController.swift */ = {isa = PBXBuildFile; fileRef = 010101010101010100001013 /* SlideDocumentController.swift */; };
+		010101010101010100001016 /* SlideMetalCanvasView.swift */ = {isa = PBXBuildFile; fileRef = 010101010101010100001015 /* SlideMetalCanvasView.swift */; };
+		010101010101010100001018 /* ContentView.swift */ = {isa = PBXBuildFile; fileRef = 010101010101010100001017 /* ContentView.swift */; };
+		01010101010101010000101A /* InspectorSidebarView.swift */ = {isa = PBXBuildFile; fileRef = 010101010101010100001019 /* InspectorSidebarView.swift */; };
+		01010101010101010000101C /* ExportSnapshotSheet.swift */ = {isa = PBXBuildFile; fileRef = 01010101010101010000101B /* ExportSnapshotSheet.swift */; };
+		01010101010101010000101E /* SlideShaders.metal */ = {isa = PBXBuildFile; fileRef = 01010101010101010000101D /* SlideShaders.metal */; };
+		010101010101010100001020 /* Assets.xcassets */ = {isa = PBXBuildFile; fileRef = 01010101010101010000101F /* Assets.xcassets */; };
+		010101010101010100001029 /* libOpenLoupeCore.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 010101010101010100001027 /* libOpenLoupeCore.a */; };
+		010101010101010100001025 /* libz.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = 010101010101010100001024 /* libz.tbd */; };
+		010101010101010100001026 /* libz.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = 010101010101010100001024 /* libz.tbd */; };
+		010101010101010100009004 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = 010101010101010100009003 /* Localizable.strings */; };
+/* End PBXBuildFile section */
+/* Begin PBXContainerItemProxy section */
+		010101010101010100001038 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 01010101010101010000102A /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 010101010101010100001031;
+			remoteInfo = OpenLoupeCore;
+		};
+/* End PBXContainerItemProxy section */
+/* Begin PBXFileReference section */
+		010101010101010100001001 /* BinaryIO.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "BinaryIO.swift"; path = "Sources/OpenLoupeCore/BinaryIO.swift"; sourceTree = SOURCE_ROOT; };
+		010101010101010100001003 /* ImageCodec.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ImageCodec.swift"; path = "Sources/OpenLoupeCore/ImageCodec.swift"; sourceTree = SOURCE_ROOT; };
+		010101010101010100001005 /* MRXSReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "MRXSReader.swift"; path = "Sources/OpenLoupeCore/MRXSReader.swift"; sourceTree = SOURCE_ROOT; };
+		010101010101010100001007 /* SecurityScopedAccess.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SecurityScopedAccess.swift"; path = "Sources/OpenLoupeCore/SecurityScopedAccess.swift"; sourceTree = SOURCE_ROOT; };
+		010101010101010100001009 /* SlideLoader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SlideLoader.swift"; path = "Sources/OpenLoupeCore/SlideLoader.swift"; sourceTree = SOURCE_ROOT; };
+		01010101010101010000100B /* SlideModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SlideModels.swift"; path = "Sources/OpenLoupeCore/SlideModels.swift"; sourceTree = SOURCE_ROOT; };
+		01010101010101010000100D /* TIFFPyramidReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TIFFPyramidReader.swift"; path = "Sources/OpenLoupeCore/TIFFPyramidReader.swift"; sourceTree = SOURCE_ROOT; };
+		01010101010101010000100F /* TileCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TileCache.swift"; path = "Sources/OpenLoupeCore/TileCache.swift"; sourceTree = SOURCE_ROOT; };
+		010101010101010100001011 /* OpenLoupeApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "OpenLoupeApp.swift"; path = "Sources/OpenLoupeApp/OpenLoupeApp.swift"; sourceTree = SOURCE_ROOT; };
+		010101010101010100001013 /* SlideDocumentController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SlideDocumentController.swift"; path = "Sources/OpenLoupeApp/ViewModels/SlideDocumentController.swift"; sourceTree = SOURCE_ROOT; };
+		010101010101010100001015 /* SlideMetalCanvasView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SlideMetalCanvasView.swift"; path = "Sources/OpenLoupeApp/Rendering/SlideMetalCanvasView.swift"; sourceTree = SOURCE_ROOT; };
+		010101010101010100001017 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ContentView.swift"; path = "Sources/OpenLoupeApp/Views/ContentView.swift"; sourceTree = SOURCE_ROOT; };
+		010101010101010100001019 /* InspectorSidebarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "InspectorSidebarView.swift"; path = "Sources/OpenLoupeApp/Views/InspectorSidebarView.swift"; sourceTree = SOURCE_ROOT; };
+		01010101010101010000101B /* ExportSnapshotSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ExportSnapshotSheet.swift"; path = "Sources/OpenLoupeApp/Views/ExportSnapshotSheet.swift"; sourceTree = SOURCE_ROOT; };
+		01010101010101010000101D /* SlideShaders.metal */ = {isa = PBXFileReference; lastKnownFileType = text; name = "SlideShaders.metal"; path = "Sources/OpenLoupeApp/Rendering/SlideShaders.metal"; sourceTree = SOURCE_ROOT; };
+		01010101010101010000101F /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; name = "Assets.xcassets"; path = "Sources/OpenLoupeApp/Resources/Assets.xcassets"; sourceTree = SOURCE_ROOT; };
+		010101010101010100001021 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = "Info.plist"; path = "Sources/OpenLoupeApp/Resources/Info.plist"; sourceTree = SOURCE_ROOT; };
+		010101010101010100001022 /* OpenLoupe.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; name = "OpenLoupe.entitlements"; path = "Sources/OpenLoupeApp/Resources/OpenLoupe.entitlements"; sourceTree = SOURCE_ROOT; };
+		010101010101010100001023 /* OpenLoupe.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = "OpenLoupe.xcconfig"; path = "Config/OpenLoupe.xcconfig"; sourceTree = SOURCE_ROOT; };
+		010101010101010100001024 /* libz.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = libz.tbd; path = usr/lib/libz.tbd; sourceTree = SDKROOT; };
+		010101010101010100001027 /* libOpenLoupeCore.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = libOpenLoupeCore.a; sourceTree = BUILT_PRODUCTS_DIR; };
+		010101010101010100001028 /* OpenLoupe.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = OpenLoupe.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		010101010101010100009001 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = "Sources/OpenLoupeApp/Resources/en.lproj/Localizable.strings"; sourceTree = SOURCE_ROOT; };
+		010101010101010100009002 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "Sources/OpenLoupeApp/Resources/zh-Hans.lproj/Localizable.strings"; sourceTree = SOURCE_ROOT; };
+/* End PBXFileReference section */
+/* Begin PBXFrameworksBuildPhase section */
+		010101010101010100001034 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				010101010101010100001025 /* libz.tbd in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		010101010101010100001036 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				010101010101010100001029 /* libOpenLoupeCore.a in Frameworks */,
+				010101010101010100001026 /* libz.tbd in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+/* Begin PBXGroup section */
+		01010101010101010000102B = {
+			isa = PBXGroup;
+			children = (
+				01010101010101010000102D /* OpenLoupeCore */,
+				01010101010101010000102E /* OpenLoupeApp */,
+				01010101010101010000102F /* Config */,
+				010101010101010100001030 /* Frameworks */,
+				01010101010101010000102C /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		01010101010101010000102D /* OpenLoupeCore */ = {
+			isa = PBXGroup;
+			children = (
+				010101010101010100001001 /* BinaryIO.swift */,
+				010101010101010100001003 /* ImageCodec.swift */,
+				010101010101010100001005 /* MRXSReader.swift */,
+				010101010101010100001007 /* SecurityScopedAccess.swift */,
+				010101010101010100001009 /* SlideLoader.swift */,
+				01010101010101010000100B /* SlideModels.swift */,
+				01010101010101010000100D /* TIFFPyramidReader.swift */,
+				01010101010101010000100F /* TileCache.swift */,
+			);
+			name = OpenLoupeCore;
+			sourceTree = "<group>";
+		};
+		01010101010101010000102E /* OpenLoupeApp */ = {
+			isa = PBXGroup;
+			children = (
+				010101010101010100001011 /* OpenLoupeApp.swift */,
+				010101010101010100001013 /* SlideDocumentController.swift */,
+				010101010101010100001015 /* SlideMetalCanvasView.swift */,
+				010101010101010100001017 /* ContentView.swift */,
+				010101010101010100001019 /* InspectorSidebarView.swift */,
+				01010101010101010000101B /* ExportSnapshotSheet.swift */,
+				01010101010101010000101D /* SlideShaders.metal */,
+				01010101010101010000101F /* Assets.xcassets */,
+				010101010101010100009003 /* Localizable.strings */,
+				010101010101010100001021 /* Info.plist */,
+				010101010101010100001022 /* OpenLoupe.entitlements */,
+			);
+			name = OpenLoupeApp;
+			sourceTree = "<group>";
+		};
+		01010101010101010000102F /* Config */ = {
+			isa = PBXGroup;
+			children = (
+				010101010101010100001023 /* OpenLoupe.xcconfig */,
+			);
+			name = Config;
+			sourceTree = "<group>";
+		};
+		010101010101010100001030 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				010101010101010100001024 /* libz.tbd */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		01010101010101010000102C /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				010101010101010100001027 /* libOpenLoupeCore.a */,
+				010101010101010100001028 /* OpenLoupe.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+/* Begin PBXNativeTarget section */
+		010101010101010100001031 /* OpenLoupeCore */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 01010101010101010000103D;
+			buildPhases = (
+				010101010101010100001033 /* Sources */,
+				010101010101010100001034 /* Frameworks */,
+			);
+			buildRules = ();
+			dependencies = ();
+			name = OpenLoupeCore;
+			productName = OpenLoupeCore;
+			productReference = 010101010101010100001027 /* libOpenLoupeCore.a */;
+			productType = "com.apple.product-type.library.static";
+		};
+		010101010101010100001032 /* OpenLoupe */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 010101010101010100001040;
+			buildPhases = (
+				010101010101010100001035 /* Sources */,
+				010101010101010100001036 /* Frameworks */,
+				010101010101010100001037 /* Resources */,
+			);
+			buildRules = ();
+			dependencies = (
+				010101010101010100001039 /* PBXTargetDependency */,
+			);
+			name = OpenLoupe;
+			productName = OpenLoupe;
+			productReference = 010101010101010100001028 /* OpenLoupe.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+/* Begin PBXProject section */
+		01010101010101010000102A /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2720;
+				LastUpgradeCheck = 2720;
+			};
+			buildConfigurationList = 01010101010101010000103A;
+			compatibilityVersion = "Xcode 15.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (en, Base, "zh-Hans");
+			mainGroup = 01010101010101010000102B;
+			productRefGroup = 01010101010101010000102C /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				010101010101010100001031 /* OpenLoupeCore */,
+				010101010101010100001032 /* OpenLoupe */,
+			);
+		};
+/* End PBXProject section */
+/* Begin PBXResourcesBuildPhase section */
+		010101010101010100001037 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				010101010101010100001020 /* Assets.xcassets */,
+				01010101010101010000101E /* SlideShaders.metal */,
+				010101010101010100009004 /* Localizable.strings in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+/* Begin PBXSourcesBuildPhase section */
+		010101010101010100001033 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				010101010101010100001002 /* BinaryIO.swift */,
+				010101010101010100001004 /* ImageCodec.swift */,
+				010101010101010100001006 /* MRXSReader.swift */,
+				010101010101010100001008 /* SecurityScopedAccess.swift */,
+				01010101010101010000100A /* SlideLoader.swift */,
+				01010101010101010000100C /* SlideModels.swift */,
+				01010101010101010000100E /* TIFFPyramidReader.swift */,
+				010101010101010100001010 /* TileCache.swift */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		010101010101010100001035 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				010101010101010100001012 /* OpenLoupeApp.swift */,
+				010101010101010100001014 /* SlideDocumentController.swift */,
+				010101010101010100001016 /* SlideMetalCanvasView.swift */,
+				010101010101010100001018 /* ContentView.swift */,
+				01010101010101010000101A /* InspectorSidebarView.swift */,
+				01010101010101010000101C /* ExportSnapshotSheet.swift */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+/* Begin PBXTargetDependency section */
+		010101010101010100001039 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 010101010101010100001031 /* OpenLoupeCore */;
+			targetProxy = 010101010101010100001038 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+/* Begin PBXVariantGroup section */
+		010101010101010100009003 /* Localizable.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				010101010101010100009001 /* en */,
+				010101010101010100009002 /* zh-Hans */,
+			);
+			name = Localizable.strings;
+			sourceTree = "<group>";
+		};
+/* End PBXVariantGroup section */
+/* Begin XCBuildConfiguration section */
+		01010101010101010000103B /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 010101010101010100001023 /* OpenLoupe.xcconfig */;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_TESTABILITY = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		01010101010101010000103C /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 010101010101010100001023 /* OpenLoupe.xcconfig */;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				COPY_PHASE_STRIP = YES;
+				DEAD_CODE_STRIPPING = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_TESTABILITY = NO;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				SDKROOT = macosx;
+				STRIP_INSTALLED_PRODUCT = YES;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		01010101010101010000103E /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_NAME = OpenLoupeCore;
+				SKIP_INSTALL = YES;
+			};
+			name = Debug;
+		};
+		01010101010101010000103F /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_NAME = OpenLoupeCore;
+				SKIP_INSTALL = YES;
+			};
+			name = Release;
+		};
+		010101010101010100001041 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = "Sources/OpenLoupeApp/Resources/OpenLoupe.entitlements";
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				INFOPLIST_FILE = "Sources/OpenLoupeApp/Resources/Info.plist";
+				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/../Frameworks");
+				PRODUCT_NAME = OpenLoupe;
+			};
+			name = Debug;
+		};
+		010101010101010100001042 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = "Sources/OpenLoupeApp/Resources/OpenLoupe.entitlements";
+				COMBINE_HIDPI_IMAGES = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				INFOPLIST_FILE = "Sources/OpenLoupeApp/Resources/Info.plist";
+				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/../Frameworks");
+				PRODUCT_NAME = OpenLoupe;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+/* Begin XCConfigurationList section */
+		01010101010101010000103A /* Build configuration list for PBXProject OpenLoupe */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				01010101010101010000103B /* Debug */,
+				01010101010101010000103C /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		01010101010101010000103D /* Build configuration list for PBXNativeTarget OpenLoupeCore */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				01010101010101010000103E /* Debug */,
+				01010101010101010000103F /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		010101010101010100001040 /* Build configuration list for PBXNativeTarget OpenLoupe */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				010101010101010100001041 /* Debug */,
+				010101010101010100001042 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 01010101010101010000102A /* Project object */;
+}

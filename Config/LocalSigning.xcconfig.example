@@ -1,0 +1,6 @@
+// Copy this file to Config/LocalSigning.xcconfig (gitignored) to configure
+// your Apple Developer Team and Mac App Store Bundle Identifier locally.
+
+DEVELOPMENT_TEAM = YOUR_TEAM_ID
+PRODUCT_BUNDLE_IDENTIFIER = com.yourcompany.openloupe
+CODE_SIGN_STYLE = Automatic

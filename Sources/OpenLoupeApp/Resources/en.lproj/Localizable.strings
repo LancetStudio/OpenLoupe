@@ -1,0 +1,103 @@
+/* App Menu & Toolbar */
+"Open Slide…" = "Open Slide…";
+"Open MRXS Folder…" = "Open MRXS Folder…";
+"Export Snapshot…" = "Export Snapshot…";
+"Close Slide" = "Close Slide";
+"View" = "View";
+"Zoom In" = "Zoom In";
+"Zoom Out" = "Zoom Out";
+"Fit Slide to Window" = "Fit Slide to Window";
+"Actual Pixels (1:1)" = "Actual Pixels (1:1)";
+"Hide Inspector" = "Hide Inspector";
+"Show Inspector" = "Show Inspector";
+"Hide Minimap" = "Hide Minimap";
+"Show Minimap" = "Show Minimap";
+"Hide HUD Overlays" = "Hide HUD Overlays";
+"Show HUD Overlays" = "Show HUD Overlays";
+"Open" = "Open";
+"Fit" = "Fit";
+"1:1" = "1:1";
+"Navigator" = "Navigator";
+"Export" = "Export";
+"Inspector" = "Inspector";
+"Open Slide or MRXS Folder (⌘O)" = "Open Slide or MRXS Folder (⌘O)";
+"Fit to Window (⌘0)" = "Fit to Window (⌘0)";
+"Actual Pixels 1:1 (⌘1)" = "Actual Pixels 1:1 (⌘1)";
+"Toggle Minimap Navigator (M)" = "Toggle Minimap Navigator (M)";
+"Export Current View Snapshot (⌘E)" = "Export Current View Snapshot (⌘E)";
+"Toggle Channels & Info Inspector (⌥⌘I)" = "Toggle Channels & Info Inspector (⌥⌘I)";
+"Zoom Out (⌘-)" = "Zoom Out (⌘-)";
+"Zoom In (⌘+)" = "Zoom In (⌘+)";
+
+/* Welcome & Alerts */
+"Drop a whole-slide image or MRXS folder here to inspect" = "Drop a whole-slide image or MRXS folder here to inspect";
+"Recent Slides" = "Recent Slides";
+"Clear" = "Clear";
+"Opening slide…" = "Opening slide…";
+"Unable to Open Slide" = "Unable to Open Slide";
+"OK" = "OK";
+"Open-source MIT microscopy viewer · Research & educational use only — not for clinical diagnosis." = "Open-source MIT microscopy viewer · Research & educational use only — not for clinical diagnosis.";
+"OpenLoupe is intended for research and educational microscopy viewing only — not for clinical diagnosis." = "OpenLoupe is intended for research and educational microscopy viewing only — not for clinical diagnosis.";
+
+/* Inspector */
+"Channels" = "Channels";
+"Slide Info" = "Slide Info";
+"Auto" = "Auto";
+"Analyzing…" = "Analyzing…";
+"All On" = "All On";
+"Reset" = "Reset";
+"Brightfield RGB Slide" = "Brightfield RGB Slide";
+"This slide is stored as brightfield RGB imagery (e.g., H&E or chromogenic IHC). Per-channel fluorescence controls appear automatically for multiplex fluorescence slides." = "This slide is stored as brightfield RGB imagery (e.g., H&E or chromogenic IHC). Per-channel fluorescence controls appear automatically for multiplex fluorescence slides.";
+"Overview" = "Overview";
+"Format" = "Format";
+"Mode" = "Mode";
+"Brightfield RGB" = "Brightfield RGB";
+"Fluorescence (%lld ch)" = "Fluorescence (%lld ch)";
+"Dimensions" = "Dimensions";
+"Physical Size" = "Physical Size";
+"Objective" = "Objective";
+"Resolution" = "Resolution";
+"Pyramid Levels" = "Pyramid Levels";
+"Scanner Properties" = "Scanner Properties";
+"Associated Images" = "Associated Images";
+"Thumbnail" = "Thumbnail";
+"Macro" = "Macro";
+"Label" = "Label";
+"Toggle channel visibility" = "Toggle channel visibility";
+"Change pseudocolor" = "Change pseudocolor";
+"Solo this channel (click again to restore)" = "Solo this channel (click again to restore)";
+"Min" = "Min";
+"Max" = "Max";
+
+/* Fluorophore Presets */
+"DAPI Blue" = "DAPI Blue";
+"Green (520)" = "Green (520)";
+"Yellow (570)" = "Yellow (570)";
+"Orange (620)" = "Orange (620)";
+"Magenta" = "Magenta";
+"Red (690)" = "Red (690)";
+"Cyan" = "Cyan";
+"White" = "White";
+
+/* Export Sheet */
+"Export Current View" = "Export Current View";
+"File Format" = "File Format";
+"PNG (Lossless)" = "PNG (Lossless)";
+"TIFF (Lossless)" = "TIFF (Lossless)";
+"Include Calibrated Scale Bar" = "Include Calibrated Scale Bar";
+"Cancel" = "Cancel";
+"Rendering…" = "Rendering…";
+"Export…" = "Export…";
+"1× Viewport (%@)" = "1× Viewport (%@)";
+"2× High-DPI (%@)" = "2× High-DPI (%@)";
+"4× Publication (%@)" = "4× Publication (%@)";
+
+/* Open Panels & Sandbox */
+"Open Whole-Slide Image" = "Open Whole-Slide Image";
+"Select a .mrxs, .svs, .ndpi, .ome.tif, .tif file, or an MRXS data folder." = "Select a .mrxs, .svs, .ndpi, .ome.tif, .tif file, or an MRXS data folder.";
+"Open MRXS Slide Folder" = "Open MRXS Slide Folder";
+"Select the folder containing Slidedat.ini (or the parent folder containing both .mrxs and its data folder)." = "Select the folder containing Slidedat.ini (or the parent folder containing both .mrxs and its data folder).";
+"Grant Access to MRXS Data Folder" = "Grant Access to MRXS Data Folder";
+"Grant Folder Access" = "Grant Folder Access";
+"macOS App Sandbox needs your permission to read the companion folder '%@' containing Slidedat.ini and Index.dat." = "macOS App Sandbox needs your permission to read the companion folder '%@' containing Slidedat.ini and Index.dat.";
+"Folder access cancelled. You can also drag the '%@' folder directly into OpenLoupe." = "Folder access cancelled. You can also drag the '%@' folder directly into OpenLoupe.";

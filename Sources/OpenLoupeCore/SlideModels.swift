@@ -1,0 +1,397 @@
+import CoreGraphics
+import Foundation
+import simd
+
+public enum SlideFormat: String, Sendable, CaseIterable {
+    case mrxs = "3DHISTECH MRXS"
+    case svs = "Aperio SVS"
+    case ndpi = "Hamamatsu NDPI"
+    case omeTiff = "OME-TIFF"
+    case tiff = "Pyramidal TIFF"
+
+    public var shortLabel: String {
+        switch self {
+        case .mrxs: return "MRXS"
+        case .svs: return "SVS"
+        case .ndpi: return "NDPI"
+        case .omeTiff: return "OME-TIFF"
+        case .tiff: return "TIFF"
+        }
+    }
+}
+
+public enum SlideColorMode: String, Sendable {
+    case brightfieldRGB
+    case fluorescenceMultiChannel
+}
+
+public struct SlideChannel: Identifiable, Hashable, Sendable {
+    public let id: Int
+    public let name: String
+    public let defaultColor: SIMD3<Float>
+    public let bitDepth: Int
+    public let excitationWavelengthNm: Double?
+    public let emissionWavelengthNm: Double?
+    /// Logical storage group index (e.g. MRXS FilterLevel_0 -> 0, FilterLevel_1 -> 1; OME-TIFF per-channel plane -> channelIndex).
+    public let planeGroup: Int
+    /// Sub-plane index within `planeGroup` (e.g. R=0, G=1, B=2 for RGB-packed MRXS tiles; 0 for single-plane tiles).
+    public let componentIndex: Int
+
+    public init(
+        id: Int,
+        name: String,
+        defaultColor: SIMD3<Float>,
+        bitDepth: Int = 8,
+        excitationWavelengthNm: Double? = nil,
+        emissionWavelengthNm: Double? = nil,
+        planeGroup: Int = 0,
+        componentIndex: Int = 0
+    ) {
+        self.id = id
+        self.name = name
+        self.defaultColor = defaultColor
+        self.bitDepth = bitDepth
+        self.excitationWavelengthNm = excitationWavelengthNm
+        self.emissionWavelengthNm = emissionWavelengthNm
+        self.planeGroup = planeGroup
+        self.componentIndex = componentIndex
+    }
+}
+
+public struct ChannelDisplaySetting: Identifiable, Hashable, Sendable {
+    public let id: Int
+    public var name: String
+    public var color: SIMD3<Float>
+    public var isVisible: Bool
+    /// Normalized black point in `[0, 1]`.
+    public var minLevel: Float
+    /// Normalized white point in `[0, 1]`, strictly greater than `minLevel`.
+    public var maxLevel: Float
+    /// Display gamma (`1.0` = linear, `< 1.0` brightens dim signal, `> 1.0` darkens midtones).
+    public var gamma: Float
+
+    public init(
+        id: Int,
+        name: String,
+        color: SIMD3<Float>,
+        isVisible: Bool = true,
+        minLevel: Float = 0.0,
+        maxLevel: Float = 1.0,
+        gamma: Float = 1.0
+    ) {
+        self.id = id
+        self.name = name
+        self.color = color
+        self.isVisible = isVisible
+        self.minLevel = minLevel
+        self.maxLevel = maxLevel
+        self.gamma = gamma
+    }
+
+    public static func defaultSettings(for channels: [SlideChannel]) -> [ChannelDisplaySetting] {
+        channels.map { ch in
+            ChannelDisplaySetting(
+                id: ch.id,
+                name: ch.name,
+                color: ch.defaultColor,
+                isVisible: true,
+                minLevel: 0.0,
+                maxLevel: 1.0,
+                gamma: 1.0
+            )
+        }
+    }
+}
+
+public struct PyramidLevel: Identifiable, Hashable, Sendable {
+    public var id: Int { index }
+    public let index: Int
+    public let width: Int
+    public let height: Int
+    public let downsample: Double
+    public let tileWidth: Int
+    public let tileHeight: Int
+    public let tilesX: Int
+    public let tilesY: Int
+    public let micronsPerPixelX: Double?
+    public let micronsPerPixelY: Double?
+
+    public init(
+        index: Int,
+        width: Int,
+        height: Int,
+        downsample: Double,
+        tileWidth: Int,
+        tileHeight: Int,
+        micronsPerPixelX: Double? = nil,
+        micronsPerPixelY: Double? = nil
+    ) {
+        self.index = index
+        self.width = max(1, width)
+        self.height = max(1, height)
+        self.downsample = max(1e-6, downsample)
+        self.tileWidth = max(1, tileWidth)
+        self.tileHeight = max(1, tileHeight)
+        self.tilesX = (max(1, width) + max(1, tileWidth) - 1) / max(1, tileWidth)
+        self.tilesY = (max(1, height) + max(1, tileHeight) - 1) / max(1, tileHeight)
+        self.micronsPerPixelX = micronsPerPixelX
+        self.micronsPerPixelY = micronsPerPixelY
+    }
+}
+
+public enum AssociatedImageKind: String, CaseIterable, Identifiable, Sendable {
+    case thumbnail
+    case macro
+    case label
+
+    public var id: String { rawValue }
+}
+
+public struct SlideMetadata: Sendable {
+    public let title: String
+    public let sourceURL: URL
+    public let format: SlideFormat
+    public let colorMode: SlideColorMode
+    public let levels: [PyramidLevel]
+    public let channels: [SlideChannel]
+    public let objectiveMagnification: Double?
+    public let micronsPerPixelX: Double?
+    public let micronsPerPixelY: Double?
+    /// Background color normalized `[0, 1]` (white for brightfield, near-black for fluorescence).
+    public let backgroundColor: SIMD3<Float>
+    public let availableAssociatedImages: [AssociatedImageKind]
+    public let properties: [String: String]
+
+    public var baseWidth: Int { levels.first?.width ?? 1 }
+    public var baseHeight: Int { levels.first?.height ?? 1 }
+    public var bitDepth: Int { channels.map(\.bitDepth).max() ?? 8 }
+
+    public var physicalWidthMillimeters: Double? {
+        guard let mpp = micronsPerPixelX, mpp > 0 else { return nil }
+        return Double(baseWidth) * mpp / 1000.0
+    }
+
+    public var physicalHeightMillimeters: Double? {
+        guard let mpp = micronsPerPixelY ?? micronsPerPixelX, mpp > 0 else { return nil }
+        return Double(baseHeight) * mpp / 1000.0
+    }
+
+    public init(
+        title: String,
+        sourceURL: URL,
+        format: SlideFormat,
+        colorMode: SlideColorMode,
+        levels: [PyramidLevel],
+        channels: [SlideChannel],
+        objectiveMagnification: Double? = nil,
+        micronsPerPixelX: Double? = nil,
+        micronsPerPixelY: Double? = nil,
+        backgroundColor: SIMD3<Float>? = nil,
+        availableAssociatedImages: [AssociatedImageKind] = [],
+        properties: [String: String] = [:]
+    ) {
+        self.title = title
+        self.sourceURL = sourceURL
+        self.format = format
+        self.colorMode = colorMode
+        self.levels = levels
+        self.channels = channels
+        self.objectiveMagnification = objectiveMagnification
+        self.micronsPerPixelX = micronsPerPixelX
+        self.micronsPerPixelY = micronsPerPixelY
+        self.backgroundColor = backgroundColor ?? (colorMode == .fluorescenceMultiChannel ? SIMD3<Float>(0, 0, 0) : SIMD3<Float>(1, 1, 1))
+        self.availableAssociatedImages = availableAssociatedImages
+        self.properties = properties
+    }
+}
+
+public struct TileKey: Hashable, Sendable {
+    public let level: Int
+    public let col: Int
+    public let row: Int
+    public let planeGroup: Int
+
+    public init(level: Int, col: Int, row: Int, planeGroup: Int = 0) {
+        self.level = level
+        self.col = col
+        self.row = row
+        self.planeGroup = planeGroup
+    }
+}
+
+public enum DecodedTile: Sendable {
+    /// Interleaved 8-bit RGBA (`width * height * 4` bytes).
+    case rgba8(width: Int, height: Int, data: Data)
+    /// Single-channel 8-bit grayscale (`width * height` bytes).
+    case gray8(width: Int, height: Int, data: Data)
+    /// Single-channel 16-bit unsigned little-endian grayscale (`width * height * 2` bytes).
+    case gray16(width: Int, height: Int, data: Data)
+    /// Multiple 8-bit planar channels decoded together from one packed RGB tile (e.g. MRXS FilterLevel).
+    case planar8(width: Int, height: Int, planes: [Data])
+    /// Multiple 16-bit planar channels decoded together from one multi-sample tile.
+    case planar16(width: Int, height: Int, planes: [Data])
+
+    public var width: Int {
+        switch self {
+        case .rgba8(let w, _, _), .gray8(let w, _, _), .gray16(let w, _, _),
+             .planar8(let w, _, _), .planar16(let w, _, _):
+            return w
+        }
+    }
+
+    public var height: Int {
+        switch self {
+        case .rgba8(_, let h, _), .gray8(_, let h, _), .gray16(_, let h, _),
+             .planar8(_, let h, _), .planar16(_, let h, _):
+            return h
+        }
+    }
+
+    public var estimatedByteCost: Int {
+        switch self {
+        case .rgba8(_, _, let d), .gray8(_, _, let d), .gray16(_, _, let d):
+            return d.count
+        case .planar8(_, _, let planes), .planar16(_, _, let planes):
+            return planes.reduce(0) { $0 + $1.count }
+        }
+    }
+
+    /// Extract a single channel's raw 8-bit or 16-bit plane for fluorescence GPU upload or compositing.
+    public func channelPlane(componentIndex: Int) -> (bitDepth: Int, data: Data)? {
+        switch self {
+        case .gray8(_, _, let d):
+            return (8, d)
+        case .gray16(_, _, let d):
+            return (16, d)
+        case .planar8(_, _, let planes):
+            guard componentIndex >= 0, componentIndex < planes.count else { return nil }
+            return (8, planes[componentIndex])
+        case .planar16(_, _, let planes):
+            guard componentIndex >= 0, componentIndex < planes.count else { return nil }
+            return (16, planes[componentIndex])
+        case .rgba8(let w, let h, let rgba):
+            guard componentIndex >= 0, componentIndex < 4 else { return nil }
+            var plane = Data(count: w * h)
+            rgba.withUnsafeBytes { src in
+                plane.withUnsafeMutableBytes { dst in
+                    guard let s = src.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                          let d = dst.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                    let count = w * h
+                    for i in 0..<count {
+                        d[i] = s[i * 4 + componentIndex]
+                    }
+                }
+            }
+            return (8, plane)
+        }
+    }
+}
+
+public enum SlideError: LocalizedError, Sendable {
+    case unsupportedFormat(String)
+    case fileNotFound(URL)
+    case companionDirectoryMissing(expectedDirectoryURL: URL)
+    case companionDirectoryAccessRequired(expectedDirectoryURL: URL)
+    case invalidHeader(String)
+    case corruptMetadata(String)
+    case corruptIndex(String)
+    case unsupportedCompression(String)
+    case ioFailure(String)
+    case decodingFailure(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .unsupportedFormat(let detail):
+            return "Unsupported slide format: \(detail)"
+        case .fileNotFound(let url):
+            return "File not found: \(url.lastPathComponent)"
+        case .companionDirectoryMissing(let dirURL):
+            return "Missing companion MRXS data folder '\(dirURL.lastPathComponent)'. Keep the .mrxs file and its same-name folder in the same directory."
+        case .companionDirectoryAccessRequired(let dirURL):
+            return "macOS Sandbox requires permission to read the companion MRXS folder '\(dirURL.lastPathComponent)'."
+        case .invalidHeader(let detail):
+            return "Invalid slide header: \(detail)"
+        case .corruptMetadata(let detail):
+            return "Invalid or incomplete slide metadata: \(detail)"
+        case .corruptIndex(let detail):
+            return "Invalid slide index structure: \(detail)"
+        case .unsupportedCompression(let detail):
+            return "Unsupported image compression codec: \(detail)"
+        case .ioFailure(let detail):
+            return "Slide I/O error: \(detail)"
+        case .decodingFailure(let detail):
+            return "Tile decoding failed: \(detail)"
+        }
+    }
+}
+
+public protocol SlideReader: AnyObject, Sendable {
+    var metadata: SlideMetadata { get }
+    func readTile(level: Int, col: Int, row: Int, planeGroup: Int) async throws -> DecodedTile?
+    func readAssociatedImage(_ kind: AssociatedImageKind) async throws -> CGImage?
+}
+
+public extension SlideReader {
+    /// Picks the best pyramid level whose downsample is <= requested downsample (or coarsest available).
+    func bestLevel(forDownsample requestedDownsample: Double) -> PyramidLevel {
+        guard let first = metadata.levels.first else {
+            return PyramidLevel(index: 0, width: 1, height: 1, downsample: 1, tileWidth: 256, tileHeight: 256)
+        }
+        var chosen = first
+        for level in metadata.levels {
+            if level.downsample <= requestedDownsample * 1.15 {
+                chosen = level
+            }
+        }
+        return chosen
+    }
+}
+
+/// Default fluorophore color lookup for well-known microscopy markers/wavelengths.
+public enum FluorophorePalette {
+    public static func colorForChannel(name: String, emissionNm: Double? = nil, index: Int) -> SIMD3<Float> {
+        let lower = name.lowercased()
+        if lower.contains("dapi") || lower.contains("hoechst") || lower.contains("405") {
+            return SIMD3<Float>(0.15, 0.45, 1.00)
+        }
+        if lower.contains("fitc") || lower.contains("gfp") || lower.contains("alexa 488") || lower.contains("af488") || lower.contains("520") || lower.contains("spgreen") || lower.contains("green") {
+            return SIMD3<Float>(0.10, 0.95, 0.25)
+        }
+        if lower.contains("570") || lower.contains("tritc") || lower.contains("cy3") || lower.contains("555") || lower.contains("yellow") || lower.contains("gold") {
+            return SIMD3<Float>(1.00, 0.85, 0.10)
+        }
+        if lower.contains("620") || lower.contains("sporange") || lower.contains("orange") || lower.contains("texas") || lower.contains("594") || lower.contains("magenta") {
+            if lower.contains("magenta") {
+                return SIMD3<Float>(1.00, 0.15, 0.90)
+            }
+            return SIMD3<Float>(1.00, 0.45, 0.10)
+        }
+        if lower.contains("690") || lower.contains("cy5") || lower.contains("647") || lower.contains("red") || lower.contains("apc") {
+            return SIMD3<Float>(1.00, 0.15, 0.18)
+        }
+        if lower.contains("780") || lower.contains("cy7") || lower.contains("aqua") || lower.contains("cyan") || lower.contains("480") {
+            return SIMD3<Float>(0.05, 0.92, 0.98)
+        }
+        if let em = emissionNm {
+            switch em {
+            case ..<475: return SIMD3<Float>(0.15, 0.45, 1.00)
+            case 475..<505: return SIMD3<Float>(0.05, 0.92, 0.98)
+            case 505..<555: return SIMD3<Float>(0.10, 0.95, 0.25)
+            case 555..<595: return SIMD3<Float>(1.00, 0.85, 0.10)
+            case 595..<640: return SIMD3<Float>(1.00, 0.35, 0.80)
+            default: return SIMD3<Float>(1.00, 0.15, 0.18)
+            }
+        }
+        let fallback: [SIMD3<Float>] = [
+            SIMD3<Float>(0.15, 0.45, 1.00),
+            SIMD3<Float>(0.10, 0.95, 0.25),
+            SIMD3<Float>(1.00, 0.15, 0.18),
+            SIMD3<Float>(1.00, 0.15, 0.90),
+            SIMD3<Float>(0.05, 0.92, 0.98),
+            SIMD3<Float>(1.00, 0.85, 0.10),
+            SIMD3<Float>(1.00, 0.48, 0.12),
+            SIMD3<Float>(0.95, 0.95, 0.95)
+        ]
+        return fallback[abs(index) % fallback.count]
+    }
+}

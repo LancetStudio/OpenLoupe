@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run OpenLoupeCore tests
+        run: swift test
+      - name: Build OpenLoupe macOS app (unsigned)
+        run: |
+          xcodebuild \
+            -project OpenLoupe.xcodeproj \
+            -scheme OpenLoupe \
+            -configuration Release \
+            -destination 'generic/platform=macOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            build

@@ -1,0 +1,446 @@
+import AppKit
+import CoreGraphics
+import Foundation
+import Observation
+import OpenLoupeCore
+import simd
+
+public struct SlideViewportState: Equatable, Sendable {
+    /// Center of viewport in Level-0 slide pixel coordinates.
+    public var centerX: Double = 0
+    public var centerY: Double = 0
+    /// Screen points per Level-0 pixel (`1.0` = 100% native 1:1).
+    public var scale: Double = 1.0
+
+    public init(centerX: Double = 0, centerY: Double = 0, scale: Double = 1.0) {
+        self.centerX = centerX
+        self.centerY = centerY
+        self.scale = scale
+    }
+
+    public func visibleLevel0Rect(viewSize: CGSize) -> CGRect {
+        let safeScale = max(scale, 1e-6)
+        let w = Double(viewSize.width) / safeScale
+        let h = Double(viewSize.height) / safeScale
+        return CGRect(x: centerX - w * 0.5, y: centerY - h * 0.5, width: w, height: h)
+    }
+}
+
+public struct RecentSlideEntry: Identifiable, Codable, Hashable, Sendable {
+    public var id: String { path }
+    public let title: String
+    public let path: String
+    public let formatLabel: String
+    public let bookmarkData: Data?
+    public let companionBookmarkData: Data?
+    public let lastOpenedAt: Date
+}
+
+@MainActor
+@Observable
+public final class SlideDocumentController {
+    public private(set) var reader: (any SlideReader)?
+    public private(set) var metadata: SlideMetadata?
+    public private(set) var tileCache = TileCache(maxBytes: 512 * 1024 * 1024)
+    public var channelSettings: [ChannelDisplaySetting] = []
+    public var viewport = SlideViewportState()
+    public var canvasPointSize: CGSize = CGSize(width: 1200, height: 800)
+
+    public private(set) var overviewImage: CGImage?
+    public private(set) var associatedImages: [AssociatedImageKind: CGImage] = [:]
+    public private(set) var isLoading = false
+    public private(set) var isComputingAutoContrast = false
+    public var errorMessage: String?
+
+    public var showInspector = true
+    public var showMinimap = true
+    public var showHUD = true
+    public var showExportSheet = false
+    public var inspectorTab: InspectorTab = .channels
+
+    public private(set) var recentSlides: [RecentSlideEntry] = []
+    /// Incremented whenever the active slide changes so Metal view discards old GPU textures.
+    public private(set) var slideGeneration: UInt64 = 0
+    /// Incremented whenever display parameters or viewport change to trigger on-demand Metal redraw.
+    public private(set) var renderTick: UInt64 = 0
+
+    public enum InspectorTab: String, CaseIterable, Identifiable {
+        case channels
+        case info
+        public var id: String { rawValue }
+    }
+
+    private var openTask: Task<Void, Never>?
+    private var overviewTask: Task<Void, Never>?
+    private var soloBackupVisibility: [Int: Bool]?
+    private static let recentDefaultsKey = "OpenLoupe.RecentSlides.v1"
+
+    public init() {
+        loadRecentSlides()
+    }
+
+    // MARK: - Open & Sandbox Companion Folder Grant
+
+    public func openPanelForFile() {
+        let panel = NSOpenPanel()
+        panel.title = String(localized: "Open Whole-Slide Image")
+        panel.message = String(localized: "Select a .mrxs, .svs, .ndpi, .ome.tif, .tif file, or an MRXS data folder.")
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.resolvesAliases = true
+        if panel.runModal() == .OK, let url = panel.url {
+            openSlide(at: url)
+        }
+    }
+
+    public func openPanelForFolder() {
+        let panel = NSOpenPanel()
+        panel.title = String(localized: "Open MRXS Slide Folder")
+        panel.message = String(localized: "Select the folder containing Slidedat.ini (or the parent folder containing both .mrxs and its data folder).")
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url {
+            openSlide(at: url)
+        }
+    }
+
+    public func openSlide(at url: URL, companionDirectoryURL: URL? = nil) {
+        openTask?.cancel()
+        overviewTask?.cancel()
+        errorMessage = nil
+        isLoading = true
+        soloBackupVisibility = nil
+
+        let targetURL = url
+        let companionURL = companionDirectoryURL
+
+        openTask = Task {
+            do {
+                let openedReader = try await Task.detached(priority: .userInitiated) {
+                    try OpenLoupeLoader.open(url: targetURL, companionDirectoryURL: companionURL)
+                }.value
+
+                guard !Task.isCancelled else { return }
+                await tileCache.removeAll()
+
+                self.reader = openedReader
+                self.metadata = openedReader.metadata
+                self.channelSettings = ChannelDisplaySetting.defaultSettings(for: openedReader.metadata.channels)
+                self.overviewImage = nil
+                self.associatedImages = [:]
+                self.slideGeneration &+= 1
+                self.inspectorTab = openedReader.metadata.colorMode == .fluorescenceMultiChannel ? .channels : .info
+                self.showInspector = openedReader.metadata.colorMode == .fluorescenceMultiChannel
+                self.isLoading = false
+                self.fitToWindow()
+                self.recordRecentSlide(
+                    url: targetURL,
+                    companionURL: companionURL,
+                    metadata: openedReader.metadata
+                )
+                self.loadOverviewAndAssociatedImages(for: openedReader, generation: self.slideGeneration)
+            } catch SlideError.companionDirectoryAccessRequired(let expectedDirURL) {
+                guard !Task.isCancelled else { return }
+                self.isLoading = false
+                self.promptForMRXSCompanionFolder(mrxsURL: targetURL, expectedDirectoryURL: expectedDirURL)
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.isLoading = false
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func openRecentSlide(_ entry: RecentSlideEntry) {
+        var resolvedMain: URL?
+        var resolvedCompanion: URL?
+
+        if let bm = entry.bookmarkData {
+            var stale = false
+            resolvedMain = try? URL(
+                resolvingBookmarkData: bm,
+                options: [.withSecurityScope],
+                relativeTo: nil,
+                bookmarkDataIsStale: &stale
+            )
+        }
+        if let cbm = entry.companionBookmarkData {
+            var stale = false
+            resolvedCompanion = try? URL(
+                resolvingBookmarkData: cbm,
+                options: [.withSecurityScope],
+                relativeTo: nil,
+                bookmarkDataIsStale: &stale
+            )
+        }
+        let finalURL = resolvedMain ?? URL(fileURLWithPath: entry.path)
+        openSlide(at: finalURL, companionDirectoryURL: resolvedCompanion)
+    }
+
+    public func closeSlide() {
+        openTask?.cancel()
+        overviewTask?.cancel()
+        reader = nil
+        metadata = nil
+        channelSettings = []
+        overviewImage = nil
+        associatedImages = [:]
+        errorMessage = nil
+        slideGeneration &+= 1
+        renderTick &+= 1
+        Task { await tileCache.removeAll() }
+    }
+
+    private func promptForMRXSCompanionFolder(mrxsURL: URL, expectedDirectoryURL: URL) {
+        let panel = NSOpenPanel()
+        panel.title = String(localized: "Grant Access to MRXS Data Folder")
+        panel.message = String(
+            format: NSLocalizedString("macOS App Sandbox needs your permission to read the companion folder '%@' containing Slidedat.ini and Index.dat.", comment: ""),
+            expectedDirectoryURL.lastPathComponent
+        )
+        panel.prompt = String(localized: "Grant Folder Access")
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = expectedDirectoryURL.deletingLastPathComponent()
+
+        if panel.runModal() == .OK, let grantedDir = panel.url {
+            openSlide(at: mrxsURL, companionDirectoryURL: grantedDir)
+        } else {
+            errorMessage = String(
+                format: NSLocalizedString("Folder access cancelled. You can also drag the '%@' folder directly into OpenLoupe.", comment: ""),
+                expectedDirectoryURL.lastPathComponent
+            )
+        }
+    }
+
+    // MARK: - Viewport Controls
+
+    public func fitToWindow() {
+        guard let meta = metadata else { return }
+        let viewW = max(200.0, Double(canvasPointSize.width))
+        let viewH = max(200.0, Double(canvasPointSize.height))
+        let padFactor = 0.94
+        let scaleX = (viewW * padFactor) / Double(meta.baseWidth)
+        let scaleY = (viewH * padFactor) / Double(meta.baseHeight)
+        viewport = SlideViewportState(
+            centerX: Double(meta.baseWidth) * 0.5,
+            centerY: Double(meta.baseHeight) * 0.5,
+            scale: max(1e-5, min(scaleX, scaleY))
+        )
+        requestRender()
+    }
+
+    public func zoomTo1To1() {
+        guard metadata != nil else { return }
+        viewport.scale = 1.0
+        requestRender()
+    }
+
+    public func zoom(by factor: Double, anchorInView: CGPoint? = nil) {
+        guard let meta = metadata else { return }
+        let oldScale = viewport.scale
+        let minScale = min(0.002, (min(Double(canvasPointSize.width), Double(canvasPointSize.height)) * 0.25) / Double(max(meta.baseWidth, meta.baseHeight)))
+        let maxScale = 16.0
+        let newScale = min(max(oldScale * factor, minScale), maxScale)
+        guard abs(newScale - oldScale) > 1e-9 else { return }
+
+        if let anchor = anchorInView {
+            let dxView = Double(anchor.x) - Double(canvasPointSize.width) * 0.5
+            let dyView = Double(anchor.y) - Double(canvasPointSize.height) * 0.5
+            let slideX = viewport.centerX + dxView / oldScale
+            let slideY = viewport.centerY + dyView / oldScale
+            viewport.centerX = slideX - dxView / newScale
+            viewport.centerY = slideY - dyView / newScale
+        }
+        viewport.scale = newScale
+        clampViewportCenter()
+        requestRender()
+    }
+
+    public func pan(deltaViewPoints: CGSize) {
+        guard metadata != nil else { return }
+        let s = max(viewport.scale, 1e-6)
+        viewport.centerX -= Double(deltaViewPoints.width) / s
+        viewport.centerY -= Double(deltaViewPoints.height) / s
+        clampViewportCenter()
+        requestRender()
+    }
+
+    public func jumpToNormalizedPoint(_ norm: CGPoint) {
+        guard let meta = metadata else { return }
+        viewport.centerX = Double(min(max(norm.x, 0), 1)) * Double(meta.baseWidth)
+        viewport.centerY = Double(min(max(norm.y, 0), 1)) * Double(meta.baseHeight)
+        clampViewportCenter()
+        requestRender()
+    }
+
+    private func clampViewportCenter() {
+        guard let meta = metadata else { return }
+        let marginX = Double(meta.baseWidth) * 0.15
+        let marginY = Double(meta.baseHeight) * 0.15
+        viewport.centerX = min(max(viewport.centerX, -marginX), Double(meta.baseWidth) + marginX)
+        viewport.centerY = min(max(viewport.centerY, -marginY), Double(meta.baseHeight) + marginY)
+    }
+
+    public var currentEffectiveMagnification: Double? {
+        guard let obj = metadata?.objectiveMagnification, obj > 0 else { return nil }
+        return obj * viewport.scale
+    }
+
+    public var currentScaleBar: (pixels: Double, label: String)? {
+        guard let mpp0 = metadata?.micronsPerPixelX, mpp0 > 0 else { return nil }
+        let screenMPP = mpp0 / max(viewport.scale, 1e-6)
+        return SlideCompositor.niceScaleBar(micronsPerPixel: screenMPP, targetPixels: 130.0)
+    }
+
+    // MARK: - Fluorescence Channel Controls
+
+    public func toggleChannelVisibility(id: Int) {
+        guard let idx = channelSettings.firstIndex(where: { $0.id == id }) else { return }
+        soloBackupVisibility = nil
+        channelSettings[idx].isVisible.toggle()
+        requestRender()
+        refreshOverviewForCurrentChannels()
+    }
+
+    public func soloChannel(id: Int) {
+        let visibleIDs = channelSettings.filter(\.isVisible).map(\.id)
+        if visibleIDs == [id], let backup = soloBackupVisibility {
+            // Un-solo: restore previous visibility
+            for i in channelSettings.indices {
+                channelSettings[i].isVisible = backup[channelSettings[i].id] ?? true
+            }
+            soloBackupVisibility = nil
+        } else {
+            if soloBackupVisibility == nil {
+                var snapshot: [Int: Bool] = [:]
+                for ch in channelSettings { snapshot[ch.id] = ch.isVisible }
+                soloBackupVisibility = snapshot
+            }
+            for i in channelSettings.indices {
+                channelSettings[i].isVisible = (channelSettings[i].id == id)
+            }
+        }
+        requestRender()
+        refreshOverviewForCurrentChannels()
+    }
+
+    public func showAllChannels() {
+        soloBackupVisibility = nil
+        for i in channelSettings.indices {
+            channelSettings[i].isVisible = true
+        }
+        requestRender()
+        refreshOverviewForCurrentChannels()
+    }
+
+    public func resetAllChannels() {
+        guard let meta = metadata else { return }
+        soloBackupVisibility = nil
+        channelSettings = ChannelDisplaySetting.defaultSettings(for: meta.channels)
+        requestRender()
+        refreshOverviewForCurrentChannels()
+    }
+
+    public func applyAutoContrast() {
+        guard let reader, !isComputingAutoContrast else { return }
+        isComputingAutoContrast = true
+        let current = channelSettings
+        let gen = slideGeneration
+        Task {
+            do {
+                let auto = try await Task.detached(priority: .userInitiated) {
+                    try await SlideCompositor.computeAutoContrast(reader: reader, currentSettings: current)
+                }.value
+                guard gen == self.slideGeneration else { return }
+                self.channelSettings = auto
+                self.isComputingAutoContrast = false
+                self.requestRender()
+                self.refreshOverviewForCurrentChannels()
+            } catch {
+                self.isComputingAutoContrast = false
+            }
+        }
+    }
+
+    public func requestRender() {
+        renderTick &+= 1
+    }
+
+    // MARK: - Overview, Associated Images & Recent Persistence
+
+    private func loadOverviewAndAssociatedImages(for reader: any SlideReader, generation: UInt64) {
+        let settings = channelSettings
+        overviewTask?.cancel()
+        overviewTask = Task {
+            let overview = try? await Task.detached(priority: .utility) {
+                try await SlideCompositor.renderOverview(reader: reader, channelSettings: settings, maxDimension: 512)
+            }.value
+            guard !Task.isCancelled, generation == self.slideGeneration else { return }
+            self.overviewImage = overview
+
+            for kind in reader.metadata.availableAssociatedImages {
+                let img = try? await Task.detached(priority: .background) {
+                    try await reader.readAssociatedImage(kind)
+                }.value
+                guard !Task.isCancelled, generation == self.slideGeneration else { return }
+                if let img {
+                    self.associatedImages[kind] = img
+                }
+            }
+        }
+    }
+
+    private func refreshOverviewForCurrentChannels() {
+        guard let reader, metadata?.colorMode == .fluorescenceMultiChannel else { return }
+        let settings = channelSettings
+        let gen = slideGeneration
+        overviewTask?.cancel()
+        overviewTask = Task {
+            try? await Task.sleep(for: .milliseconds(160))
+            guard !Task.isCancelled, gen == self.slideGeneration else { return }
+            let img = try? await Task.detached(priority: .utility) {
+                try await SlideCompositor.renderOverview(reader: reader, channelSettings: settings, maxDimension: 384)
+            }.value
+            guard !Task.isCancelled, gen == self.slideGeneration else { return }
+            if let img { self.overviewImage = img }
+        }
+    }
+
+    private func recordRecentSlide(url: URL, companionURL: URL?, metadata: SlideMetadata) {
+        let bm = try? url.bookmarkData(options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess], includingResourceValuesForKeys: nil, relativeTo: nil)
+        let cbm = try? companionURL?.bookmarkData(options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess], includingResourceValuesForKeys: nil, relativeTo: nil)
+        let entry = RecentSlideEntry(
+            title: metadata.title,
+            path: url.path,
+            formatLabel: metadata.format.shortLabel,
+            bookmarkData: bm,
+            companionBookmarkData: cbm,
+            lastOpenedAt: Date()
+        )
+        recentSlides.removeAll { $0.path == entry.path }
+        recentSlides.insert(entry, at: 0)
+        if recentSlides.count > 10 {
+            recentSlides = Array(recentSlides.prefix(10))
+        }
+        if let encoded = try? JSONEncoder().encode(recentSlides) {
+            UserDefaults.standard.set(encoded, forKey: Self.recentDefaultsKey)
+        }
+    }
+
+    private func loadRecentSlides() {
+        guard let data = UserDefaults.standard.data(forKey: Self.recentDefaultsKey),
+              let decoded = try? JSONDecoder().decode([RecentSlideEntry].self, from: data) else {
+            return
+        }
+        recentSlides = decoded
+    }
+
+    public func clearRecentSlides() {
+        recentSlides = []
+        UserDefaults.standard.removeObject(forKey: Self.recentDefaultsKey)
+    }
+}

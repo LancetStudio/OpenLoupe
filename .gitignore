@@ -1,0 +1,31 @@
+# macOS / Xcode
+.DS_Store
+*.xcuserdata
+*.xcscmblueprint
+*.xccheckout
+DerivedData/
+Archives/
+build/
+.build/
+.swiftpm/
+*.ipa
+*.xcarchive
+*.dSYM.zip
+*.dSYM
+
+# Local secrets / signing overrides
+Config/LocalSigning.xcconfig
+*.p8
+*.p12
+*.pem
+*.key
+*.mobileprovision
+*.provisionprofile
+
+# Test slide fixtures (never commit large or private slides)
+TestSlides/
+*.mrxs
+*.svs
+*.ndpi
+*.tif
+*.tiff
