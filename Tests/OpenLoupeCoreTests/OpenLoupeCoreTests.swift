@@ -557,12 +557,20 @@ final class OpenLoupeCoreTests: XCTestCase {
         </OME>
         """
         var dimRaw = Data(count: 128 * 128 * 2)
-        dimRaw.withUnsafeMutableBytes { ptr in
-            let p = ptr.baseAddress!.assumingMemoryBound(to: UInt16.self)
+        dimRaw.withUnsafeMutableBytes { (ptr: UnsafeMutableRawBufferPointer) in
+            guard let base = ptr.baseAddress else { return }
+            let p = base.assumingMemoryBound(to: UInt16.self)
             for y in 0..<128 {
+                let rowOffset = y * 128
                 for x in 0..<128 {
-                    let val: UInt16 = (x >= 32 && x < 96 && y >= 32 && y < 96) ? UInt16(400 + (((x - 32) * 12 + (y - 32)) % 801)) : 0
-                    p[y * 128 + x] = val.littleEndian
+                    let val: UInt16
+                    if x >= 32 && x < 96 && y >= 32 && y < 96 {
+                        let offset = ((x - 32) * 12 + (y - 32)) % 801
+                        val = UInt16(400 + offset)
+                    } else {
+                        val = 0
+                    }
+                    p[rowOffset + x] = val.littleEndian
                 }
             }
         }

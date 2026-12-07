@@ -50,6 +50,7 @@ extension View {
 
     @ViewBuilder
     func floatingGlassCapsule(interactive: Bool = true) -> some View {
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             self.glassEffect(interactive ? .regular.interactive() : .regular, in: Capsule())
         } else {
@@ -58,11 +59,18 @@ extension View {
                 .overlay(Capsule().stroke(Color.primary.opacity(0.10), lineWidth: 0.5))
                 .shadow(color: .black.opacity(0.14), radius: 10, y: 3)
         }
+        #else
+        self
+            .background(.regularMaterial, in: Capsule())
+            .overlay(Capsule().stroke(Color.primary.opacity(0.10), lineWidth: 0.5))
+            .shadow(color: .black.opacity(0.14), radius: 10, y: 3)
+        #endif
     }
 
     @ViewBuilder
     func floatingGlassCard(cornerRadius: CGFloat = OpenLoupeDesign.floatingCardCornerRadius) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             self.glassEffect(.regular, in: shape)
         } else {
@@ -71,6 +79,12 @@ extension View {
                 .overlay(shape.stroke(Color.primary.opacity(0.10), lineWidth: 0.5))
                 .shadow(color: .black.opacity(0.14), radius: 10, y: 3)
         }
+        #else
+        self
+            .background(.regularMaterial, in: shape)
+            .overlay(shape.stroke(Color.primary.opacity(0.10), lineWidth: 0.5))
+            .shadow(color: .black.opacity(0.14), radius: 10, y: 3)
+        #endif
     }
 }
 
@@ -91,6 +105,7 @@ struct ProminentCapsuleButtonStyle: ButtonStyle {
             .contentShape(Capsule())
 
         Group {
+            #if compiler(>=6.2)
             if #available(macOS 26.0, *) {
                 base
                     .background(Capsule().fill(tint))
@@ -99,6 +114,10 @@ struct ProminentCapsuleButtonStyle: ButtonStyle {
                 base
                     .background(Capsule().fill(tint))
             }
+            #else
+            base
+                .background(Capsule().fill(tint))
+            #endif
         }
         .opacity(isEnabled ? (configuration.isPressed ? 0.84 : 1.0) : 0.45)
         .scaleEffect(configuration.isPressed ? 0.99 : 1.0)
