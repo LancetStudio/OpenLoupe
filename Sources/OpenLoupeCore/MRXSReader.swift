@@ -1610,7 +1610,10 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                                     for ox in ox0...ox1 {
                                         let gx = Float(vOriginX + ox) + 0.5
                                         guard gx >= sub.dstX, gx < dstMaxX else { continue }
-                                        let w = max(1e-3, min(min(gx - sub.camDstX, camMaxX - gx), my))
+                                        let d = max(1e-3, min(min(gx - sub.camDstX, camMaxX - gx), my))
+                                        let dn = min(1.0, d / max(64.0, 0.25 * min(sub.camW, sub.camH)))
+                                        let dn2 = dn * dn
+                                        let w = max(1e-6, dn2 * dn2)
                                         let idx = rowBase + ox
                                         let ix = min(sHiX, max(sLoX, Int(floor(sub.srcX + (gx - sub.dstX)))))
                                         let sIdx = (sRow + ix) * 4
@@ -1630,7 +1633,10 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                                     for ox in ox0...ox1 {
                                         let gx = Float(vOriginX + ox) + 0.5
                                         guard gx >= sub.dstX, gx < dstMaxX else { continue }
-                                        let w = max(1e-3, min(min(gx - sub.camDstX, camMaxX - gx), my))
+                                        let d = max(1e-3, min(min(gx - sub.camDstX, camMaxX - gx), my))
+                                        let dn = min(1.0, d / max(64.0, 0.25 * min(sub.camW, sub.camH)))
+                                        let dn2 = dn * dn
+                                        let w = max(1e-6, dn2 * dn2)
                                         let idx = rowBase + ox
                                         let fx = min(Float(sHiX), max(Float(sLoX), sub.srcX + (gx - sub.dstX) - 0.5))
                                         let x0 = Int(floor(fx))
@@ -1717,7 +1723,10 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                                             for ox in ox0...ox1 {
                                                 let gx = Float(vOriginX + ox) + 0.5
                                                 guard gx >= sub.dstX, gx < dstMaxX else { continue }
-                                                let w = max(1e-3, min(min(gx - sub.camDstX, camMaxX - gx), my))
+                                                let d = max(1e-3, min(min(gx - sub.camDstX, camMaxX - gx), my))
+                                        let dn = min(1.0, d / max(64.0, 0.25 * min(sub.camW, sub.camH)))
+                                        let dn2 = dn * dn
+                                        let w = max(1e-6, dn2 * dn2)
                                                 let idx = rowBase + ox
                                                 let ix = min(sHiX, max(sLoX, Int(floor(sub.srcX + (gx - sub.dstX)))))
                                                 let sIdx = sRow + ix
@@ -1737,7 +1746,10 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                                             for ox in ox0...ox1 {
                                                 let gx = Float(vOriginX + ox) + 0.5
                                                 guard gx >= sub.dstX, gx < dstMaxX else { continue }
-                                                let w = max(1e-3, min(min(gx - sub.camDstX, camMaxX - gx), my))
+                                                let d = max(1e-3, min(min(gx - sub.camDstX, camMaxX - gx), my))
+                                        let dn = min(1.0, d / max(64.0, 0.25 * min(sub.camW, sub.camH)))
+                                        let dn2 = dn * dn
+                                        let w = max(1e-6, dn2 * dn2)
                                                 let idx = rowBase + ox
                                                 let fx = min(Float(sHiX), max(Float(sLoX), sub.srcX + (gx - sub.dstX) - 0.5))
                                                 let x0 = Int(floor(fx))
@@ -1848,7 +1860,10 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                                             for ox in ox0...ox1 {
                                                 let gx = Float(vOriginX + ox) + 0.5
                                                 guard gx >= sub.dstX, gx < dstMaxX else { continue }
-                                                let w = max(1e-3, min(min(gx - sub.camDstX, camMaxX - gx), my))
+                                                let d = max(1e-3, min(min(gx - sub.camDstX, camMaxX - gx), my))
+                                        let dn = min(1.0, d / max(64.0, 0.25 * min(sub.camW, sub.camH)))
+                                        let dn2 = dn * dn
+                                        let w = max(1e-6, dn2 * dn2)
                                                 let idx = rowBase + ox
                                                 let ix = min(sHiX, max(sLoX, Int(floor(sub.srcX + (gx - sub.dstX)))))
                                                 let sIdx = sRow + ix
@@ -1868,7 +1883,10 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                                             for ox in ox0...ox1 {
                                                 let gx = Float(vOriginX + ox) + 0.5
                                                 guard gx >= sub.dstX, gx < dstMaxX else { continue }
-                                                let w = max(1e-3, min(min(gx - sub.camDstX, camMaxX - gx), my))
+                                                let d = max(1e-3, min(min(gx - sub.camDstX, camMaxX - gx), my))
+                                        let dn = min(1.0, d / max(64.0, 0.25 * min(sub.camW, sub.camH)))
+                                        let dn2 = dn * dn
+                                        let w = max(1e-6, dn2 * dn2)
                                                 let idx = rowBase + ox
                                                 let fx = min(Float(sHiX), max(Float(sLoX), sub.srcX + (gx - sub.dstX) - 0.5))
                                                 let x0 = Int(floor(fx))

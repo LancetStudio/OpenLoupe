@@ -2,6 +2,7 @@ import AppKit
 import Metal
 import MetalKit
 import OpenLoupeCore
+import QuartzCore
 import SwiftUI
 import simd
 
@@ -23,7 +24,9 @@ struct SlideMetalCanvasView: NSViewRepresentable {
 
 /// On-demand (`isPaused = true`) Metal tile renderer with:
 /// - 0% idle CPU/GPU usage
-/// - Unlimited-channel hardware-additive fluorescence rendering (`r8Unorm` / `r16Unorm` / packed `rgba8Unorm`)
+/// - Full native Retina `CAMetalLayer` / `drawableSize` synchronization
+/// - Hardware GPU mipmaps + anisotropic trilinear minification (`bias(-0.25)`) + monotonic sharp magnification
+/// - Unlimited-channel hardware-additive fluorescence rendering (`r8Unorm` / `r16Unorm` / packed `rgba8Unorm` / `rgba16Unorm`)
 /// - Exact per-cell ancestor fallback (never doubles fluorescence intensity over overlapping pixels)
 /// - Native macOS trackpad pinch, two-finger scroll pan, mouse-wheel zoom, drag pan, and double-click zoom
 @MainActor
@@ -34,13 +37,50 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         var viewportSize: SIMD2<Float>
     }
 
+    private struct BrightfieldUniforms {
+        var uvBounds: SIMD4<Float>
+        var texelScale: Float
+        var _pad0: Float = 0
+        var _pad1: Float = 0
+        var _pad2: Float = 0
+    }
+
     private struct FluorescenceUniforms {
-        var colorRGB: SIMD3<Float>
+        var uvBounds: SIMD4<Float>
+        var colorRGB: SIMD4<Float>
         var minLevel: Float
         var invRange: Float
         var invGamma: Float
+        var texelScale: Float
         var componentIndex: Int32
-        var _pad: Int32 = 0
+        var _pad0: Int32 = 0
+        var _pad1: Int32 = 0
+        var _pad2: Int32 = 0
+    }
+
+    private enum PackPixelFormat: Sendable {
+        case rgba8
+        case r8
+        case r16
+        case rgba16
+
+        var mtlPixelFormat: MTLPixelFormat {
+            switch self {
+            case .rgba8: return .rgba8Unorm
+            case .r8: return .r8Unorm
+            case .r16: return .r16Unorm
+            case .rgba16: return .rgba16Unorm
+            }
+        }
+    }
+
+    private struct PreparedPack: Sendable {
+        let packIndex: Int
+        let width: Int
+        let height: Int
+        let format: PackPixelFormat
+        let bytesPerRow: Int
+        let data: Data
     }
 
     private struct GPUTextureKey: Hashable {
@@ -55,7 +95,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
     }
 
     private enum TileLoadOutcome: Sendable {
-        case hit(DecodedTile)
+        case hit([PreparedPack])
         case empty
         case failed
     }
@@ -68,7 +108,8 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
 
     private var gpuTextures: [GPUTextureKey: GPUTextureEntry] = [:]
     private var gpuTextureBytes: Int = 0
-    private let maxGPUTextureBytes: Int = 256 * 1024 * 1024
+    private let maxGPUTextureBytes: Int = 384 * 1024 * 1024
+    private let maxConcurrentTileLoads: Int = 36
     private var textureTick: UInt64 = 0
 
     private var inFlightKeys = Set<TileKey>()
@@ -145,9 +186,12 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         flDesc.colorAttachments[0].destinationAlphaBlendFactor = .one
         self.fluorescencePipeline = try? device.makeRenderPipelineState(descriptor: flDesc)
 
+        // Anisotropic trilinear sampler paired with hardware GPU mipmaps
         let sampDesc = MTLSamplerDescriptor()
         sampDesc.minFilter = .linear
         sampDesc.magFilter = .linear
+        sampDesc.mipFilter = .linear
+        sampDesc.maxAnisotropy = 4
         sampDesc.sAddressMode = .clampToEdge
         sampDesc.tAddressMode = .clampToEdge
         self.linearSampler = device.makeSamplerState(descriptor: sampDesc)
@@ -157,11 +201,27 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         controller.attachCanvasRenderHook { [weak self] in
             self?.needsDisplay = true
         }
+        syncBackingScaleAndDrawableSize()
         if slideGeneration != lastSyncedSlideGeneration {
             lastSyncedSlideGeneration = slideGeneration
             clearGPUCache()
             needsDisplay = true
         }
+    }
+
+    private func syncBackingScaleAndDrawableSize() {
+        let scale = max(1.0, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+        if let metalLayer = layer as? CAMetalLayer, abs(metalLayer.contentsScale - scale) > 0.01 {
+            metalLayer.contentsScale = scale
+        }
+        if bounds.width > 1 && bounds.height > 1 {
+            let expectedW = max(1.0, (bounds.width * scale).rounded())
+            let expectedH = max(1.0, (bounds.height * scale).rounded())
+            if abs(drawableSize.width - expectedW) > 0.5 || abs(drawableSize.height - expectedH) > 0.5 {
+                drawableSize = CGSize(width: expectedW, height: expectedH)
+            }
+        }
+        controller.updateBackingScaleFactor(Double(scale))
     }
 
     private func clearGPUCache() {
@@ -178,8 +238,21 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
 
     override var acceptsFirstResponder: Bool { true }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        syncBackingScaleAndDrawableSize()
+        needsDisplay = true
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        syncBackingScaleAndDrawableSize()
+        needsDisplay = true
+    }
+
     override func layout() {
         super.layout()
+        syncBackingScaleAndDrawableSize()
         let newSize = bounds.size
         if newSize.width > 10 && newSize.height > 10 {
             controller.updateCanvasSize(newSize)
@@ -270,6 +343,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
     }
 
     func draw(in view: MTKView) {
+        syncBackingScaleAndDrawableSize()
         guard let commandQueue,
               let descriptor = currentRenderPassDescriptor,
               let drawable = currentDrawable else { return }
@@ -354,18 +428,26 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                 }
             }
         }
-        let coarseOverviewLevel: PyramidLevel?
-        if let coarse = meta.levels.last, coarse.index != level.index, coarse.tilesX * coarse.tilesY <= 16 {
-            coarseOverviewLevel = coarse
+
+        // Prefer a crisp intermediate overview (<= 4 tiles, <= 1024 px) for instant panning fallback
+        // instead of an ultra-coarse 80 px thumbnail.
+        let fallbackOverviewLevel: PyramidLevel?
+        if let crisp = meta.levels.first(where: { $0.index > level.index && $0.tilesX * $0.tilesY <= 4 && max($0.width, $0.height) <= 1024 }) {
+            fallbackOverviewLevel = crisp
+        } else if let coarse = meta.levels.last, coarse.index != level.index, coarse.tilesX * coarse.tilesY <= 16 {
+            fallbackOverviewLevel = coarse
+        } else {
+            fallbackOverviewLevel = nil
+        }
+
+        if let fallback = fallbackOverviewLevel {
             for g in neededGroups {
-                for r in 0..<coarse.tilesY {
-                    for c in 0..<coarse.tilesX {
-                        neededKeys.insert(TileKey(level: coarse.index, col: c, row: r, planeGroup: g))
+                for r in 0..<fallback.tilesY {
+                    for c in 0..<fallback.tilesX {
+                        neededKeys.insert(TileKey(level: fallback.index, col: c, row: r, planeGroup: g))
                     }
                 }
             }
-        } else {
-            coarseOverviewLevel = nil
         }
 
         if !activeTasks.isEmpty {
@@ -376,12 +458,12 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
             }
         }
 
-        // Prefetch coarsest overview level tiles once so fallback is always instant
-        if let coarse = coarseOverviewLevel {
+        // Prefetch fallback overview level tiles once so panning fallback is crisp and instant
+        if let fallback = fallbackOverviewLevel {
             for g in neededGroups {
-                for r in 0..<coarse.tilesY {
-                    for c in 0..<coarse.tilesX {
-                        let k = TileKey(level: coarse.index, col: c, row: r, planeGroup: g)
+                for r in 0..<fallback.tilesY {
+                    for c in 0..<fallback.tilesX {
+                        let k = TileKey(level: fallback.index, col: c, row: r, planeGroup: g)
                         if gpuTextures[GPUTextureKey(tile: k, packIndex: 0)] == nil && !inFlightKeys.contains(k) && !emptyKeys.contains(k) {
                             scheduleTileLoad(reader: reader, key: k, generation: generation)
                         }
@@ -410,17 +492,21 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                         targetLevel: level,
                         validW: validW,
                         validH: validH,
+                        pixelsPerLevel0: pixelsPerLevel0,
                         meta: meta,
                         reader: reader,
                         generation: generation
                     )
-                    guard let (tex, uvRect) = resolved else { continue }
+                    guard let (tex, uvRect, texelScale) = resolved else { continue }
                     let screenRect = tileScreenRect(
                         tx: tx, ty: ty, validW: validW, validH: validH,
                         lx0: lx0, ly0: ly0, scale: levelPixelsToViewport
                     )
                     var vu = TileVertexUniforms(tileRect: screenRect, uvRect: uvRect, viewportSize: viewportSizeVec)
+                    let uvBounds = SIMD4<Float>(uvRect.x, uvRect.y, uvRect.x + uvRect.z, uvRect.y + uvRect.w)
+                    var bu = BrightfieldUniforms(uvBounds: uvBounds, texelScale: texelScale)
                     encoder.setVertexBytes(&vu, length: MemoryLayout<TileVertexUniforms>.stride, index: 0)
+                    encoder.setFragmentBytes(&bu, length: MemoryLayout<BrightfieldUniforms>.stride, index: 0)
                     encoder.setFragmentTexture(tex, index: 0)
                     encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
                 }
@@ -433,13 +519,10 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
             for (ch, setting) in activeChannels {
                 let packIndex = ch.componentIndex / 4
                 let subComponent = ch.componentIndex % 4
-                var fu = FluorescenceUniforms(
-                    colorRGB: setting.color,
-                    minLevel: setting.minLevel,
-                    invRange: 1.0 / max(setting.maxLevel - setting.minLevel, 1e-5),
-                    invGamma: 1.0 / max(setting.gamma, 0.05),
-                    componentIndex: Int32(subComponent)
-                )
+                let baseColor = SIMD4<Float>(setting.color.x, setting.color.y, setting.color.z, 0)
+                let minLevel = setting.minLevel
+                let invRange = 1.0 / max(setting.maxLevel - setting.minLevel, 1e-5)
+                let invGamma = 1.0 / max(setting.gamma, 0.05)
 
                 for row in minRow...maxRow {
                     for col in minCol...maxCol {
@@ -456,18 +539,27 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                             targetLevel: level,
                             validW: validW,
                             validH: validH,
+                            pixelsPerLevel0: pixelsPerLevel0,
                             meta: meta,
                             reader: reader,
                             generation: generation
                         )
-                        guard let (tex, uvRect) = resolved else { continue }
+                        guard let (tex, uvRect, texelScale) = resolved else { continue }
 
                         // Single-channel r8Unorm/r16Unorm textures always sample `.r` (component 0).
-                        if tex.pixelFormat == .r8Unorm || tex.pixelFormat == .r16Unorm {
-                            fu.componentIndex = 0
-                        } else {
-                            fu.componentIndex = Int32(subComponent)
-                        }
+                        let compIdx: Int32 = (tex.pixelFormat == .r8Unorm || tex.pixelFormat == .r16Unorm)
+                            ? 0
+                            : Int32(subComponent)
+                        let uvBounds = SIMD4<Float>(uvRect.x, uvRect.y, uvRect.x + uvRect.z, uvRect.y + uvRect.w)
+                        var fu = FluorescenceUniforms(
+                            uvBounds: uvBounds,
+                            colorRGB: baseColor,
+                            minLevel: minLevel,
+                            invRange: invRange,
+                            invGamma: invGamma,
+                            texelScale: texelScale,
+                            componentIndex: compIdx
+                        )
 
                         let screenRect = tileScreenRect(
                             tx: tx, ty: ty, validW: validW, validH: validH,
@@ -492,10 +584,11 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         targetLevel: PyramidLevel,
         validW: Double,
         validH: Double,
+        pixelsPerLevel0: Double,
         meta: SlideMetadata,
         reader: any SlideReader,
         generation: UInt64
-    ) -> (MTLTexture, SIMD4<Float>)? {
+    ) -> (MTLTexture, SIMD4<Float>, Float)? {
         let gpuKey = GPUTextureKey(tile: targetKey, packIndex: packIndex)
         if var entry = gpuTextures[gpuKey] {
             textureTick &+= 1
@@ -503,7 +596,8 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
             gpuTextures[gpuKey] = entry
             let uSpan = Float(min(1.0, validW / Double(max(1, entry.texture.width))))
             let vSpan = Float(min(1.0, validH / Double(max(1, entry.texture.height))))
-            return (entry.texture, SIMD4<Float>(0, 0, uSpan, vSpan))
+            let texelScale = Float(targetLevel.downsample * pixelsPerLevel0)
+            return (entry.texture, SIMD4<Float>(0, 0, uSpan, vSpan), texelScale)
         }
 
         if !emptyKeys.contains(targetKey) && !inFlightKeys.contains(targetKey) {
@@ -543,7 +637,8 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                 let clampedV0 = min(max(v0, 0), 1)
                 let clampedUW = min(max(uw, 0), 1 - clampedU0)
                 let clampedVH = min(max(vh, 0), 1 - clampedV0)
-                return (entry.texture, SIMD4<Float>(clampedU0, clampedV0, clampedUW, clampedVH))
+                let texelScale = Float(ancLevel.downsample * pixelsPerLevel0)
+                return (entry.texture, SIMD4<Float>(clampedU0, clampedV0, clampedUW, clampedVH), texelScale)
             }
         }
         return nil
@@ -562,8 +657,75 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
 
     // MARK: - Async Tile Streaming & GPU Texture Upload
 
+    private nonisolated static func preparePacks(from tile: DecodedTile) -> [PreparedPack] {
+        let w = tile.width
+        let h = tile.height
+        guard w > 0, h > 0 else { return [] }
+
+        switch tile {
+        case .rgba8(_, _, let data):
+            return [PreparedPack(packIndex: 0, width: w, height: h, format: .rgba8, bytesPerRow: w * 4, data: data)]
+        case .gray8(_, _, let data):
+            return [PreparedPack(packIndex: 0, width: w, height: h, format: .r8, bytesPerRow: w, data: data)]
+        case .gray16(_, _, let data):
+            return [PreparedPack(packIndex: 0, width: w, height: h, format: .r16, bytesPerRow: w * 2, data: data)]
+        case .planar8(_, _, let planes):
+            let packCount = max(1, (planes.count + 3) / 4)
+            let count = w * h
+            var results: [PreparedPack] = []
+            results.reserveCapacity(packCount)
+            for packIdx in 0..<packCount {
+                var interleaved = Data(count: count * 4)
+                let basePlane = packIdx * 4
+                interleaved.withUnsafeMutableBytes { dstRaw in
+                    guard let d = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                    for slot in 0..<4 {
+                        let pIdx = basePlane + slot
+                        if pIdx < planes.count {
+                            let planeLen = min(count, planes[pIdx].count)
+                            planes[pIdx].withUnsafeBytes { srcRaw in
+                                guard let s = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                                for i in 0..<planeLen { d[i * 4 + slot] = s[i] }
+                            }
+                        } else if slot == 3 {
+                            for i in 0..<count { d[i * 4 + 3] = 255 }
+                        }
+                    }
+                }
+                results.append(PreparedPack(packIndex: packIdx, width: w, height: h, format: .rgba8, bytesPerRow: w * 4, data: interleaved))
+            }
+            return results
+        case .planar16(_, _, let planes):
+            let packCount = max(1, (planes.count + 3) / 4)
+            let count = w * h
+            var results: [PreparedPack] = []
+            results.reserveCapacity(packCount)
+            for packIdx in 0..<packCount {
+                var interleaved = Data(count: count * 8)
+                let basePlane = packIdx * 4
+                interleaved.withUnsafeMutableBytes { dstRaw in
+                    guard let d = dstRaw.baseAddress?.assumingMemoryBound(to: UInt16.self) else { return }
+                    for slot in 0..<4 {
+                        let pIdx = basePlane + slot
+                        if pIdx < planes.count {
+                            let planeCount = min(count, planes[pIdx].count / 2)
+                            planes[pIdx].withUnsafeBytes { srcRaw in
+                                guard let s = srcRaw.baseAddress?.assumingMemoryBound(to: UInt16.self) else { return }
+                                for i in 0..<planeCount { d[i * 4 + slot] = s[i] }
+                            }
+                        } else if slot == 3 {
+                            for i in 0..<count { d[i * 4 + 3] = UInt16.max }
+                        }
+                    }
+                }
+                results.append(PreparedPack(packIndex: packIdx, width: w, height: h, format: .rgba16, bytesPerRow: w * 8, data: interleaved))
+            }
+            return results
+        }
+    }
+
     private func scheduleTileLoad(reader: any SlideReader, key: TileKey, generation: UInt64) {
-        guard inFlightKeys.count < 24 else {
+        guard inFlightKeys.count < maxConcurrentTileLoads else {
             hadThrottledTiles = true
             return
         }
@@ -574,7 +736,10 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         let task = Task {
             let outcome: TileLoadOutcome
             if let cached = await cache.tile(for: key) {
-                outcome = .hit(cached)
+                let packs = await Task.detached(priority: .userInitiated) {
+                    Self.preparePacks(from: cached)
+                }.value
+                outcome = packs.isEmpty ? .empty : .hit(packs)
             } else {
                 do {
                     if Task.isCancelled {
@@ -590,7 +755,10 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                         }.value
                         if let loaded {
                             await cache.insert(loaded, for: key)
-                            outcome = .hit(loaded)
+                            let packs = await Task.detached(priority: .userInitiated) {
+                                Self.preparePacks(from: loaded)
+                            }.value
+                            outcome = packs.isEmpty ? .empty : .hit(packs)
                         } else {
                             outcome = .empty
                         }
@@ -610,18 +778,18 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                 switch outcome {
                 case .empty:
                     self.emptyKeys.insert(key)
-                    if self.hadThrottledTiles && self.inFlightKeys.count < 16 {
+                    if self.hadThrottledTiles && self.inFlightKeys.count < self.maxConcurrentTileLoads {
                         self.hadThrottledTiles = false
                         self.needsDisplay = true
                     }
                 case .failed:
                     // Do not permanently blacklist transient I/O or cancellation failures.
-                    if self.hadThrottledTiles && self.inFlightKeys.count < 16 {
+                    if self.hadThrottledTiles && self.inFlightKeys.count < self.maxConcurrentTileLoads {
                         self.hadThrottledTiles = false
                         self.needsDisplay = true
                     }
-                case .hit(let decoded):
-                    let uploaded = self.uploadAllPacksToGPU(decoded)
+                case .hit(let packs):
+                    let uploaded = self.uploadPreparedPacksToGPU(packs)
                     if !uploaded.isEmpty {
                         for item in uploaded {
                             let gKey = GPUTextureKey(tile: key, packIndex: item.packIndex)
@@ -636,121 +804,54 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         activeTasks[key] = (id: taskID, task: task)
     }
 
-    private func uploadAllPacksToGPU(_ tile: DecodedTile) -> [(packIndex: Int, texture: MTLTexture, byteCost: Int)] {
+    private func uploadPreparedPacksToGPU(_ packs: [PreparedPack]) -> [(packIndex: Int, texture: MTLTexture, byteCost: Int)] {
         guard let device else { return [] }
-        let w = tile.width
-        let h = tile.height
-        guard w > 0, h > 0 else { return [] }
+        var results: [(Int, MTLTexture, Int)] = []
+        results.reserveCapacity(packs.count)
+        var texturesForMipmaps: [MTLTexture] = []
 
-        let region = MTLRegionMake2D(0, 0, w, h)
+        for pack in packs {
+            let w = pack.width
+            let h = pack.height
+            guard w > 0, h > 0 else { continue }
+            let mipLevels = max(1, Int(floor(log2(Double(max(w, h))))) + 1)
 
-        func makeDescriptor(pixelFormat: MTLPixelFormat) -> MTLTextureDescriptor {
             let desc = MTLTextureDescriptor()
             desc.textureType = .type2D
             desc.width = w
             desc.height = h
-            desc.pixelFormat = pixelFormat
+            desc.mipmapLevelCount = mipLevels
+            desc.pixelFormat = pack.format.mtlPixelFormat
             desc.usage = [.shaderRead]
             desc.storageMode = .shared
-            return desc
+
+            guard let tex = device.makeTexture(descriptor: desc) else { continue }
+            let region = MTLRegionMake2D(0, 0, w, h)
+            pack.data.withUnsafeBytes { ptr in
+                if let base = ptr.baseAddress {
+                    tex.replace(region: region, mipmapLevel: 0, withBytes: base, bytesPerRow: pack.bytesPerRow)
+                }
+            }
+            if mipLevels > 1 {
+                texturesForMipmaps.append(tex)
+            }
+            let mipCost = mipLevels > 1 ? Int(Double(pack.data.count) * 1.34) : pack.data.count
+            results.append((pack.packIndex, tex, mipCost))
         }
 
-        switch tile {
-        case .rgba8(_, _, let data):
-            guard let tex = device.makeTexture(descriptor: makeDescriptor(pixelFormat: .rgba8Unorm)) else { return [] }
-            data.withUnsafeBytes { ptr in
-                if let base = ptr.baseAddress {
-                    tex.replace(region: region, mipmapLevel: 0, withBytes: base, bytesPerRow: w * 4)
-                }
+        // Batch GPU mipmap generation into one command buffer on the same serial queue so mipmaps
+        // are guaranteed complete before the subsequent render pass samples these textures.
+        if !texturesForMipmaps.isEmpty,
+           let cmdBuf = commandQueue?.makeCommandBuffer(),
+           let blit = cmdBuf.makeBlitCommandEncoder() {
+            for tex in texturesForMipmaps {
+                blit.generateMipmaps(for: tex)
             }
-            return [(0, tex, w * h * 4)]
-
-        case .gray8(_, _, let data):
-            guard let tex = device.makeTexture(descriptor: makeDescriptor(pixelFormat: .r8Unorm)) else { return [] }
-            data.withUnsafeBytes { ptr in
-                if let base = ptr.baseAddress {
-                    tex.replace(region: region, mipmapLevel: 0, withBytes: base, bytesPerRow: w)
-                }
-            }
-            return [(0, tex, w * h)]
-
-        case .gray16(_, _, let data):
-            guard let tex = device.makeTexture(descriptor: makeDescriptor(pixelFormat: .r16Unorm)) else { return [] }
-            data.withUnsafeBytes { ptr in
-                if let base = ptr.baseAddress {
-                    tex.replace(region: region, mipmapLevel: 0, withBytes: base, bytesPerRow: w * 2)
-                }
-            }
-            return [(0, tex, w * h * 2)]
-
-        case .planar8(_, _, let planes):
-            // Pack up to 4 fluorescence planes (R, G, B, A) per rgba8Unorm GPU texture pack,
-            // supporting arbitrary multi-sample TIFF channel counts (4, 5, 8, ...).
-            let packCount = max(1, (planes.count + 3) / 4)
-            let count = w * h
-            var results: [(Int, MTLTexture, Int)] = []
-            results.reserveCapacity(packCount)
-            for packIdx in 0..<packCount {
-                guard let tex = device.makeTexture(descriptor: makeDescriptor(pixelFormat: .rgba8Unorm)) else { continue }
-                var interleaved = Data(count: count * 4)
-                let basePlane = packIdx * 4
-                interleaved.withUnsafeMutableBytes { dstRaw in
-                    guard let d = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                    for slot in 0..<4 {
-                        let pIdx = basePlane + slot
-                        if pIdx < planes.count {
-                            let planeLen = min(count, planes[pIdx].count)
-                            planes[pIdx].withUnsafeBytes { srcRaw in
-                                guard let s = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                                for i in 0..<planeLen { d[i * 4 + slot] = s[i] }
-                            }
-                        } else if slot == 3 {
-                            for i in 0..<count { d[i * 4 + 3] = 255 }
-                        }
-                    }
-                }
-                interleaved.withUnsafeBytes { ptr in
-                    if let base = ptr.baseAddress {
-                        tex.replace(region: region, mipmapLevel: 0, withBytes: base, bytesPerRow: w * 4)
-                    }
-                }
-                results.append((packIdx, tex, count * 4))
-            }
-            return results
-
-        case .planar16(_, _, let planes):
-            let packCount = max(1, (planes.count + 3) / 4)
-            let count = w * h
-            var results: [(Int, MTLTexture, Int)] = []
-            results.reserveCapacity(packCount)
-            for packIdx in 0..<packCount {
-                guard let tex = device.makeTexture(descriptor: makeDescriptor(pixelFormat: .rgba16Unorm)) else { continue }
-                var interleaved = Data(count: count * 8)
-                let basePlane = packIdx * 4
-                interleaved.withUnsafeMutableBytes { dstRaw in
-                    guard let d = dstRaw.baseAddress?.assumingMemoryBound(to: UInt16.self) else { return }
-                    for slot in 0..<4 {
-                        let pIdx = basePlane + slot
-                        if pIdx < planes.count {
-                            let planeCount = min(count, planes[pIdx].count / 2)
-                            planes[pIdx].withUnsafeBytes { srcRaw in
-                                guard let s = srcRaw.baseAddress?.assumingMemoryBound(to: UInt16.self) else { return }
-                                for i in 0..<planeCount { d[i * 4 + slot] = s[i] }
-                            }
-                        } else if slot == 3 {
-                            for i in 0..<count { d[i * 4 + 3] = UInt16.max }
-                        }
-                    }
-                }
-                interleaved.withUnsafeBytes { ptr in
-                    if let base = ptr.baseAddress {
-                        tex.replace(region: region, mipmapLevel: 0, withBytes: base, bytesPerRow: w * 8)
-                    }
-                }
-                results.append((packIdx, tex, count * 8))
-            }
-            return results
+            blit.endEncoding()
+            cmdBuf.commit()
         }
+
+        return results
     }
 
     private func insertGPUTexture(_ tex: MTLTexture, cost: Int, for key: GPUTextureKey) {
@@ -777,7 +878,8 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
     #include <metal_stdlib>
     using namespace metal;
     struct TileVertexUniforms { float4 tileRect; float4 uvRect; float2 viewportSize; };
-    struct FluorescenceUniforms { float3 colorRGB; float minLevel; float invRange; float invGamma; int componentIndex; int _pad; };
+    struct BrightfieldUniforms { float4 uvBounds; float texelScale; float _pad0; float _pad1; float _pad2; };
+    struct FluorescenceUniforms { float4 uvBounds; float4 colorRGB; float minLevel; float invRange; float invGamma; float texelScale; int componentIndex; int _pad0; int _pad1; int _pad2; };
     struct VertexOut { float4 position [[position]]; float2 uv; };
     vertex VertexOut slideQuadVertex(uint vertexID [[vertex_id]], constant TileVertexUniforms &u [[buffer(0)]]) {
         constexpr float2 corners[6] = { float2(0,0), float2(1,0), float2(0,1), float2(1,0), float2(1,1), float2(0,1) };
@@ -786,18 +888,34 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         float2 ndc = float2((px.x / max(u.viewportSize.x, 1.0)) * 2.0 - 1.0, 1.0 - (px.y / max(u.viewportSize.y, 1.0)) * 2.0);
         VertexOut out; out.position = float4(ndc, 0.0, 1.0); out.uv = u.uvRect.xy + c * u.uvRect.zw; return out;
     }
-    fragment float4 brightfieldTileFragment(VertexOut in [[stage_in]], texture2d<float> tileTex [[texture(0)]], sampler tileSampler [[sampler(0)]]) {
-        return float4(tileTex.sample(tileSampler, in.uv).rgb, 1.0);
+    static inline float4 sampleSharpTile(texture2d<float> tileTex, sampler tileSampler, float2 uv, float4 uvBounds, float texelScale) {
+        float2 texSize = float2(tileTex.get_width(), tileTex.get_height());
+        float2 invTexSize = 1.0 / max(texSize, float2(1.0));
+        float2 minUV = uvBounds.xy + 0.5 * invTexSize;
+        float2 maxUV = max(minUV, uvBounds.zw - 0.5 * invTexSize);
+        if (texelScale > 1.02) {
+            float2 p = uv * texSize - 0.5;
+            float2 i = floor(p);
+            float2 f = p - i;
+            float sharpness = clamp(texelScale, 1.0, 4.0);
+            float2 fSharp = clamp((f - 0.5) * sharpness + 0.5, 0.0, 1.0);
+            float2 uvSharp = clamp((i + fSharp + 0.5) * invTexSize, minUV, maxUV);
+            return tileTex.sample(tileSampler, uvSharp, level(0.0));
+        }
+        return tileTex.sample(tileSampler, clamp(uv, minUV, maxUV), bias(-0.25));
+    }
+    fragment float4 brightfieldTileFragment(VertexOut in [[stage_in]], texture2d<float> tileTex [[texture(0)]], sampler tileSampler [[sampler(0)]], constant BrightfieldUniforms &u [[buffer(0)]]) {
+        return float4(sampleSharpTile(tileTex, tileSampler, in.uv, u.uvBounds, u.texelScale).rgb, 1.0);
     }
     fragment float4 fluorescenceTileFragment(VertexOut in [[stage_in]], texture2d<float> tileTex [[texture(0)]], sampler tileSampler [[sampler(0)]], constant FluorescenceUniforms &u [[buffer(0)]]) {
-        float4 s = tileTex.sample(tileSampler, in.uv);
+        float4 s = sampleSharpTile(tileTex, tileSampler, in.uv, u.uvBounds, u.texelScale);
         float raw = s.r;
         if (u.componentIndex == 1) { raw = s.g; }
         else if (u.componentIndex == 2) { raw = s.b; }
         else if (u.componentIndex == 3) { raw = s.a; }
         float norm = clamp((raw - u.minLevel) * u.invRange, 0.0, 1.0);
         float val = (abs(u.invGamma - 1.0) < 0.001) ? norm : pow(norm, u.invGamma);
-        return float4(val * u.colorRGB, 1.0);
+        return float4(val * u.colorRGB.xyz, 1.0);
     }
     """
 }

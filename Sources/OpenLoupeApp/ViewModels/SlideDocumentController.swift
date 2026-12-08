@@ -45,6 +45,7 @@ public final class SlideDocumentController {
     public var channelSettings: [ChannelDisplaySetting] = []
     public var viewport = SlideViewportState()
     public var canvasPointSize: CGSize = .zero
+    public private(set) var backingScaleFactor: Double = max(1.0, Double(NSScreen.main?.backingScaleFactor ?? 2.0))
 
     public private(set) var overviewImage: CGImage?
     public private(set) var associatedImages: [AssociatedImageKind: CGImage] = [:]
@@ -93,6 +94,11 @@ public final class SlideDocumentController {
             pendingAutoFit = false
             fitToWindow()
         }
+    }
+
+    public func updateBackingScaleFactor(_ newScale: Double) {
+        guard newScale.isFinite, newScale >= 1.0, abs(newScale - backingScaleFactor) > 0.01 else { return }
+        backingScaleFactor = newScale
     }
 
     // MARK: - Open & Sandbox Companion Folder Grant
@@ -268,7 +274,7 @@ public final class SlideDocumentController {
         let effectiveW = canvasPointSize.width > 10 ? Double(canvasPointSize.width) : 1200.0
         let effectiveH = canvasPointSize.height > 10 ? Double(canvasPointSize.height) : 800.0
         let minScale = min(0.002, (min(effectiveW, effectiveH) * 0.25) / Double(max(1, max(meta.baseWidth, meta.baseHeight))))
-        let maxScale = 25.0
+        let maxScale = 25.0 / max(1.0, backingScaleFactor)
         return (minScale, maxScale)
     }
 
@@ -310,24 +316,30 @@ public final class SlideDocumentController {
         requestRender()
     }
 
+    /// Physical display pixels per Level-0 slide pixel (`1.0` = razor-sharp native 1:1 on Retina and 1× displays).
+    public var physicalPixelsPerLevel0: Double {
+        viewport.scale * max(1.0, backingScaleFactor)
+    }
+
     public func zoomTo1To1() {
-        setScale(1.0)
+        setScale(1.0 / max(1.0, backingScaleFactor))
     }
 
     public func zoomToMagnification(_ magnification: Double) {
         guard magnification.isFinite, magnification > 0 else { return }
-        setScale(magnification / effectiveBaseMagnification)
+        let targetPhysicalScale = magnification / effectiveBaseMagnification
+        setScale(targetPhysicalScale / max(1.0, backingScaleFactor))
     }
 
     @discardableResult
     public func applyMagnificationInput(_ rawText: String) -> Bool {
-        guard let targetScale = SlideMagnification.parseInputToScale(
+        guard let targetPhysicalScale = SlideMagnification.parseInputToScale(
             rawText,
             baseMagnification: effectiveBaseMagnification
         ) else {
             return false
         }
-        setScale(targetScale)
+        setScale(targetPhysicalScale / max(1.0, backingScaleFactor))
         return true
     }
 
@@ -371,7 +383,7 @@ public final class SlideDocumentController {
     }
 
     public var currentDisplayMagnification: Double {
-        effectiveBaseMagnification * viewport.scale
+        effectiveBaseMagnification * physicalPixelsPerLevel0
     }
 
     public var currentEffectiveMagnification: Double? {
@@ -502,6 +514,9 @@ public final class SlideDocumentController {
         isComputingAutoContrast = true
         let current = channelSettings
         let gen = slideGeneration
+        let visibleRect: CGRect? = (canvasPointSize.width > 10 && canvasPointSize.height > 10)
+            ? viewport.visibleLevel0Rect(viewSize: canvasPointSize)
+            : nil
         autoContrastTask = Task {
             defer {
                 if gen == self.slideGeneration {
@@ -510,7 +525,11 @@ public final class SlideDocumentController {
             }
             do {
                 let auto = try await Task.detached(priority: .userInitiated) {
-                    try await SlideCompositor.computeAutoContrast(reader: reader, currentSettings: current)
+                    try await SlideCompositor.computeAutoContrast(
+                        reader: reader,
+                        currentSettings: current,
+                        visibleRectInLevel0: visibleRect
+                    )
                 }.value
                 guard !Task.isCancelled, gen == self.slideGeneration else { return }
                 self.channelSettings = auto

@@ -339,7 +339,7 @@ public extension SlideReader {
         }
         var chosen = first
         for level in metadata.levels {
-            if level.downsample <= requestedDownsample * 1.15 {
+            if level.downsample <= requestedDownsample * 1.005 {
                 chosen = level
             }
         }

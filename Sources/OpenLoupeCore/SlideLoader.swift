@@ -103,34 +103,157 @@ public enum SlideCompositor {
         )
     }
 
-    /// Computes suggested auto-contrast `[minLevel, maxLevel]` (1st–99.8th percentile) per channel
-    /// by sampling the coarsest pyramid level (fast, zero full-slide decode).
+    /// Computes highlight-preserving auto-contrast `[minLevel, maxLevel]` per fluorescence channel.
+    ///
+    /// Samples high-resolution tissue tiles (`downsample <= 2` when viewing whole slide, or the
+    /// active zoomed viewport when `visibleRectInLevel0` covers `< 65%` of the slide) so sparse
+    /// positive immune cells are never diluted by 32×–64× pyramid downsampling. Uses the upper
+    /// `99.95%` / `99.99%` robust peak with highlight headroom and an 8-bit noise floor guard so
+    /// white points stay balanced without blowing out bright nuclei or membranes.
     public static func computeAutoContrast(
         reader: any SlideReader,
-        currentSettings: [ChannelDisplaySetting]
+        currentSettings: [ChannelDisplaySetting],
+        visibleRectInLevel0: CGRect? = nil
     ) async throws -> [ChannelDisplaySetting] {
         let meta = reader.metadata
-        let sampleLevel = meta.levels.last(where: { max($0.width, $0.height) >= 512 }) ?? meta.levels.last
-        guard meta.colorMode == .fluorescenceMultiChannel,
-              let coarseLevel = sampleLevel else {
+        guard meta.colorMode == .fluorescenceMultiChannel, !meta.levels.isEmpty else {
             return currentSettings
         }
 
-        let groups = Set(meta.channels.map(\.planeGroup))
-        let sampleCols = Self.evenlySpacedIndices(count: coarseLevel.tilesX, maxSamples: 6)
-        let sampleRows = Self.evenlySpacedIndices(count: coarseLevel.tilesY, maxSamples: 6)
+        let groups = Array(Set(meta.channels.map(\.planeGroup))).sorted()
+        let slideArea = max(1.0, Double(meta.baseWidth) * Double(meta.baseHeight))
+        let slideBounds = CGRect(x: 0, y: 0, width: Double(meta.baseWidth), height: Double(meta.baseHeight))
 
+        // 1. Prefer sampling the user's currently zoomed-in viewport when it focuses on tissue (< 65% of slide).
         var groupTiles: [Int: [DecodedTile]] = [:]
-        for group in groups {
-            var tiles: [DecodedTile] = []
-            for r in sampleRows {
-                for c in sampleCols {
-                    if let tile = try? await reader.readTile(level: coarseLevel.index, col: c, row: r, planeGroup: group) {
-                        tiles.append(tile)
+        if let visRect = visibleRectInLevel0?.intersection(slideBounds),
+           !visRect.isNull, visRect.width > 16, visRect.height > 16,
+           (Double(visRect.width * visRect.height) / slideArea) < 0.65 {
+            let reqDS = max(1.0, max(Double(visRect.width), Double(visRect.height)) / 1536.0)
+            let candidateLevel = reader.bestLevel(forDownsample: min(reqDS, 4.0))
+            let lx0 = visRect.minX / candidateLevel.downsample
+            let ly0 = visRect.minY / candidateLevel.downsample
+            let lx1 = visRect.maxX / candidateLevel.downsample
+            let ly1 = visRect.maxY / candidateLevel.downsample
+            let minCol = max(0, Int(floor(lx0 / Double(candidateLevel.tileWidth))))
+            let maxCol = min(candidateLevel.tilesX - 1, Int(floor((lx1 - 1e-6) / Double(candidateLevel.tileWidth))))
+            let minRow = max(0, Int(floor(ly0 / Double(candidateLevel.tileHeight))))
+            let maxRow = min(candidateLevel.tilesY - 1, Int(floor((ly1 - 1e-6) / Double(candidateLevel.tileHeight))))
+
+            if minCol <= maxCol && minRow <= maxRow {
+                let sampleCols = Self.evenlySpacedRange(minCol...maxCol, maxSamples: 4)
+                let sampleRows = Self.evenlySpacedRange(minRow...maxRow, maxSamples: 4)
+                var vpTiles: [Int: [DecodedTile]] = [:]
+                var vpNonZero = 0
+                for group in groups {
+                    var tiles: [DecodedTile] = []
+                    for r in sampleRows {
+                        for c in sampleCols {
+                            if let tile = try? await reader.readTile(level: candidateLevel.index, col: c, row: r, planeGroup: group) {
+                                tiles.append(tile)
+                                if group == groups.first {
+                                    vpNonZero += Self.quickNonZeroSampleCount(tile)
+                                }
+                            }
+                        }
                     }
+                    vpTiles[group] = tiles
+                }
+                if vpNonZero >= 64 {
+                    groupTiles = vpTiles
                 }
             }
-            groupTiles[group] = tiles
+        }
+
+        // 2. Whole-slide / fallback: find tissue-rich regions on an overview level, then sample
+        //    fine-resolution (`downsample <= 2.0`) tiles inside those regions so single-cell peaks stay intact.
+        if groupTiles.isEmpty {
+            let fineLevel = meta.levels.last(where: { $0.downsample <= 2.0 }) ?? meta.levels[0]
+            let totalFineTiles = fineLevel.tilesX * fineLevel.tilesY
+
+            if totalFineTiles <= 16 {
+                let cols = Self.evenlySpacedIndices(count: fineLevel.tilesX, maxSamples: 4)
+                let rows = Self.evenlySpacedIndices(count: fineLevel.tilesY, maxSamples: 4)
+                for group in groups {
+                    var tiles: [DecodedTile] = []
+                    for r in rows {
+                        for c in cols {
+                            if let tile = try? await reader.readTile(level: fineLevel.index, col: c, row: r, planeGroup: group) {
+                                tiles.append(tile)
+                            }
+                        }
+                    }
+                    groupTiles[group] = tiles
+                }
+            } else {
+                let scoutLevel = meta.levels.last(where: { max($0.width, $0.height) >= 512 }) ?? meta.levels.last!
+                let scoutCols = Self.evenlySpacedIndices(count: scoutLevel.tilesX, maxSamples: 6)
+                let scoutRows = Self.evenlySpacedIndices(count: scoutLevel.tilesY, maxSamples: 6)
+
+                var rankedAnchors: [(score: Double, normX: Double, normY: Double)] = []
+                for r in scoutRows {
+                    for c in scoutCols {
+                        var score = 0.0
+                        for group in groups {
+                            if let tile = try? await reader.readTile(level: scoutLevel.index, col: c, row: r, planeGroup: group) {
+                                score += Self.tissueEnergyScore(tile)
+                            }
+                        }
+                        if score > 0 {
+                            let nx = (Double(c) + 0.5) * Double(scoutLevel.tileWidth) / Double(max(1, scoutLevel.width))
+                            let ny = (Double(r) + 0.5) * Double(scoutLevel.tileHeight) / Double(max(1, scoutLevel.height))
+                            rankedAnchors.append((score, min(max(nx, 0.02), 0.98), min(max(ny, 0.02), 0.98)))
+                        }
+                    }
+                }
+                rankedAnchors.sort { $0.score > $1.score }
+
+                var fineCoords: [(Int, Int)] = []
+                var seenCoords = Set<Int>()
+                let maxFineTiles = 9
+                for anchor in rankedAnchors {
+                    if fineCoords.count >= maxFineTiles { break }
+                    let fc = min(fineLevel.tilesX - 1, max(0, Int(anchor.normX * Double(fineLevel.width)) / fineLevel.tileWidth))
+                    let fr = min(fineLevel.tilesY - 1, max(0, Int(anchor.normY * Double(fineLevel.height)) / fineLevel.tileHeight))
+                    let key = fr * fineLevel.tilesX + fc
+                    if seenCoords.insert(key).inserted {
+                        fineCoords.append((fc, fr))
+                    }
+                }
+                // Ensure multiple distinct high-res tissue tiles even when a single scout tile holds all tissue
+                if fineCoords.count < 4, let top = fineCoords.first {
+                    let offsets = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1)]
+                    for (dc, dr) in offsets {
+                        if fineCoords.count >= 6 { break }
+                        let nc = top.0 + dc
+                        let nr = top.1 + dr
+                        guard nc >= 0, nc < fineLevel.tilesX, nr >= 0, nr < fineLevel.tilesY else { continue }
+                        let key = nr * fineLevel.tilesX + nc
+                        if seenCoords.insert(key).inserted {
+                            fineCoords.append((nc, nr))
+                        }
+                    }
+                }
+                if fineCoords.isEmpty {
+                    let cols = Self.evenlySpacedIndices(count: fineLevel.tilesX, maxSamples: 3)
+                    let rows = Self.evenlySpacedIndices(count: fineLevel.tilesY, maxSamples: 3)
+                    for r in rows {
+                        for c in cols {
+                            fineCoords.append((c, r))
+                        }
+                    }
+                }
+
+                for group in groups {
+                    var tiles: [DecodedTile] = []
+                    for (c, r) in fineCoords {
+                        if let tile = try? await reader.readTile(level: fineLevel.index, col: c, row: r, planeGroup: group) {
+                            tiles.append(tile)
+                        }
+                    }
+                    groupTiles[group] = tiles
+                }
+            }
         }
 
         var updated = currentSettings
@@ -187,23 +310,36 @@ public enum SlideCompositor {
                 guard signalCount > 64 else { continue }
 
                 let lowTarget = max(1, Int(Double(signalCount) * 0.02))
-                let highTarget = max(lowTarget + 1, Int(Double(signalCount) * 0.996))
+                let high9995Target = max(lowTarget + 1, Int(Double(signalCount) * 0.9995))
+                let peakTail = max(4, signalCount / 10_000)
+                let peakTarget = max(high9995Target, signalCount - peakTail)
                 var accum = 0
                 var lowBin = 0
-                var highBin = 65535
+                var high9995Bin = 65535
+                var peakBin = 65535
+                var foundHigh9995 = false
                 for bin in 1..<65536 {
                     if let fillMode, abs(bin - fillMode) <= 512 { continue }
                     let c = hist16[bin]
                     if c == 0 { continue }
                     accum += c
                     if lowBin == 0 && accum >= lowTarget { lowBin = bin }
-                    if accum >= highTarget { highBin = bin; break }
+                    if !foundHigh9995 && accum >= high9995Target {
+                        high9995Bin = bin
+                        foundHigh9995 = true
+                    }
+                    if accum >= peakTarget {
+                        peakBin = bin
+                        break
+                    }
                 }
-                let lowPad = max(4, lowBin / 20)
-                let highPad = max(16, highBin / 20)
+                let lowPad = max(4, lowBin / 10)
                 let minVal = max(0.0, Float(max(0, lowBin - lowPad)) / 65535.0)
-                let rawMax = Float(min(65535, highBin + highPad)) / 65535.0
-                let maxVal = max(minVal + 0.002, min(1.0, rawMax))
+                let p9995Norm = Float(high9995Bin) / 65535.0
+                let peakNorm = Float(peakBin) / 65535.0
+                let targetHigh = max(p9995Norm, peakNorm * 0.90)
+                let headroomMax = minVal + (targetHigh - minVal) * 1.12
+                let maxVal = max(minVal + 0.004, min(1.0, headroomMax))
                 updated[settingIdx].minLevel = minVal
                 updated[settingIdx].maxLevel = maxVal
             } else {
@@ -213,7 +349,7 @@ public enum SlideCompositor {
                     guard let plane = tile.channelPlane(componentIndex: ch.componentIndex) else { continue }
                     plane.data.withUnsafeBytes { raw in
                         guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                        for i in stride(from: 0, to: plane.data.count, by: 2) {
+                        for i in 0..<plane.data.count {
                             let bin = Int(ptr[i])
                             hist[bin] += 1
                             totalCount += 1
@@ -238,23 +374,106 @@ public enum SlideCompositor {
                 guard signalCount > 64 else { continue }
 
                 let lowTarget = max(1, Int(Double(signalCount) * 0.02))
-                let highTarget = max(lowTarget + 1, Int(Double(signalCount) * 0.995))
+                let high9995Target = max(lowTarget + 1, Int(Double(signalCount) * 0.9995))
+                let peakTail = max(4, signalCount / 10_000)
+                let peakTarget = max(high9995Target, signalCount - peakTail)
                 var accum = 0
                 var lowBin = 0
-                var highBin = 255
+                var high9995Bin = 255
+                var peakBin = 255
+                var foundHigh9995 = false
                 for bin in 1..<256 {
                     if let fillMode, abs(bin - fillMode) <= 6 { continue }
-                    accum += hist[bin]
+                    let c = hist[bin]
+                    if c == 0 { continue }
+                    accum += c
                     if lowBin == 0 && accum >= lowTarget { lowBin = bin }
-                    if accum >= highTarget { highBin = bin; break }
+                    if !foundHigh9995 && accum >= high9995Target {
+                        high9995Bin = bin
+                        foundHigh9995 = true
+                    }
+                    if accum >= peakTarget {
+                        peakBin = bin
+                        break
+                    }
                 }
-                let minVal = max(0.0, Float(max(0, lowBin - 2)) / 255.0)
-                let maxVal = max(minVal + 0.02, min(1.0, Float(highBin + 4) / 255.0))
+                let lowPad = max(2, lowBin / 10)
+                let minVal = max(0.0, Float(max(0, lowBin - lowPad)) / 255.0)
+                let p9995Norm = Float(high9995Bin) / 255.0
+                let peakNorm = Float(peakBin) / 255.0
+                let targetHigh = max(p9995Norm, peakNorm * 0.90)
+                let headroomMax = minVal + (targetHigh - minVal) * 1.12
+                // Guard 8-bit channels against crushing white point into dark noise on sparse/negative stains.
+                let minWhitePoint = max(minVal + 0.22, 0.35)
+                let maxVal = max(minWhitePoint, min(1.0, headroomMax))
                 updated[settingIdx].minLevel = minVal
                 updated[settingIdx].maxLevel = maxVal
             }
         }
         return updated
+    }
+
+    private static func evenlySpacedRange(_ range: ClosedRange<Int>, maxSamples: Int) -> [Int] {
+        let count = range.upperBound - range.lowerBound + 1
+        return evenlySpacedIndices(count: count, maxSamples: maxSamples).map { range.lowerBound + $0 }
+    }
+
+    private static func quickNonZeroSampleCount(_ tile: DecodedTile) -> Int {
+        guard let plane = tile.channelPlane(componentIndex: 0) else { return 0 }
+        var count = 0
+        if plane.bitDepth > 8 {
+            plane.data.withUnsafeBytes { raw in
+                guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt16.self) else { return }
+                let n = plane.data.count / 2
+                for i in stride(from: 0, to: n, by: 16) {
+                    if UInt16(littleEndian: ptr[i]) > 0 { count += 1 }
+                }
+            }
+        } else {
+            plane.data.withUnsafeBytes { raw in
+                guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                for i in stride(from: 0, to: plane.data.count, by: 16) {
+                    if ptr[i] > 0 { count += 1 }
+                }
+            }
+        }
+        return count
+    }
+
+    private static func tissueEnergyScore(_ tile: DecodedTile) -> Double {
+        var score = 0.0
+        let planeCount: Int
+        switch tile {
+        case .planar8(_, _, let p), .planar16(_, _, let p): planeCount = min(p.count, 4)
+        case .rgba8: planeCount = 3
+        case .gray8, .gray16: planeCount = 1
+        }
+        for c in 0..<planeCount {
+            guard let plane = tile.channelPlane(componentIndex: c) else { continue }
+            if plane.bitDepth > 8 {
+                plane.data.withUnsafeBytes { raw in
+                    guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt16.self) else { return }
+                    let n = plane.data.count / 2
+                    for i in stride(from: 0, to: n, by: 16) {
+                        let v = UInt16(littleEndian: ptr[i])
+                        if v > 0 && abs(Int(v) - 32896) > 512 {
+                            score += Double(v) / 65535.0
+                        }
+                    }
+                }
+            } else {
+                plane.data.withUnsafeBytes { raw in
+                    guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                    for i in stride(from: 0, to: plane.data.count, by: 16) {
+                        let v = Int(ptr[i])
+                        if v > 0 && abs(v - 128) > 6 {
+                            score += Double(v) / 255.0
+                        }
+                    }
+                }
+            }
+        }
+        return score
     }
 
     private static func evenlySpacedIndices(count: Int, maxSamples: Int) -> [Int] {

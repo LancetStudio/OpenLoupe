@@ -339,7 +339,7 @@ private struct ViewerHUDOverlay: View {
     }
 
     private var isOneToOneActive: Bool {
-        abs(controller.viewport.scale - 1.0) < 0.015
+        abs(controller.physicalPixelsPerLevel0 - 1.0) < 0.025
     }
 
     var body: some View {

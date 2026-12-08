@@ -94,9 +94,10 @@ struct ExportSnapshotSheet: View {
         let baseSize = controller.canvasPointSize.width > 10 && controller.canvasPointSize.height > 10
             ? controller.canvasPointSize
             : CGSize(width: 1200, height: 800)
+        let backing = max(1.0, controller.backingScaleFactor)
         let maxEdge = 8192.0
-        var outW = max(1.0, Double(baseSize.width) * factor)
-        var outH = max(1.0, Double(baseSize.height) * factor)
+        var outW = max(1.0, Double(baseSize.width) * backing * factor)
+        var outH = max(1.0, Double(baseSize.height) * backing * factor)
         let largest = max(outW, outH)
         if largest > maxEdge {
             let ratio = maxEdge / largest

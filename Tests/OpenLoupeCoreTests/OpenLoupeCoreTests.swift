@@ -1541,6 +1541,87 @@ final class OpenLoupeCoreTests: XCTestCase {
         XCTAssertEqual(pR[32 * w0 + 90], 120, "Non-overlapping cam1 pixel must stay untouched")
     }
 
+    func testHighlightPreservingSparseAutoContrastAndStrictBestLevel() async throws {
+        // 1. Sparse 8-bit immune marker (only 0.2% positive cells at 210..240 over 99.8% dim stroma 8..18)
+        //    plus a negative-control dark channel (4..14/255):
+        //    - Sparse marker must NOT crush maxLevel to background noise (must preserve highlights >= 0.78).
+        //    - Negative dark channel must obey the 8-bit floor (>= 0.35) so noise never blows up.
+        let url = tempDir.appendingPathComponent("sparse_immune.ome.tif")
+        let w = 256, h = 256
+        var sparsePixels = Data(count: w * h)
+        var darkPixels = Data(count: w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                let idx = y * w + x
+                sparsePixels[idx] = UInt8(8 + ((x + y) % 10))
+                darkPixels[idx] = UInt8(4 + ((x * 3 + y) % 10))
+            }
+        }
+        // Paint ~0.2% sparse positive immune cells (~130 pixels out of 65,536) at intensity 220..240
+        for dy in 0..<10 {
+            for dx in 0..<13 {
+                sparsePixels[(40 + dy) * w + (60 + dx)] = UInt8(220 + ((dx + dy) % 20))
+            }
+        }
+
+        let omeXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06">
+          <Image ID="Image:0" Name="SparseImmune">
+            <Pixels ID="Pixels:0" DimensionOrder="XYCZT" Type="uint8" SizeX="\(w)" SizeY="\(h)" SizeZ="1" SizeC="2" SizeT="1">
+              <Channel ID="Channel:0:0" Name="CD15"/>
+              <Channel ID="Channel:0:1" Name="NegativeCtrl"/>
+            </Pixels>
+          </Image>
+        </OME>
+        """
+        var builder = SimpleClassicTIFFBuilder()
+        builder.addStrippedGray8IFD(width: w, height: h, pixels: sparsePixels, description: omeXML)
+        builder.addStrippedGray8IFD(width: w, height: h, pixels: darkPixels, description: nil)
+        try builder.finalize().write(to: url)
+
+        let reader = try OpenLoupeLoader.open(url: url)
+        let initial = ChannelDisplaySetting.defaultSettings(for: reader.metadata.channels)
+        let auto = try await SlideCompositor.computeAutoContrast(reader: reader, currentSettings: initial)
+        XCTAssertEqual(auto.count, 2)
+        XCTAssertGreaterThanOrEqual(auto[0].maxLevel, 0.78, "Sparse 0.2% positive marker must preserve bright cells without crushing white point")
+        XCTAssertLessThan(auto[0].minLevel, 0.12)
+        XCTAssertGreaterThanOrEqual(auto[1].maxLevel, 0.35, "Dark negative-control 8-bit channel must respect noise floor guard")
+
+        // 2. Viewport-aware auto-contrast focuses on zoomed-in ROI (< 65% slide area)
+        let brightROI = CGRect(x: 32, y: 24, width: 64, height: 64)
+        let vpAuto = try await SlideCompositor.computeAutoContrast(
+            reader: reader,
+            currentSettings: initial,
+            visibleRectInLevel0: brightROI
+        )
+        XCTAssertGreaterThanOrEqual(vpAuto[0].maxLevel, 0.80)
+
+        // 3. Strict bestLevel(forDownsample:) must never upscale a 2x coarser level when requestedDownsample == 1.75
+        final class MockLevelsReader: SlideReader {
+            let metadata: SlideMetadata
+            init() {
+                let levels = [
+                    PyramidLevel(index: 0, width: 4096, height: 4096, downsample: 1.0, tileWidth: 512, tileHeight: 512),
+                    PyramidLevel(index: 1, width: 2048, height: 2048, downsample: 2.0, tileWidth: 512, tileHeight: 512),
+                    PyramidLevel(index: 2, width: 1024, height: 1024, downsample: 4.0, tileWidth: 512, tileHeight: 512)
+                ]
+                self.metadata = SlideMetadata(
+                    title: "Mock", sourceURL: URL(fileURLWithPath: "/tmp/mock.tif"),
+                    format: .tiff, colorMode: .brightfieldRGB, levels: levels, channels: []
+                )
+            }
+            func readTile(level: Int, col: Int, row: Int, planeGroup: Int) async throws -> DecodedTile? { nil }
+            func readAssociatedImage(_ kind: AssociatedImageKind) async throws -> CGImage? { nil }
+        }
+        let mock = MockLevelsReader()
+        XCTAssertEqual(mock.bestLevel(forDownsample: 1.75).index, 0, "Must use L0 instead of upscaling coarser L1 by 14%")
+        XCTAssertEqual(mock.bestLevel(forDownsample: 1.99).index, 0, "Must keep L0 until requestedDownsample reaches L1")
+        XCTAssertEqual(mock.bestLevel(forDownsample: 2.0).index, 1)
+        XCTAssertEqual(mock.bestLevel(forDownsample: 3.6).index, 1)
+        XCTAssertEqual(mock.bestLevel(forDownsample: 4.0).index, 2)
+    }
+
     private func buildSyntheticRestartJPEG(bandJPEGs: [Data], width: Int, bandHeight: Int) throws -> (Data, [UInt32]) {
         // Parse header + entropy from band 0, compute mcusPerRow from SOF sampling factors,
         // inject DRI = mcusPerRow * (bandHeight / mcuH), and concatenate each band's entropy separated by RSTm.

@@ -7,13 +7,25 @@ struct TileVertexUniforms {
     float2 viewportSize;  // width, height in viewport pixels
 };
 
+struct BrightfieldUniforms {
+    float4 uvBounds;      // minU, minV, maxU, maxV valid region inside texture
+    float texelScale;     // screen physical pixels per source texel (>1.0 = magnifying)
+    float _pad0;
+    float _pad1;
+    float _pad2;
+};
+
 struct FluorescenceUniforms {
-    float3 colorRGB;
+    float4 uvBounds;      // minU, minV, maxU, maxV valid region inside texture
+    float4 colorRGB;      // xyz = channel RGB tint
     float minLevel;
     float invRange;
     float invGamma;
+    float texelScale;     // screen physical pixels per source texel (>1.0 = magnifying)
     int componentIndex;   // 0=R, 1=G, 2=B, 3=A (for single-channel textures use 0)
-    int _pad;
+    int _pad0;
+    int _pad1;
+    int _pad2;
 };
 
 struct VertexOut {
@@ -48,12 +60,42 @@ vertex VertexOut slideQuadVertex(
     return out;
 }
 
+static inline float4 sampleSharpTile(
+    texture2d<float> tileTex,
+    sampler tileSampler,
+    float2 uv,
+    float4 uvBounds,
+    float texelScale
+) {
+    float2 texSize = float2(tileTex.get_width(), tileTex.get_height());
+    float2 invTexSize = 1.0 / max(texSize, float2(1.0));
+    float2 minUV = uvBounds.xy + 0.5 * invTexSize;
+    float2 maxUV = max(minUV, uvBounds.zw - 0.5 * invTexSize);
+
+    if (texelScale > 1.02) {
+        // Monotonic sharp-bilinear magnification: crisp anti-aliased edges over ~1 screen pixel
+        // without negative-lobe ringing or padding bleed past uvBounds.
+        float2 p = uv * texSize - 0.5;
+        float2 i = floor(p);
+        float2 f = p - i;
+        float sharpness = clamp(texelScale, 1.0, 4.0);
+        float2 fSharp = clamp((f - 0.5) * sharpness + 0.5, 0.0, 1.0);
+        float2 uvSharp = clamp((i + fSharp + 0.5) * invTexSize, minUV, maxUV);
+        return tileTex.sample(tileSampler, uvSharp, level(0.0));
+    }
+
+    // Crisp hardware-mipmapped anisotropic trilinear sampling with subtle negative LOD bias.
+    float2 clampedUV = clamp(uv, minUV, maxUV);
+    return tileTex.sample(tileSampler, clampedUV, bias(-0.25));
+}
+
 fragment float4 brightfieldTileFragment(
     VertexOut in [[stage_in]],
     texture2d<float> tileTex [[texture(0)]],
-    sampler tileSampler [[sampler(0)]]
+    sampler tileSampler [[sampler(0)]],
+    constant BrightfieldUniforms &u [[buffer(0)]]
 ) {
-    float4 c = tileTex.sample(tileSampler, in.uv);
+    float4 c = sampleSharpTile(tileTex, tileSampler, in.uv, u.uvBounds, u.texelScale);
     return float4(c.rgb, 1.0);
 }
 
@@ -63,7 +105,7 @@ fragment float4 fluorescenceTileFragment(
     sampler tileSampler [[sampler(0)]],
     constant FluorescenceUniforms &u [[buffer(0)]]
 ) {
-    float4 sampled = tileTex.sample(tileSampler, in.uv);
+    float4 sampled = sampleSharpTile(tileTex, tileSampler, in.uv, u.uvBounds, u.texelScale);
     float raw = sampled.r;
     if (u.componentIndex == 1) {
         raw = sampled.g;
@@ -74,5 +116,5 @@ fragment float4 fluorescenceTileFragment(
     }
     float norm = clamp((raw - u.minLevel) * u.invRange, 0.0, 1.0);
     float val = (abs(u.invGamma - 1.0) < 0.001) ? norm : pow(norm, u.invGamma);
-    return float4(val * u.colorRGB, 1.0);
+    return float4(val * u.colorRGB.xyz, 1.0);
 }
