@@ -93,26 +93,15 @@ extension View {
 struct ProminentCapsuleActionModifier: ViewModifier {
     var controlSize: ControlSize = .large
 
-    @ViewBuilder
     func body(content: Content) -> some View {
-        #if compiler(>=6.2)
-        if #available(macOS 26.0, *) {
-            content
-                .controlSize(controlSize)
-                .buttonBorderShape(.capsule)
-                .buttonStyle(.glassProminent)
-        } else {
-            content
-                .controlSize(controlSize)
-                .buttonBorderShape(.capsule)
-                .buttonStyle(.borderedProminent)
-        }
-        #else
+        // Match ShutterMapActionControlStyle(isProminent: true): crisp native
+        // borderedProminent capsule tinted with macOS system accent color.
         content
+            .buttonStyle(.borderedProminent)
             .controlSize(controlSize)
             .buttonBorderShape(.capsule)
-            .buttonStyle(.borderedProminent)
-        #endif
+            .font(nil)
+            .tint(OpenLoupeDesign.primaryTint)
     }
 }
 
@@ -158,7 +147,7 @@ struct SoftCapsuleButtonStyle: ButtonStyle {
                 Capsule().fill(
                     isActive
                         ? AnyShapeStyle(OpenLoupeDesign.primaryTint)
-                        : AnyShapeStyle(Color.primary.opacity(configuration.isPressed ? 0.11 : 0.065))
+                        : AnyShapeStyle(Color.gray.opacity(configuration.isPressed ? 0.18 : 0.12))
                 )
             )
             .contentShape(Capsule())
