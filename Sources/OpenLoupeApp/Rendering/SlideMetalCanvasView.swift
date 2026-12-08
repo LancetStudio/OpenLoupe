@@ -28,7 +28,7 @@ struct SlideMetalCanvasView: NSViewRepresentable {
 /// - Hardware GPU mipmaps + anisotropic trilinear minification (`bias(-0.25)`) + monotonic sharp magnification
 /// - Unlimited-channel hardware-additive fluorescence rendering (`r8Unorm` / `r16Unorm` / packed `rgba8Unorm` / `rgba16Unorm`)
 /// - Exact per-cell ancestor fallback (never doubles fluorescence intensity over overlapping pixels)
-/// - Native macOS trackpad pinch, two-finger scroll pan, mouse-wheel zoom, drag pan, and double-click zoom
+/// - Native macOS scroll-wheel zoom (standard, smooth-scroll & Magic Mouse), trackpad pinch zoom, drag pan, and double-click zoom
 @MainActor
 final class SlideMetalMTKView: MTKView, MTKViewDelegate {
     private struct TileVertexUniforms {
@@ -318,18 +318,17 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
     }
 
     override func scrollWheel(with event: NSEvent) {
+        guard controller.metadata != nil else { return }
+        guard let factor = SlideMagnification.scrollWheelZoomFactor(
+            deltaY: Double(event.scrollingDeltaY),
+            hasPreciseDeltas: event.hasPreciseScrollingDeltas,
+            isMomentum: !event.momentumPhase.isEmpty
+        ) else {
+            return
+        }
         let pt = convert(event.locationInWindow, from: nil)
         let topLeftPt = CGPoint(x: pt.x, y: bounds.height - pt.y)
-
-        // Trackpad two-finger scroll pans smoothly; Option/Cmd+scroll or discrete mouse wheel zooms.
-        let forceZoom = event.modifierFlags.contains(.option) || event.modifierFlags.contains(.command)
-        if event.hasPreciseScrollingDeltas && !forceZoom {
-            controller.pan(deltaViewPoints: CGSize(width: event.scrollingDeltaX, height: event.scrollingDeltaY))
-        } else {
-            let delta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY * 0.01 : event.scrollingDeltaY * 0.08
-            let factor = exp(Double(delta))
-            controller.zoom(by: factor, anchorInView: topLeftPt)
-        }
+        controller.zoom(by: factor, anchorInView: topLeftPt)
         needsDisplay = true
     }
 

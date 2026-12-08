@@ -484,4 +484,36 @@ public enum SlideMagnification {
         guard let targetMag = Double(magString), targetMag.isFinite, targetMag > 0 else { return nil }
         return targetMag / baseMagnification
     }
+
+    /// Converts a vertical scroll-wheel delta into a multiplicative zoom factor anchored at the cursor.
+    ///
+    /// - Works uniformly across discrete notched mice (`hasPreciseDeltas == false`),
+    ///   smooth-scroll mice (Logitech Options+, Mos, LinearMouse), Apple Magic Mouse, and trackpads.
+    /// - Ignores post-lift inertial momentum events (`isMomentum == true`) so zoom stops cleanly
+    ///   without overshooting the target tissue region.
+    /// - Positive `deltaY` zooms in (`> 1.0`); negative `deltaY` zooms out (`< 1.0`).
+    public static func scrollWheelZoomFactor(
+        deltaY: Double,
+        hasPreciseDeltas: Bool,
+        isMomentum: Bool = false
+    ) -> Double? {
+        guard !isMomentum, deltaY.isFinite, abs(deltaY) > 1e-6 else { return nil }
+
+        let maxLogStep = 0.45 // clamp single-event zoom to [~0.64x, ~1.57x]
+        let logStep: Double
+        if hasPreciseDeltas {
+            logStep = deltaY * 0.008
+        } else {
+            let scaled = deltaY * 0.12
+            let minNotchLogStep = 0.09 // crisp ~9.4% minimum step on macOS slow-accelerated notches (~0.1)
+            if abs(scaled) < minNotchLogStep {
+                logStep = deltaY > 0 ? minNotchLogStep : -minNotchLogStep
+            } else {
+                logStep = scaled
+            }
+        }
+
+        let clamped = min(max(logStep, -maxLogStep), maxLogStep)
+        return exp(clamped)
+    }
 }

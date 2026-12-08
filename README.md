@@ -24,7 +24,7 @@ A lightweight, native macOS whole-slide pathology & multiplex fluorescence micro
 
 - **Native Metal GPU Tile Rendering:** On-demand rendering (`0%` idle CPU/GPU) with progressive ancestor tile fallback and unlimited-channel hardware-additive fluorescence blending.
 - **Multiplex Fluorescence Inspector:** Per-channel visibility toggle, **Solo (`S`)** mode, fluorophore pseudocolor presets (DAPI, 520 Green, 570 Yellow, 620 Orange/Magenta, 690 Red, Cyan, White), real-time Min/Max black & white levels, Gamma slider, and one-click **Auto-Contrast** — zero tile re-decoding when dragging sliders.
-- **Fluid macOS Navigation:** Trackpad pinch-to-zoom, two-finger scroll pan, mouse-wheel cursor-anchored zoom, click-and-drag pan, double-click zoom, and keyboard shortcuts (`⌘+`, `⌘-`, `⌘0` Fit, `⌘1` 1:1, `M` Minimap, `H` HUD, `⌥⌘I` Inspector).
+- **Fluid macOS Navigation:** Mouse-wheel & smooth-scroll cursor-anchored zoom (standard, smooth-scroll & Magic Mouse), trackpad pinch-to-zoom, click-and-drag pan, double-click zoom, and keyboard shortcuts (`⌘+`, `⌘-`, `⌘0` Fit, `⌘1` 1:1, `M` Minimap, `H` HUD, `⌥⌘I` Inspector).
 - **Calibrated Scale Bar & Minimap:** Live µm/mm scale bar derived from slide `MPP` metadata and interactive click/drag overview minimap.
 - **High-Resolution Snapshot Export (`⌘E`):** Export current viewport at `1×`, `2×`, or `4×` resolution as lossless PNG or TIFF with optional calibrated scale bar.
 - **Strict Privacy by Architecture:** Compiled with macOS App Sandbox enabled and **no network entitlement** — slide files never leave your Mac.

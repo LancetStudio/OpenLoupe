@@ -1330,6 +1330,35 @@ final class OpenLoupeCoreTests: XCTestCase {
         XCTAssertNil(SlideMagnification.parseInputToScale("abc", baseMagnification: 20))
     }
 
+    func testScrollWheelZoomFactorCoversDiscreteSmoothMomentumAndClamping() {
+        // Discrete mouse wheel (slow macOS accelerated notch ±0.1 & standard ±1.0)
+        let slowUp = SlideMagnification.scrollWheelZoomFactor(deltaY: 0.1, hasPreciseDeltas: false)
+        let slowDown = SlideMagnification.scrollWheelZoomFactor(deltaY: -0.1, hasPreciseDeltas: false)
+        XCTAssertEqual(slowUp ?? 0, exp(0.09), accuracy: 1e-9)
+        XCTAssertEqual(slowDown ?? 0, exp(-0.09), accuracy: 1e-9)
+
+        let clickUp = SlideMagnification.scrollWheelZoomFactor(deltaY: 1.0, hasPreciseDeltas: false)
+        let clickDown = SlideMagnification.scrollWheelZoomFactor(deltaY: -1.0, hasPreciseDeltas: false)
+        XCTAssertEqual(clickUp ?? 0, exp(0.12), accuracy: 1e-9)
+        XCTAssertEqual(clickDown ?? 0, exp(-0.12), accuracy: 1e-9)
+
+        // Smooth / precise mice (Magic Mouse, Logitech Options+, Mos, LinearMouse, trackpad) must zoom, not pan
+        let smoothUp = SlideMagnification.scrollWheelZoomFactor(deltaY: 10.0, hasPreciseDeltas: true)
+        let smoothDown = SlideMagnification.scrollWheelZoomFactor(deltaY: -10.0, hasPreciseDeltas: true)
+        XCTAssertEqual(smoothUp ?? 0, exp(0.08), accuracy: 1e-9)
+        XCTAssertEqual(smoothDown ?? 0, exp(-0.08), accuracy: 1e-9)
+
+        // Post-lift inertial momentum & zero/non-finite deltas are ignored
+        XCTAssertNil(SlideMagnification.scrollWheelZoomFactor(deltaY: 12.0, hasPreciseDeltas: true, isMomentum: true))
+        XCTAssertNil(SlideMagnification.scrollWheelZoomFactor(deltaY: 0.0, hasPreciseDeltas: true))
+        XCTAssertNil(SlideMagnification.scrollWheelZoomFactor(deltaY: .nan, hasPreciseDeltas: false))
+        XCTAssertNil(SlideMagnification.scrollWheelZoomFactor(deltaY: .infinity, hasPreciseDeltas: false))
+
+        // Extreme fast-spin deltas are safely clamped to exp(±0.45)
+        XCTAssertEqual(SlideMagnification.scrollWheelZoomFactor(deltaY: 200.0, hasPreciseDeltas: false) ?? 0, exp(0.45), accuracy: 1e-9)
+        XCTAssertEqual(SlideMagnification.scrollWheelZoomFactor(deltaY: -200.0, hasPreciseDeltas: true) ?? 0, exp(-0.45), accuracy: 1e-9)
+    }
+
     func testMRXSFourChannelCartesianFilterLevel3AndTitleColorHintsAndFeatheredSeam() async throws {
         // Real 4-channel 3DHISTECH fluorescence layout:
         // HIER_0_COUNT = 2 (ZoomLevel_0..1), HIER_1_COUNT = 4 (FilterLevel_0..3)
