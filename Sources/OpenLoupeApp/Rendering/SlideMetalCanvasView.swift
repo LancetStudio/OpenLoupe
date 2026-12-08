@@ -108,12 +108,13 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
 
     private var gpuTextures: [GPUTextureKey: GPUTextureEntry] = [:]
     private var gpuTextureBytes: Int = 0
-    private let maxGPUTextureBytes: Int = 384 * 1024 * 1024
+    private let maxGPUTextureBytes: Int
     private let maxConcurrentTileLoads: Int = 36
     private var textureTick: UInt64 = 0
 
     private var inFlightKeys = Set<TileKey>()
     private var emptyKeys = Set<TileKey>()
+    private var protectedTileKeys = Set<TileKey>()
     private var activeTasks: [TileKey: (id: UUID, task: Task<Void, Never>)] = [:]
     private var hadThrottledTiles = false
     private var lastSyncedSlideGeneration: UInt64 = 0
@@ -123,6 +124,9 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
 
     init(frame frameRect: CGRect, device: MTLDevice?, controller: SlideDocumentController) {
         self.controller = controller
+        let recommendedBytes = Int(device?.recommendedMaxWorkingSetSize ?? 0)
+        let dynamicBudget = recommendedBytes > 0 ? (recommendedBytes / 5) : (512 * 1024 * 1024)
+        self.maxGPUTextureBytes = min(1024 * 1024 * 1024, max(512 * 1024 * 1024, dynamicBudget))
         super.init(frame: frameRect, device: device)
 
         self.colorPixelFormat = .bgra8Unorm
@@ -229,6 +233,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         activeTasks.removeAll()
         inFlightKeys.removeAll()
         emptyKeys.removeAll()
+        protectedTileKeys.removeAll()
         hadThrottledTiles = false
         gpuTextures.removeAll()
         gpuTextureBytes = 0
@@ -386,23 +391,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         let viewH = Double(drawableSize.height)
         let pixelsPerLevel0 = controller.viewport.scale * backingScale
         let targetDownsample = 1.0 / max(pixelsPerLevel0, 1e-6)
-        let level = reader.bestLevel(forDownsample: targetDownsample)
-
-        // Visible rectangle in `level` coordinates
         let visL0 = controller.viewport.visibleLevel0Rect(viewSize: bounds.size)
-        let lx0 = visL0.minX / level.downsample
-        let ly0 = visL0.minY / level.downsample
-        let lx1 = visL0.maxX / level.downsample
-        let ly1 = visL0.maxY / level.downsample
-
-        let minCol = max(0, Int(floor(lx0 / Double(level.tileWidth))))
-        let maxCol = min(level.tilesX - 1, Int(floor((lx1 - 1e-6) / Double(level.tileWidth))))
-        let minRow = max(0, Int(floor(ly0 / Double(level.tileHeight))))
-        let maxRow = min(level.tilesY - 1, Int(floor((ly1 - 1e-6) / Double(level.tileHeight))))
-        guard minCol <= maxCol, minRow <= maxRow else { return }
-
-        let levelPixelsToViewport = level.downsample * pixelsPerLevel0
-        let viewportSizeVec = SIMD2<Float>(Float(viewW), Float(viewH))
         let generation = controller.slideGeneration
 
         // Build active channel list & visible plane groups for this frame
@@ -418,6 +407,52 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
             }
             neededGroups = Set(activeChannels.map(\.0.planeGroup))
         }
+
+        // Select sharpest pyramid level whose visible working set fits comfortably in GPU memory,
+        // preventing eviction-reload thrashing on 5K/6K displays.
+        var level = reader.bestLevel(forDownsample: targetDownsample)
+        let bytesPerPixel = (meta.colorMode == .fluorescenceMultiChannel && meta.bitDepth > 8) ? 8.0 : 4.0
+        let maxPackCountPerGroup: Int = {
+            if meta.colorMode == .brightfieldRGB { return 1 }
+            let maxComp = activeChannels.map(\.0.componentIndex).max() ?? 0
+            return max(1, (maxComp / 4) + 1)
+        }()
+        let gpuFrameBudget = Int(Double(maxGPUTextureBytes) * 0.85)
+
+        var lx0 = visL0.minX / level.downsample
+        var ly0 = visL0.minY / level.downsample
+        var lx1 = visL0.maxX / level.downsample
+        var ly1 = visL0.maxY / level.downsample
+        var minCol = max(0, Int(floor(lx0 / Double(level.tileWidth))))
+        var maxCol = min(level.tilesX - 1, Int(floor((lx1 - 1e-6) / Double(level.tileWidth))))
+        var minRow = max(0, Int(floor(ly0 / Double(level.tileHeight))))
+        var maxRow = min(level.tilesY - 1, Int(floor((ly1 - 1e-6) / Double(level.tileHeight))))
+
+        while minCol <= maxCol && minRow <= maxRow && (level.index + 1) < meta.levels.count {
+            let tileCount = (maxCol - minCol + 1) * (maxRow - minRow + 1)
+            let tileBytes = Double(level.tileWidth * level.tileHeight) * bytesPerPixel * 1.34
+            let estBytes = Int(Double(tileCount * max(1, neededGroups.count) * maxPackCountPerGroup) * tileBytes)
+            if estBytes <= gpuFrameBudget { break }
+            level = meta.levels[level.index + 1]
+            lx0 = visL0.minX / level.downsample
+            ly0 = visL0.minY / level.downsample
+            lx1 = visL0.maxX / level.downsample
+            ly1 = visL0.maxY / level.downsample
+            minCol = max(0, Int(floor(lx0 / Double(level.tileWidth))))
+            maxCol = min(level.tilesX - 1, Int(floor((lx1 - 1e-6) / Double(level.tileWidth))))
+            minRow = max(0, Int(floor(ly0 / Double(level.tileHeight))))
+            maxRow = min(level.tilesY - 1, Int(floor((ly1 - 1e-6) / Double(level.tileHeight))))
+        }
+        guard minCol <= maxCol, minRow <= maxRow else { return }
+
+        let levelPixelsToViewport = level.downsample * pixelsPerLevel0
+        // At exact 1:1 physical pixel parity, snap the shared slide origin to integer pixels across
+        // all tiles so single-pixel structures never suffer half-texel linear softening.
+        let isExact1To1 = abs(levelPixelsToViewport - 1.0) < 0.005
+        let renderScale = isExact1To1 ? 1.0 : levelPixelsToViewport
+        let renderLX0 = isExact1To1 ? lx0.rounded() : lx0
+        let renderLY0 = isExact1To1 ? ly0.rounded() : ly0
+        let viewportSizeVec = SIMD2<Float>(Float(viewW), Float(viewH))
 
         // Compute exact set of needed TileKeys for this viewport and cancel stale off-screen tile tasks immediately
         var neededKeys = Set<TileKey>()
@@ -449,6 +484,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                 }
             }
         }
+        protectedTileKeys = neededKeys
 
         if !activeTasks.isEmpty {
             let staleKeys = activeTasks.keys.filter { !neededKeys.contains($0) }
@@ -465,7 +501,9 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                     for c in 0..<fallback.tilesX {
                         let k = TileKey(level: fallback.index, col: c, row: r, planeGroup: g)
                         if gpuTextures[GPUTextureKey(tile: k, packIndex: 0)] == nil && !inFlightKeys.contains(k) && !emptyKeys.contains(k) {
-                            scheduleTileLoad(reader: reader, key: k, generation: generation)
+                            let fbValidW = min(fallback.tileWidth, max(1, fallback.width - c * fallback.tileWidth))
+                            let fbValidH = min(fallback.tileHeight, max(1, fallback.height - r * fallback.tileHeight))
+                            scheduleTileLoad(reader: reader, key: k, validW: fbValidW, validH: fbValidH, generation: generation)
                         }
                     }
                 }
@@ -500,7 +538,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                     guard let (tex, uvRect, texelScale) = resolved else { continue }
                     let screenRect = tileScreenRect(
                         tx: tx, ty: ty, validW: validW, validH: validH,
-                        lx0: lx0, ly0: ly0, scale: levelPixelsToViewport
+                        lx0: renderLX0, ly0: renderLY0, scale: renderScale
                     )
                     var vu = TileVertexUniforms(tileRect: screenRect, uvRect: uvRect, viewportSize: viewportSizeVec)
                     let uvBounds = SIMD4<Float>(uvRect.x, uvRect.y, uvRect.x + uvRect.z, uvRect.y + uvRect.w)
@@ -563,7 +601,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
 
                         let screenRect = tileScreenRect(
                             tx: tx, ty: ty, validW: validW, validH: validH,
-                            lx0: lx0, ly0: ly0, scale: levelPixelsToViewport
+                            lx0: renderLX0, ly0: renderLY0, scale: renderScale
                         )
                         var vu = TileVertexUniforms(tileRect: screenRect, uvRect: uvRect, viewportSize: viewportSizeVec)
                         encoder.setVertexBytes(&vu, length: MemoryLayout<TileVertexUniforms>.stride, index: 0)
@@ -589,6 +627,12 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         reader: any SlideReader,
         generation: UInt64
     ) -> (MTLTexture, SIMD4<Float>, Float)? {
+        if emptyKeys.contains(targetKey) {
+            // Confirmed unscanned/empty tile renders clean slide background (matching snapshot export)
+            // rather than retaining coarse ancestor bleed.
+            return nil
+        }
+
         let gpuKey = GPUTextureKey(tile: targetKey, packIndex: packIndex)
         if var entry = gpuTextures[gpuKey] {
             textureTick &+= 1
@@ -600,8 +644,14 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
             return (entry.texture, SIMD4<Float>(0, 0, uSpan, vSpan), texelScale)
         }
 
-        if !emptyKeys.contains(targetKey) && !inFlightKeys.contains(targetKey) {
-            scheduleTileLoad(reader: reader, key: targetKey, generation: generation)
+        if !inFlightKeys.contains(targetKey) {
+            scheduleTileLoad(
+                reader: reader,
+                key: targetKey,
+                validW: max(1, Int(validW.rounded())),
+                validH: max(1, Int(validH.rounded())),
+                generation: generation
+            )
         }
 
         // Look up closest resident coarser pyramid ancestor covering this cell
@@ -657,74 +707,124 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
 
     // MARK: - Async Tile Streaming & GPU Texture Upload
 
-    private nonisolated static func preparePacks(from tile: DecodedTile) -> [PreparedPack] {
-        let w = tile.width
-        let h = tile.height
-        guard w > 0, h > 0 else { return [] }
+    private nonisolated static func preparePacks(from tile: DecodedTile, validW: Int, validH: Int) -> [PreparedPack] {
+        let srcW = tile.width
+        let srcH = tile.height
+        let dstW = min(srcW, max(1, validW))
+        let dstH = min(srcH, max(1, validH))
+        guard srcW > 0, srcH > 0, dstW > 0, dstH > 0 else { return [] }
+        let needsCrop = (dstW != srcW || dstH != srcH)
+
+        func cropInterleaved(_ src: Data, bytesPerPixel: Int) -> Data {
+            if !needsCrop { return src }
+            let srcRowBytes = srcW * bytesPerPixel
+            let dstRowBytes = dstW * bytesPerPixel
+            var out = Data(count: dstRowBytes * dstH)
+            src.withUnsafeBytes { sRaw in
+                out.withUnsafeMutableBytes { dRaw in
+                    guard let s = sRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                          let d = dRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                    for y in 0..<dstH {
+                        let sOff = y * srcRowBytes
+                        guard sOff + dstRowBytes <= src.count else { break }
+                        memcpy(d.advanced(by: y * dstRowBytes), s.advanced(by: sOff), dstRowBytes)
+                    }
+                }
+            }
+            return out
+        }
 
         switch tile {
         case .rgba8(_, _, let data):
-            return [PreparedPack(packIndex: 0, width: w, height: h, format: .rgba8, bytesPerRow: w * 4, data: data)]
+            let cropped = cropInterleaved(data, bytesPerPixel: 4)
+            return [PreparedPack(packIndex: 0, width: dstW, height: dstH, format: .rgba8, bytesPerRow: dstW * 4, data: cropped)]
         case .gray8(_, _, let data):
-            return [PreparedPack(packIndex: 0, width: w, height: h, format: .r8, bytesPerRow: w, data: data)]
+            let cropped = cropInterleaved(data, bytesPerPixel: 1)
+            return [PreparedPack(packIndex: 0, width: dstW, height: dstH, format: .r8, bytesPerRow: dstW, data: cropped)]
         case .gray16(_, _, let data):
-            return [PreparedPack(packIndex: 0, width: w, height: h, format: .r16, bytesPerRow: w * 2, data: data)]
+            let cropped = cropInterleaved(data, bytesPerPixel: 2)
+            return [PreparedPack(packIndex: 0, width: dstW, height: dstH, format: .r16, bytesPerRow: dstW * 2, data: cropped)]
         case .planar8(_, _, let planes):
             let packCount = max(1, (planes.count + 3) / 4)
-            let count = w * h
+            let dstCount = dstW * dstH
             var results: [PreparedPack] = []
             results.reserveCapacity(packCount)
             for packIdx in 0..<packCount {
-                var interleaved = Data(count: count * 4)
+                var interleaved = Data(count: dstCount * 4)
                 let basePlane = packIdx * 4
                 interleaved.withUnsafeMutableBytes { dstRaw in
                     guard let d = dstRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
                     for slot in 0..<4 {
                         let pIdx = basePlane + slot
                         if pIdx < planes.count {
-                            let planeLen = min(count, planes[pIdx].count)
-                            planes[pIdx].withUnsafeBytes { srcRaw in
+                            let pData = planes[pIdx]
+                            pData.withUnsafeBytes { srcRaw in
                                 guard let s = srcRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                                for i in 0..<planeLen { d[i * 4 + slot] = s[i] }
+                                if !needsCrop {
+                                    let len = min(dstCount, pData.count)
+                                    for i in 0..<len { d[i * 4 + slot] = s[i] }
+                                } else {
+                                    for y in 0..<dstH {
+                                        let sRow = y * srcW
+                                        let dRow = y * dstW
+                                        guard sRow + dstW <= pData.count else { break }
+                                        for x in 0..<dstW {
+                                            d[(dRow + x) * 4 + slot] = s[sRow + x]
+                                        }
+                                    }
+                                }
                             }
                         } else if slot == 3 {
-                            for i in 0..<count { d[i * 4 + 3] = 255 }
+                            for i in 0..<dstCount { d[i * 4 + 3] = 255 }
                         }
                     }
                 }
-                results.append(PreparedPack(packIndex: packIdx, width: w, height: h, format: .rgba8, bytesPerRow: w * 4, data: interleaved))
+                results.append(PreparedPack(packIndex: packIdx, width: dstW, height: dstH, format: .rgba8, bytesPerRow: dstW * 4, data: interleaved))
             }
             return results
         case .planar16(_, _, let planes):
             let packCount = max(1, (planes.count + 3) / 4)
-            let count = w * h
+            let dstCount = dstW * dstH
             var results: [PreparedPack] = []
             results.reserveCapacity(packCount)
             for packIdx in 0..<packCount {
-                var interleaved = Data(count: count * 8)
+                var interleaved = Data(count: dstCount * 8)
                 let basePlane = packIdx * 4
                 interleaved.withUnsafeMutableBytes { dstRaw in
                     guard let d = dstRaw.baseAddress?.assumingMemoryBound(to: UInt16.self) else { return }
                     for slot in 0..<4 {
                         let pIdx = basePlane + slot
                         if pIdx < planes.count {
-                            let planeCount = min(count, planes[pIdx].count / 2)
-                            planes[pIdx].withUnsafeBytes { srcRaw in
+                            let pData = planes[pIdx]
+                            let srcElems = pData.count / 2
+                            pData.withUnsafeBytes { srcRaw in
                                 guard let s = srcRaw.baseAddress?.assumingMemoryBound(to: UInt16.self) else { return }
-                                for i in 0..<planeCount { d[i * 4 + slot] = s[i] }
+                                if !needsCrop {
+                                    let len = min(dstCount, srcElems)
+                                    for i in 0..<len { d[i * 4 + slot] = s[i] }
+                                } else {
+                                    for y in 0..<dstH {
+                                        let sRow = y * srcW
+                                        let dRow = y * dstW
+                                        guard sRow + dstW <= srcElems else { break }
+                                        for x in 0..<dstW {
+                                            d[(dRow + x) * 4 + slot] = s[sRow + x]
+                                        }
+                                    }
+                                }
                             }
                         } else if slot == 3 {
-                            for i in 0..<count { d[i * 4 + 3] = UInt16.max }
+                            for i in 0..<dstCount { d[i * 4 + 3] = UInt16.max }
                         }
                     }
                 }
-                results.append(PreparedPack(packIndex: packIdx, width: w, height: h, format: .rgba16, bytesPerRow: w * 8, data: interleaved))
+                results.append(PreparedPack(packIndex: packIdx, width: dstW, height: dstH, format: .rgba16, bytesPerRow: dstW * 8, data: interleaved))
             }
             return results
         }
     }
 
-    private func scheduleTileLoad(reader: any SlideReader, key: TileKey, generation: UInt64) {
+    private func scheduleTileLoad(reader: any SlideReader, key: TileKey, validW: Int, validH: Int, generation: UInt64) {
         guard inFlightKeys.count < maxConcurrentTileLoads else {
             hadThrottledTiles = true
             return
@@ -737,7 +837,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
             let outcome: TileLoadOutcome
             if let cached = await cache.tile(for: key) {
                 let packs = await Task.detached(priority: .userInitiated) {
-                    Self.preparePacks(from: cached)
+                    Self.preparePacks(from: cached, validW: validW, validH: validH)
                 }.value
                 outcome = packs.isEmpty ? .empty : .hit(packs)
             } else {
@@ -754,9 +854,11 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                             )
                         }.value
                         if let loaded {
-                            await cache.insert(loaded, for: key)
+                            if !Task.isCancelled {
+                                await cache.insert(loaded, for: key)
+                            }
                             let packs = await Task.detached(priority: .userInitiated) {
-                                Self.preparePacks(from: loaded)
+                                Self.preparePacks(from: loaded, validW: validW, validH: validH)
                             }.value
                             outcome = packs.isEmpty ? .empty : .hit(packs)
                         } else {
@@ -778,10 +880,9 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                 switch outcome {
                 case .empty:
                     self.emptyKeys.insert(key)
-                    if self.hadThrottledTiles && self.inFlightKeys.count < self.maxConcurrentTileLoads {
-                        self.hadThrottledTiles = false
-                        self.needsDisplay = true
-                    }
+                    // Always redraw so any temporary coarse ancestor preview covering this empty cell clears.
+                    self.hadThrottledTiles = false
+                    self.needsDisplay = true
                 case .failed:
                     // Do not permanently blacklist transient I/O or cancellation failures.
                     if self.hadThrottledTiles && self.inFlightKeys.count < self.maxConcurrentTileLoads {
@@ -863,9 +964,13 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         gpuTextureBytes += cost
 
         if gpuTextureBytes > maxGPUTextureBytes {
-            let sorted = gpuTextures.sorted { $0.value.stamp < $1.value.stamp }.map(\.key)
             let target = Int(Double(maxGPUTextureBytes) * 0.75)
-            for oldKey in sorted {
+            // Evict off-screen textures first, strictly preserving currently visible frame tiles.
+            let offscreenSorted = gpuTextures
+                .filter { !protectedTileKeys.contains($0.key.tile) }
+                .sorted { $0.value.stamp < $1.value.stamp }
+                .map(\.key)
+            for oldKey in offscreenSorted {
                 if gpuTextureBytes <= target { break }
                 if let removed = gpuTextures.removeValue(forKey: oldKey) {
                     gpuTextureBytes -= removed.byteCost

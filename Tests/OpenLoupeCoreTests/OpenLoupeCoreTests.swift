@@ -1622,6 +1622,111 @@ final class OpenLoupeCoreTests: XCTestCase {
         XCTAssertEqual(mock.bestLevel(forDownsample: 4.0).index, 2)
     }
 
+    func testCodexAutoContrastRegressions_BrightTissueMode_ViewportClip_CornerScout_UpperClamp() async throws {
+        // 1. 40% uniform bright tissue at 220/255 + 60% dim stroma at 10..30/255 must NOT be
+        //    stripped as mid-gray fill (maxLevel must preserve bright 220 tissue >= 0.85).
+        //    Also test extreme bright channel (230..250/255) never pushes maxLevel > 1.0!
+        let url = tempDir.appendingPathComponent("codex_autocontrast_regressions.ome.tif")
+        let w = 256, h = 256
+        var bright40 = Data(count: w * h)
+        var veryBright = Data(count: w * h)
+        var vpEmptyCh0 = Data(count: w * h)
+        var vpCroppedCh1 = Data(count: w * h)
+
+        for y in 0..<h {
+            for x in 0..<w {
+                let idx = y * w + x
+                // 40% bright at 220, 60% dim 10..30
+                bright40[idx] = (y < (h * 40) / 100) ? 220 : UInt8(10 + ((x + y) % 21))
+                // Very high black floor (230..250) -> tests maxVal <= 1.0 clamp
+                veryBright[idx] = UInt8(230 + ((x + y) % 21))
+                // Channel 0 empty inside ROI [0..<64, 0..<64], bright outside
+                vpEmptyCh0[idx] = (x < 64 && y < 64) ? 0 : 180
+                // Channel 1 moderate (120) inside ROI [0..<64, 0..<64], saturated 255 outside ROI
+                vpCroppedCh1[idx] = (x < 64 && y < 64) ? UInt8(100 + ((x + y) % 21)) : 255
+            }
+        }
+
+        let omeXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06">
+          <Image ID="Image:0" Name="CodexRegressions">
+            <Pixels ID="Pixels:0" DimensionOrder="XYCZT" Type="uint8" SizeX="\(w)" SizeY="\(h)" SizeZ="1" SizeC="4" SizeT="1">
+              <Channel ID="Channel:0:0" Name="Bright40"/>
+              <Channel ID="Channel:0:1" Name="VeryBright"/>
+              <Channel ID="Channel:0:2" Name="EmptyInROI"/>
+              <Channel ID="Channel:0:3" Name="CroppedROI"/>
+            </Pixels>
+          </Image>
+        </OME>
+        """
+        var builder = SimpleClassicTIFFBuilder()
+        builder.addStrippedGray8IFD(width: w, height: h, pixels: bright40, description: omeXML)
+        builder.addStrippedGray8IFD(width: w, height: h, pixels: veryBright, description: nil)
+        builder.addStrippedGray8IFD(width: w, height: h, pixels: vpEmptyCh0, description: nil)
+        builder.addStrippedGray8IFD(width: w, height: h, pixels: vpCroppedCh1, description: nil)
+        try builder.finalize().write(to: url)
+
+        let reader = try OpenLoupeLoader.open(url: url)
+        let initial = ChannelDisplaySetting.defaultSettings(for: reader.metadata.channels)
+
+        // Whole-slide checks (#1 bright40 & #10 upper clamp <= 1.0)
+        let whole = try await SlideCompositor.computeAutoContrast(reader: reader, currentSettings: initial)
+        XCTAssertGreaterThanOrEqual(whole[0].maxLevel, 0.85, "40% bright tissue at 220 must not be misclassified as scanner fill")
+        XCTAssertLessThanOrEqual(whole[1].maxLevel, 1.0, "8-bit maxLevel must never exceed 1.0")
+        XCTAssertLessThan(whole[1].minLevel, whole[1].maxLevel)
+
+        // Viewport-clipped & per-channel independent checks (#3)
+        let roi = CGRect(x: 0, y: 0, width: 64, height: 64)
+        let vp = try await SlideCompositor.computeAutoContrast(reader: reader, currentSettings: initial, visibleRectInLevel0: roi)
+        // Channel 3 ("CroppedROI") only has values 100..120 inside ROI [0..64], while 255 lives outside ROI in same tile:
+        // Clipped maxLevel must reflect ~120/255 (~0.47..0.55), NOT be polluted by 255 outside ROI!
+        XCTAssertLessThan(vp[3].maxLevel, 0.70, "Viewport auto-contrast must clip to visible intersection and exclude out-of-viewport 255")
+        XCTAssertGreaterThan(vp[3].maxLevel, 0.40)
+        // Channel 2 ("EmptyInROI") had 0 signal inside ROI -> must independently fall back to whole-slide (~180/255)
+        XCTAssertGreaterThan(vp[2].maxLevel, 0.65, "Channel empty in viewport must independently fall back to whole-slide")
+
+        // 2. Corner positive focus on multi-level slide (#4 sub-block scout):
+        //    Center of scout tile is dim (12/255), while top-left corner holds bright positive cells (230/255).
+        final class CornerFocusReader: SlideReader {
+            let metadata: SlideMetadata
+            init() {
+                let levels = [
+                    PyramidLevel(index: 0, width: 4096, height: 4096, downsample: 1.0, tileWidth: 512, tileHeight: 512),
+                    PyramidLevel(index: 1, width: 2048, height: 2048, downsample: 2.0, tileWidth: 512, tileHeight: 512),
+                    PyramidLevel(index: 2, width: 512, height: 512, downsample: 8.0, tileWidth: 512, tileHeight: 512)
+                ]
+                let ch = [SlideChannel(id: 0, name: "CD15", defaultColor: SIMD3<Float>(1, 0, 0), bitDepth: 8, planeGroup: 0, componentIndex: 0)]
+                self.metadata = SlideMetadata(
+                    title: "CornerFocus", sourceURL: URL(fileURLWithPath: "/tmp/corner.tif"),
+                    format: .tiff, colorMode: .fluorescenceMultiChannel, levels: levels, channels: ch
+                )
+            }
+            func readTile(level: Int, col: Int, row: Int, planeGroup: Int) async throws -> DecodedTile? {
+                var data = Data(repeating: 12, count: 512 * 512)
+                if level == 2 && col == 0 && row == 0 {
+                    // Bright tumor island in top-left 1/4 corner of scout tile, geometric center (256, 256) stays 12!
+                    for y in 16..<96 {
+                        for x in 16..<96 { data[y * 512 + x] = 230 }
+                    }
+                } else if level == 1 && col == 0 && row == 0 {
+                    // Corresponding fine tile at (0, 0) carries true bright positive cells
+                    for y in 64..<320 {
+                        for x in 64..<320 { data[y * 512 + x] = 230 }
+                    }
+                }
+                return .gray8(width: 512, height: 512, data: data)
+            }
+            func readAssociatedImage(_ kind: AssociatedImageKind) async throws -> CGImage? { nil }
+        }
+        let cornerReader = CornerFocusReader()
+        let cornerAuto = try await SlideCompositor.computeAutoContrast(
+            reader: cornerReader,
+            currentSettings: ChannelDisplaySetting.defaultSettings(for: cornerReader.metadata.channels)
+        )
+        XCTAssertGreaterThanOrEqual(cornerAuto[0].maxLevel, 0.85, "Sub-block scout must discover corner positive focus rather than sampling only geometric tile center")
+    }
+
     private func buildSyntheticRestartJPEG(bandJPEGs: [Data], width: Int, bandHeight: Int) throws -> (Data, [UInt32]) {
         // Parse header + entropy from band 0, compute mcusPerRow from SOF sampling factors,
         // inject DRI = mcusPerRow * (bandHeight / mcuH), and concatenate each band's entropy separated by RSTm.

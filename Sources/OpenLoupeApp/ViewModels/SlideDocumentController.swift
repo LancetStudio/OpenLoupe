@@ -148,7 +148,9 @@ public final class SlideDocumentController {
                 }.value
 
                 guard !Task.isCancelled else { return }
-                await tileCache.removeAll()
+                let oldCache = self.tileCache
+                self.tileCache = TileCache(maxBytes: 512 * 1024 * 1024)
+                Task { await oldCache.removeAll() }
 
                 let nextShowInspector = (openedReader.metadata.colorMode == .fluorescenceMultiChannel)
                 let inspectorWillResizeCanvas = (self.metadata == nil) || (self.showInspector != nextShowInspector)
@@ -237,9 +239,11 @@ public final class SlideDocumentController {
         overviewImage = nil
         associatedImages = [:]
         errorMessage = nil
+        let oldCache = self.tileCache
+        self.tileCache = TileCache(maxBytes: 512 * 1024 * 1024)
         slideGeneration &+= 1
         requestRender()
-        Task { await tileCache.removeAll() }
+        Task { await oldCache.removeAll() }
     }
 
     private func promptForMRXSCompanionFolder(mrxsURL: URL, expectedDirectoryURL: URL) {
