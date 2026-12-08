@@ -113,20 +113,19 @@ extension View {
 
 struct ProminentCapsuleButtonStyle: ButtonStyle {
     var tint: Color = OpenLoupeDesign.primaryTint
-    var height: CGFloat = 40
+    var height: CGFloat = 36
     @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.body.weight(.semibold))
             .foregroundStyle(.white)
+            .padding(.horizontal, 14)
             .frame(maxWidth: .infinity)
             .frame(height: height)
-            .padding(.horizontal, 16)
             .background(Capsule().fill(tint))
             .contentShape(Capsule())
             .opacity(isEnabled ? (configuration.isPressed ? 0.84 : 1.0) : 0.45)
-            .scaleEffect(configuration.isPressed ? 0.99 : 1.0)
             .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }
@@ -140,9 +139,9 @@ struct SoftCapsuleButtonStyle: ButtonStyle {
         configuration.label
             .font(.subheadline.weight(.medium))
             .foregroundStyle(isActive ? .white : .primary)
+            .padding(.horizontal, 14)
             .frame(maxWidth: .infinity)
             .frame(height: height)
-            .padding(.horizontal, 14)
             .background(
                 Capsule().fill(
                     isActive
@@ -189,6 +188,6 @@ struct CapsuleSegmentedControl<Selection: Hashable & Identifiable>: View {
             }
         }
         .padding(3)
-        .background(Capsule().fill(Color.primary.opacity(0.06)))
+        .background(Capsule().fill(Color.gray.opacity(0.12)))
     }
 }

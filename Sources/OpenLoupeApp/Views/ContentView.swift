@@ -116,16 +116,15 @@ struct ContentView: View {
                             controller.openPanelForFile()
                         } label: {
                             Label("Open Slide…", systemImage: "doc.badge.plus")
-                                .frame(maxWidth: .infinity)
                         }
-                        .prominentCapsuleActionButton(controlSize: .large)
+                        .buttonStyle(ProminentCapsuleButtonStyle(height: 38))
 
                         Button {
                             controller.openPanelForFolder()
                         } label: {
                             Label("Open MRXS Folder…", systemImage: "folder")
                         }
-                        .buttonStyle(SoftCapsuleButtonStyle(height: 40))
+                        .buttonStyle(SoftCapsuleButtonStyle(height: 38))
                     }
                     .frame(maxWidth: 420)
 

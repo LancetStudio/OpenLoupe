@@ -8,42 +8,19 @@ struct InspectorSidebarView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            CapsuleSegmentedControl(
-                options: [
-                    (.channels, "Channels"),
-                    (.info, "Slide Info")
-                ],
-                selection: $controller.inspectorTab
-            )
-            .padding(.horizontal, OpenLoupeDesign.pageContentInset)
-            .padding(.top, 14)
-            .padding(.bottom, 10)
+            // Unified top card: tab switcher + fluorescence quick actions share
+            // the exact same horizontal bounds as every card below (ShutterMap style).
+            VStack(spacing: 10) {
+                CapsuleSegmentedControl(
+                    options: [
+                        (.channels, "Channels"),
+                        (.info, "Slide Info")
+                    ],
+                    selection: $controller.inspectorTab
+                )
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: OpenLoupeDesign.sectionSpacing) {
-                    switch controller.inspectorTab {
-                    case .channels:
-                        channelsTab
-                    case .info:
-                        infoTab
-                    }
-                }
-                .padding(.horizontal, OpenLoupeDesign.pageContentInset)
-                .padding(.bottom, OpenLoupeDesign.pageContentInset)
-            }
-        }
-        .frame(width: 316)
-        .background(.background)
-    }
-
-    // MARK: - Channels Tab
-
-    @ViewBuilder
-    private var channelsTab: some View {
-        if let meta = controller.metadata {
-            if meta.colorMode == .fluorescenceMultiChannel {
-                // Quick Actions Card
-                VStack(spacing: 10) {
+                if controller.inspectorTab == .channels,
+                   controller.metadata?.colorMode == .fluorescenceMultiChannel {
                     Button {
                         controller.applyAutoContrast()
                     } label: {
@@ -51,9 +28,8 @@ struct InspectorSidebarView: View {
                             controller.isComputingAutoContrast ? "Analyzing…" : "Auto",
                             systemImage: "wand.and.stars"
                         )
-                        .frame(maxWidth: .infinity)
                     }
-                    .prominentCapsuleActionButton(controlSize: .large)
+                    .buttonStyle(ProminentCapsuleButtonStyle(height: 36))
                     .disabled(controller.isComputingAutoContrast)
 
                     HStack(spacing: 8) {
@@ -68,8 +44,36 @@ struct InspectorSidebarView: View {
                         .buttonStyle(SoftCapsuleButtonStyle(height: 32))
                     }
                 }
-                .workspaceSectionCard(padding: 14)
+            }
+            .workspaceSectionCard()
+            .padding(.horizontal, OpenLoupeDesign.pageContentInset)
+            .padding(.top, OpenLoupeDesign.pageContentInset)
+            .padding(.bottom, OpenLoupeDesign.sectionSpacing)
 
+            ScrollView {
+                VStack(alignment: .leading, spacing: OpenLoupeDesign.sectionSpacing) {
+                    switch controller.inspectorTab {
+                    case .channels:
+                        channelsTab
+                    case .info:
+                        infoTab
+                    }
+                }
+                .padding(.horizontal, OpenLoupeDesign.pageContentInset)
+                .padding(.bottom, OpenLoupeDesign.pageContentInset)
+            }
+            .scrollIndicators(.hidden)
+        }
+        .frame(width: 316)
+        .background(.background)
+    }
+
+    // MARK: - Channels Tab
+
+    @ViewBuilder
+    private var channelsTab: some View {
+        if let meta = controller.metadata {
+            if meta.colorMode == .fluorescenceMultiChannel {
                 // Individual Fluorescence Channel Cards
                 ForEach($controller.channelSettings) { $setting in
                     let channelMeta = meta.channels.first(where: { $0.id == setting.id })
@@ -487,7 +491,7 @@ private struct ChannelControlCard: View {
                 }
             }
         }
-        .workspaceSectionCard(padding: 14)
+        .workspaceSectionCard()
     }
 
     private func formatPercent(_ value: Float) -> String {
