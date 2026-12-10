@@ -2239,6 +2239,198 @@ final class OpenLoupeCoreTests: XCTestCase {
         try builder.finalize().write(to: url)
         return url
     }
+
+    // MARK: - 19. Capture Geometry, Fixed Pixel/Micron Consistency, Handles, Parsing & Sequential Naming
+
+    func testCaptureGeometryFixedPixelViewfinderAndMicronTissueConsistency() {
+        let canvas = CGSize(width: 1000, height: 700)
+        // 40x slide zoomed to 20x display magnification -> physicalPixelsPerLevel0 = 0.5
+        // On 2x Retina: viewport.scale = 0.25 -> visible L0 = 4000 x 2800
+        let visL0Retina = CGRect(x: 1000, y: 2000, width: 4000, height: 2800)
+        let retinaLayout = SlideCaptureGeometry.fixedPixelViewfinderLayout(
+            widthPx: 1024,
+            heightPx: 768,
+            centerOffsetPoints: .zero,
+            canvasPointSize: canvas,
+            backingScaleFactor: 2.0,
+            visibleLevel0Rect: visL0Retina,
+            viewportScale: 0.25
+        )
+        XCTAssertEqual(retinaLayout.outputWidth, 1024)
+        XCTAssertEqual(retinaLayout.outputHeight, 768)
+        XCTAssertEqual(retinaLayout.displayFitRatio, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(retinaLayout.viewRect.width, 512.0, accuracy: 1e-6)
+        XCTAssertEqual(retinaLayout.viewRect.height, 384.0, accuracy: 1e-6)
+        XCTAssertEqual(retinaLayout.level0Rect.width, 2048.0, accuracy: 1e-6)
+        XCTAssertEqual(retinaLayout.level0Rect.height, 1536.0, accuracy: 1e-6)
+
+        // Same 20x magnification on 1x non-Retina monitor: viewport.scale = 0.5 -> L0 tissue span MUST match identically!
+        let visL0NonRetina = CGRect(x: 1000, y: 2000, width: 2400, height: 1800)
+        let nonRetinaLayout = SlideCaptureGeometry.fixedPixelViewfinderLayout(
+            widthPx: 1024,
+            heightPx: 768,
+            centerOffsetPoints: .zero,
+            canvasPointSize: CGSize(width: 1200, height: 900),
+            backingScaleFactor: 1.0,
+            visibleLevel0Rect: visL0NonRetina,
+            viewportScale: 0.5
+        )
+        XCTAssertEqual(nonRetinaLayout.displayFitRatio, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(nonRetinaLayout.level0Rect.width, retinaLayout.level0Rect.width, accuracy: 1e-6)
+        XCTAssertEqual(nonRetinaLayout.level0Rect.height, retinaLayout.level0Rect.height, accuracy: 1e-6)
+
+        // Oversized pixel request (3000 x 2000 px) inside 1000 x 700 pt canvas auto-fits preserving exact 3:2 aspect ratio
+        let oversized = SlideCaptureGeometry.fixedPixelViewfinderLayout(
+            widthPx: 3000,
+            heightPx: 2000,
+            centerOffsetPoints: CGSize(width: 5000, height: -5000),
+            canvasPointSize: canvas,
+            backingScaleFactor: 2.0,
+            visibleLevel0Rect: visL0Retina,
+            viewportScale: 0.25
+        )
+        XCTAssertEqual(oversized.outputWidth, 3000)
+        XCTAssertEqual(oversized.outputHeight, 2000)
+        XCTAssertLessThan(oversized.displayFitRatio, 1.0)
+        XCTAssertLessThanOrEqual(oversized.viewRect.width, canvas.width * 0.86 + 0.01)
+        XCTAssertLessThanOrEqual(oversized.viewRect.height, canvas.height * 0.86 + 0.01)
+        XCTAssertEqual(oversized.viewRect.width / oversized.viewRect.height, 1.5, accuracy: 1e-5)
+        XCTAssertGreaterThanOrEqual(oversized.viewRect.minX, -0.01)
+        XCTAssertGreaterThanOrEqual(oversized.viewRect.minY, -0.01)
+        XCTAssertLessThanOrEqual(oversized.viewRect.maxX, canvas.width + 0.01)
+        XCTAssertLessThanOrEqual(oversized.viewRect.maxY, canvas.height + 0.01)
+
+        // Physical micron mode: exact tissue footprint & zoom-independent cross-scanner output
+        let umRect = SlideCaptureGeometry.fixedMicronsLevel0Rect(
+            widthMicrons: 500.0,
+            heightMicrons: 400.0,
+            centerL0: CGPoint(x: 5000, y: 6000),
+            micronsPerPixelX: 0.25,
+            micronsPerPixelY: 0.25
+        )
+        XCTAssertEqual(umRect.width, 2000.0, accuracy: 1e-6)
+        XCTAssertEqual(umRect.height, 1600.0, accuracy: 1e-6)
+        XCTAssertEqual(umRect.midX, 5000.0, accuracy: 1e-6)
+        XCTAssertEqual(umRect.midY, 6000.0, accuracy: 1e-6)
+
+        let nativeDims = SlideCaptureGeometry.micronsOutputDimensions(
+            widthMicrons: 500,
+            heightMicrons: 400,
+            micronsPerPixelX: 0.25,
+            preset: .native1to1
+        )
+        XCTAssertEqual(nativeDims.width, 2000)
+        XCTAssertEqual(nativeDims.height, 1600)
+
+        // Cross-scanner consistency: 0.25 µm/px vs 0.325 µm/px produce identical pixels with .longEdge2048
+        let scannerA = SlideCaptureGeometry.micronsOutputDimensions(
+            widthMicrons: 400,
+            heightMicrons: 300,
+            micronsPerPixelX: 0.25,
+            preset: .longEdge2048
+        )
+        let scannerB = SlideCaptureGeometry.micronsOutputDimensions(
+            widthMicrons: 400,
+            heightMicrons: 300,
+            micronsPerPixelX: 0.325,
+            preset: .longEdge2048
+        )
+        XCTAssertEqual(scannerA.width, 2048)
+        XCTAssertEqual(scannerA.height, 1536)
+        XCTAssertEqual(scannerA.width, scannerB.width)
+        XCTAssertEqual(scannerA.height, scannerB.height)
+    }
+
+    func testCaptureHandlesResizingChineseIMEInputAndSequentialNaming() throws {
+        let box = CGRect(x: 100, y: 100, width: 200, height: 100)
+        XCTAssertEqual(SlideCaptureGeometry.hitTestHandle(pointInView: CGPoint(x: 100, y: 100), boxInView: box, resizable: true), .topLeft)
+        XCTAssertEqual(SlideCaptureGeometry.hitTestHandle(pointInView: CGPoint(x: 300, y: 200), boxInView: box, resizable: true), .bottomRight)
+        XCTAssertEqual(SlideCaptureGeometry.hitTestHandle(pointInView: CGPoint(x: 200, y: 100), boxInView: box, resizable: true), .top)
+        XCTAssertEqual(SlideCaptureGeometry.hitTestHandle(pointInView: CGPoint(x: 200, y: 150), boxInView: box, resizable: true), .inside)
+        XCTAssertNil(SlideCaptureGeometry.hitTestHandle(pointInView: CGPoint(x: 20, y: 20), boxInView: box, resizable: true))
+        // Non-resizable fixed box returns .inside even on corners
+        XCTAssertEqual(SlideCaptureGeometry.hitTestHandle(pointInView: CGPoint(x: 100, y: 100), boxInView: box, resizable: false), .inside)
+
+        // Aspect-locked corner resize preserves 2:1 ratio
+        let resized = SlideCaptureGeometry.resizedRect(
+            initialRect: box,
+            handle: .bottomRight,
+            currentPoint: CGPoint(x: 400, y: 210),
+            lockAspect: true,
+            minEdge: 10
+        )
+        XCTAssertEqual(resized.width / resized.height, 2.0, accuracy: 1e-5)
+        XCTAssertEqual(resized.minX, 100.0, accuracy: 1e-5)
+        XCTAssertEqual(resized.minY, 100.0, accuracy: 1e-5)
+
+        // Full-width Chinese IME dimension input parsing & mm -> µm conversion
+        XCTAssertEqual(SlideCaptureGeometry.parseDimensionInput("１０２４px", unit: .pixels), 1024)
+        XCTAssertEqual(SlideCaptureGeometry.parseDimensionInput("500像素", unit: .pixels), 500)
+        XCTAssertEqual(SlideCaptureGeometry.parseDimensionInput("10", unit: .pixels), 32)
+        XCTAssertEqual(SlideCaptureGeometry.parseDimensionInput("99999", unit: .pixels), 8192)
+        XCTAssertEqual(SlideCaptureGeometry.parseDimensionInput("２５０。５µm", unit: .microns) ?? 0, 250.5, accuracy: 1e-5)
+        XCTAssertEqual(SlideCaptureGeometry.parseDimensionInput("0.5mm", unit: .microns) ?? 0, 500.0, accuracy: 1e-5)
+        XCTAssertNil(SlideCaptureGeometry.parseDimensionInput("abc", unit: .pixels))
+
+        // Sequential non-overwriting file naming & stem sanitization
+        let outDir = tempDir.appendingPathComponent("ConsistentCaptures", isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        let url1 = SlideCaptureGeometry.nextSequentialFileURL(
+            in: outDir,
+            stem: "HER2/Case:01",
+            descriptor: "1024x1024px",
+            fileExtension: "png"
+        )
+        XCTAssertEqual(url1.lastPathComponent, "HER2_Case_01_1024x1024px_001.png")
+        try Data([1, 2, 3]).write(to: url1)
+
+        let url2 = SlideCaptureGeometry.nextSequentialFileURL(
+            in: outDir,
+            stem: "HER2/Case:01",
+            descriptor: "1024x1024px",
+            fileExtension: "png"
+        )
+        XCTAssertEqual(url2.lastPathComponent, "HER2_Case_01_1024x1024px_002.png")
+        try Data([4, 5, 6]).write(to: outDir.appendingPathComponent("HER2_Case_01_1024x1024px_007.png"))
+
+        let urlNext = SlideCaptureGeometry.nextSequentialFileURL(
+            in: outDir,
+            stem: "HER2/Case:01",
+            descriptor: "1024x1024px",
+            fileExtension: "png"
+        )
+        XCTAssertEqual(urlNext.lastPathComponent, "HER2_Case_01_1024x1024px_008.png")
+    }
+
+    func testCroppedRegionRenderEncodingAndSmallCropScaleBarSafety() async throws {
+        let slideURL = try createSyntheticSVS(named: "Crop_Capture_Test.svs")
+        let reader = try OpenLoupeLoader.open(url: slideURL)
+        let settings = ChannelDisplaySetting.defaultSettings(for: reader.metadata.channels)
+
+        // Render an exact cropped region (160 x 120 px) with scale bar enabled (small-crop overflow guard)
+        let cg = try await SlideCompositor.renderRegion(
+            reader: reader,
+            rectInLevel0: CGRect(x: 64, y: 64, width: 160, height: 120),
+            outputSize: CGSize(width: 160, height: 120),
+            channelSettings: settings,
+            includeScaleBar: true
+        )
+        let image = try XCTUnwrap(cg)
+        XCTAssertEqual(image.width, 160)
+        XCTAssertEqual(image.height, 120)
+
+        // Verify lossless PNG and TIFF in-memory encoding (used by Clipboard copy)
+        let pngData = try SlideCompositor.encodeImageData(image, asTIFF: false)
+        let tiffData = try SlideCompositor.encodeImageData(image, asTIFF: true)
+        XCTAssertEqual(Array(pngData.prefix(8)), [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        XCTAssertGreaterThan(tiffData.count, 100)
+
+        let pngSource = try XCTUnwrap(CGImageSourceCreateWithData(pngData as CFData, nil))
+        let decodedPNG = try XCTUnwrap(CGImageSourceCreateImageAtIndex(pngSource, 0, nil))
+        XCTAssertEqual(decodedPNG.width, 160)
+        XCTAssertEqual(decodedPNG.height, 120)
+    }
 }
 
 // MARK: - Minimal Test-Only Classic TIFF & BigTIFF Builders

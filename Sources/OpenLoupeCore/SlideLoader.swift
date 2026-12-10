@@ -654,7 +654,7 @@ public enum SlideCompositor {
         let outH = max(1, Int(outputSize.height.rounded()))
         guard rectInLevel0.width > 0, rectInLevel0.height > 0 else { return nil }
 
-        let reqDownsample = Double(rectInLevel0.width) / Double(outW)
+        let reqDownsample = min(Double(rectInLevel0.width) / Double(outW), Double(rectInLevel0.height) / Double(outH))
         let level = forceLevel ?? reader.bestLevel(forDownsample: reqDownsample)
 
         // Transform Level-0 rect into `level` pixel coordinates
@@ -780,6 +780,20 @@ public enum SlideCompositor {
             }
         }
         return cgImage
+    }
+
+    /// Encodes a `CGImage` losslessly into in-memory PNG or TIFF `Data` (e.g. for clipboard copy).
+    public static func encodeImageData(_ image: CGImage, asTIFF: Bool = false) throws -> Data {
+        let typeID: CFString = asTIFF ? (UTType.tiff.identifier as CFString) : (UTType.png.identifier as CFString)
+        let mutableData = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(mutableData as CFMutableData, typeID, 1, nil) else {
+            throw SlideError.ioFailure("Cannot create in-memory image encoder")
+        }
+        CGImageDestinationAddImage(dest, image, nil)
+        guard CGImageDestinationFinalize(dest) else {
+            throw SlideError.ioFailure("Failed to encode lossless image data")
+        }
+        return mutableData as Data
     }
 
     /// Writes a `CGImage` losslessly to PNG or TIFF at `destinationURL`.
@@ -1027,12 +1041,19 @@ public enum SlideCompositor {
 
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
 
-        let targetBarPx = max(60.0, Double(w) * 0.14)
+        let minEdge = Double(min(w, h))
+        let targetBarPx: Double
+        if w < 320 {
+            targetBarPx = min(max(24.0, Double(w) * 0.36), max(24.0, Double(w) * 0.18))
+        } else {
+            targetBarPx = max(60.0, Double(w) * 0.14)
+        }
         let bar = niceScaleBar(micronsPerPixel: micronsPerPixel, targetPixels: targetBarPx)
         let fgGray: CGFloat = darkBackground ? 1.0 : 0.08
         let fgColor = CGColor(red: fgGray, green: fgGray, blue: fgGray, alpha: 1.0)
 
-        let fontSize = CGFloat(max(12.0, min(56.0, Double(min(w, h)) * 0.022)))
+        let minFont = minEdge < 320 ? max(9.0, minEdge * 0.045) : 12.0
+        let fontSize = CGFloat(max(minFont, min(56.0, minEdge * 0.022)))
         let ctFont: CTFont = CTFontCreateUIFontForLanguage(.emphasizedSystem, fontSize, nil)
             ?? CTFontCreateWithName("HelveticaNeue-Bold" as CFString, fontSize, nil)
         let attrs: [CFString: Any] = [
@@ -1047,15 +1068,18 @@ public enum SlideCompositor {
         let textW = Double(CTLineGetTypographicBounds(ctLine, &ascent, &descent, &leading))
         let textH = Double(ascent + descent)
 
-        let pad = max(16.0, Double(min(w, h)) * 0.025)
-        let barHeight = max(4.0, Double(min(w, h)) * 0.008)
-        let padX = max(12.0, Double(fontSize) * 0.7)
-        let padY = max(8.0, Double(fontSize) * 0.5)
-        let gap = max(5.0, Double(fontSize) * 0.3)
+        let pad = minEdge < 320 ? max(6.0, minEdge * 0.03) : max(16.0, minEdge * 0.025)
+        let barHeight = minEdge < 320 ? max(2.5, minEdge * 0.012) : max(4.0, minEdge * 0.008)
+        let padX = minEdge < 320 ? max(6.0, Double(fontSize) * 0.55) : max(12.0, Double(fontSize) * 0.7)
+        let padY = minEdge < 320 ? max(4.0, Double(fontSize) * 0.35) : max(8.0, Double(fontSize) * 0.5)
+        let gap = minEdge < 320 ? max(3.0, Double(fontSize) * 0.25) : max(5.0, Double(fontSize) * 0.3)
 
         let contentW = max(bar.pixels, textW)
         let pillW = contentW + padX * 2.0
         let pillH = barHeight + gap + textH + padY * 2.0
+        guard pillW + pad * 2.0 <= Double(w), pillH + pad * 2.0 <= Double(h) else {
+            return image
+        }
 
         // Semi-transparent pill background for guaranteed contrast (bottom-left CGContext origin)
         let bgAlpha: CGFloat = darkBackground ? 0.65 : 0.78

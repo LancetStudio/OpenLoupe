@@ -58,6 +58,7 @@ public final class SlideDocumentController {
     public var showHUD = true
     public var showExportSheet = false
     public var inspectorTab: InspectorTab = .channels
+    public let capture = SlideCaptureController()
 
     public private(set) var recentSlides: [RecentSlideEntry] = []
     /// Incremented whenever the active slide changes so Metal view discards old GPU textures.
@@ -80,6 +81,7 @@ public final class SlideDocumentController {
     private static let customChannelNamesDefaultsKey = "OpenLoupe.CustomChannelNames.v1"
 
     public init() {
+        capture.attach(to: self)
         loadRecentSlides()
     }
 
@@ -93,6 +95,7 @@ public final class SlideDocumentController {
         if pendingAutoFit && metadata != nil {
             pendingAutoFit = false
             fitToWindow()
+            capture.handleSlideViewportAutoFitted()
         }
     }
 
@@ -171,9 +174,11 @@ public final class SlideDocumentController {
                 self.showInspector = nextShowInspector
                 self.isLoading = false
                 self.pendingAutoFit = true
+                self.capture.handleSlideOpened()
 
                 if self.canvasPointSize.width > 10 && self.canvasPointSize.height > 10 {
                     self.fitToWindow()
+                    self.capture.handleSlideViewportAutoFitted()
                     if !inspectorWillResizeCanvas {
                         self.pendingAutoFit = false
                     }
@@ -232,6 +237,7 @@ public final class SlideDocumentController {
         isComputingAutoContrast = false
         pendingAutoFit = false
         showExportSheet = false
+        capture.handleSlideClosed()
         canvasPointSize = .zero
         reader = nil
         metadata = nil

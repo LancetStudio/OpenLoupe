@@ -75,9 +75,14 @@ struct ContentView: View {
                 SlideMetalCanvasView(controller: controller)
                     .ignoresSafeArea(.container, edges: .bottom)
 
+                CaptureCanvasOverlayView(controller: controller)
+                    .ignoresSafeArea(.container, edges: .bottom)
+
                 if controller.showHUD {
                     ViewerHUDOverlay(controller: controller)
                 }
+
+                CaptureFloatingControlsLayer(controller: controller)
             }
 
             if controller.showInspector {
@@ -256,6 +261,16 @@ struct ContentView: View {
                 }
                 .help("Toggle Minimap Navigator (M)")
 
+                ToolbarQuickCaptureButton(capture: controller.capture)
+
+                Button {
+                    controller.capture.toggleOverlay()
+                } label: {
+                    Label("Region Capture", systemImage: "viewfinder")
+                        .foregroundStyle(controller.capture.isOverlayActive ? OpenLoupeDesign.primaryTint : Color.primary)
+                }
+                .help("Region & Fixed-Size Capture (⇧⌘E / C)")
+
                 Button {
                     controller.showExportSheet = true
                 } label: {
@@ -294,6 +309,22 @@ struct ContentView: View {
             }
         }
         return true
+    }
+}
+
+// MARK: - Isolated Toolbar Quick Capture Button (Avoids Tracking Selection Drag in ContentView)
+
+private struct ToolbarQuickCaptureButton: View {
+    var capture: SlideCaptureController
+
+    var body: some View {
+        Button {
+            capture.captureNow()
+        } label: {
+            Label("Screenshot", systemImage: "camera")
+        }
+        .disabled(!capture.canCaptureCurrentSelection)
+        .help(capture.isOverlayActive ? "Capture Active Selection (⌘S)" : "Capture Current View (⌘S)")
     }
 }
 

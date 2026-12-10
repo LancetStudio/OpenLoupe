@@ -89,6 +89,37 @@ private struct SlideMenuCommands: Commands {
 
             Divider()
 
+            Button("Capture Screenshot") {
+                controller?.capture.captureNow()
+            }
+            .keyboardShortcut("s", modifiers: [.command])
+            .disabled(controller?.metadata == nil || !(controller?.capture.canCaptureCurrentSelection ?? false))
+
+            Button("Save Screenshot As…") {
+                controller?.capture.captureSaveAs()
+            }
+            .keyboardShortcut("s", modifiers: [.command, .shift])
+            .disabled(controller?.metadata == nil || !(controller?.capture.canCaptureCurrentSelection ?? false))
+
+            Button("Copy Screenshot") {
+                controller?.capture.captureToClipboard()
+            }
+            .keyboardShortcut("c", modifiers: [.command, .shift])
+            .disabled(controller?.metadata == nil || !(controller?.capture.canCaptureCurrentSelection ?? false))
+
+            Button((controller?.capture.isOverlayActive ?? false) ? "Close Region Capture" : "Region & Fixed-Size Capture") {
+                controller?.capture.toggleOverlay()
+            }
+            .keyboardShortcut("e", modifiers: [.command, .shift])
+            .disabled(controller?.metadata == nil)
+
+            Button("Choose Screenshot Folder…") {
+                _ = controller?.capture.chooseSaveFolder()
+            }
+            .disabled(controller == nil)
+
+            Divider()
+
             Button("Export Snapshot…") {
                 controller?.showExportSheet = true
             }

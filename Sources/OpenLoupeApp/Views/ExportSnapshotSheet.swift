@@ -10,8 +10,15 @@ struct ExportSnapshotSheet: View {
     @State private var scaleMultiplier: Double = 2.0
     @State private var exportFormat: ExportFormat = .png
     @State private var includeScaleBar: Bool = true
+    @State private var exportScope: ExportScope = .viewport
     @State private var isExporting = false
     @State private var exportError: String?
+
+    enum ExportScope: String, CaseIterable, Identifiable {
+        case viewport
+        case selectedRegion
+        var id: String { rawValue }
+    }
 
     enum ExportFormat: String, CaseIterable, Identifiable {
         case png = "PNG (Lossless)"
@@ -19,23 +26,54 @@ struct ExportSnapshotSheet: View {
         var id: String { rawValue }
     }
 
+    private var activeRegionSpec: CaptureTargetSpec? {
+        guard controller.capture.isOverlayActive, controller.capture.mode != .viewport else { return nil }
+        return controller.capture.resolvedTargetSpec(forceViewport: false)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: OpenLoupeDesign.sectionSpacing) {
-            Text("Export Current View")
+            Text(exportScope == .selectedRegion && activeRegionSpec != nil ? "Export Selected Region" : "Export Current View")
                 .font(OpenLoupeDesign.workspaceTitleFont)
 
             VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Resolution")
-                        .font(OpenLoupeDesign.rowDetailFont)
-                        .foregroundStyle(.secondary)
-                    Picker("Resolution", selection: $scaleMultiplier) {
-                        Text(String(format: NSLocalizedString("1× Viewport (%@)", comment: ""), outputPixelSize(1.0))).tag(1.0)
-                        Text(String(format: NSLocalizedString("2× High-DPI (%@)", comment: ""), outputPixelSize(2.0))).tag(2.0)
-                        Text(String(format: NSLocalizedString("4× Publication (%@)", comment: ""), outputPixelSize(4.0))).tag(4.0)
+                if activeRegionSpec != nil {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Capture Scope")
+                            .font(OpenLoupeDesign.rowDetailFont)
+                            .foregroundStyle(.secondary)
+                        CapsuleSegmentedControl(
+                            options: [
+                                (.viewport, "Current View"),
+                                (.selectedRegion, "Selected Region")
+                            ],
+                            selection: $exportScope
+                        )
                     }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
+                }
+
+                if exportScope == .selectedRegion, let spec = activeRegionSpec {
+                    HStack {
+                        Text("Output Dimensions")
+                            .font(OpenLoupeDesign.rowDetailFont)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text("\(spec.outputWidth) × \(spec.outputHeight) px")
+                            .font(OpenLoupeDesign.rowDetailFont.monospacedDigit().weight(.medium))
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Resolution")
+                            .font(OpenLoupeDesign.rowDetailFont)
+                            .foregroundStyle(.secondary)
+                        Picker("Resolution", selection: $scaleMultiplier) {
+                            Text(String(format: NSLocalizedString("1× Viewport (%@)", comment: ""), outputPixelSize(1.0))).tag(1.0)
+                            Text(String(format: NSLocalizedString("2× High-DPI (%@)", comment: ""), outputPixelSize(2.0))).tag(2.0)
+                            Text(String(format: NSLocalizedString("4× Publication (%@)", comment: ""), outputPixelSize(4.0))).tag(4.0)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                    }
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
@@ -88,23 +126,17 @@ struct ExportSnapshotSheet: View {
         .padding(OpenLoupeDesign.sheetContentInset)
         .frame(width: 440)
         .background(.background)
+        .onAppear {
+            exportScope = activeRegionSpec != nil ? .selectedRegion : .viewport
+        }
     }
 
     private func resolvedPixelDimensions(for factor: Double) -> (width: Int, height: Int) {
-        let baseSize = controller.canvasPointSize.width > 10 && controller.canvasPointSize.height > 10
-            ? controller.canvasPointSize
-            : CGSize(width: 1200, height: 800)
-        let backing = max(1.0, controller.backingScaleFactor)
-        let maxEdge = 8192.0
-        var outW = max(1.0, Double(baseSize.width) * backing * factor)
-        var outH = max(1.0, Double(baseSize.height) * backing * factor)
-        let largest = max(outW, outH)
-        if largest > maxEdge {
-            let ratio = maxEdge / largest
-            outW *= ratio
-            outH *= ratio
-        }
-        return (max(1, Int(outW.rounded())), max(1, Int(outH.rounded())))
+        SlideCaptureGeometry.viewportOutputDimensions(
+            canvasPointSize: controller.canvasPointSize,
+            backingScaleFactor: controller.backingScaleFactor,
+            scaleMultiplier: factor
+        )
     }
 
     private func outputPixelSize(_ factor: Double) -> String {
@@ -115,21 +147,33 @@ struct ExportSnapshotSheet: View {
     private func performExport() {
         guard let reader = controller.reader, let meta = controller.metadata else { return }
 
+        let rectL0: CGRect
+        let finalSize: CGSize
+        let suffix: String
+        if exportScope == .selectedRegion, let spec = activeRegionSpec {
+            rectL0 = spec.level0Rect
+            finalSize = CGSize(width: spec.outputWidth, height: spec.outputHeight)
+            suffix = spec.descriptor
+        } else {
+            let effectiveCanvas = controller.canvasPointSize.width > 10 && controller.canvasPointSize.height > 10
+                ? controller.canvasPointSize
+                : CGSize(width: 1200, height: 800)
+            rectL0 = controller.viewport.visibleLevel0Rect(viewSize: effectiveCanvas)
+            let dims = resolvedPixelDimensions(for: scaleMultiplier)
+            finalSize = CGSize(width: dims.width, height: dims.height)
+            suffix = "snapshot"
+        }
+
         let panel = NSSavePanel()
         panel.allowedContentTypes = [exportFormat == .tiff ? .tiff : .png]
         let ext = exportFormat == .tiff ? "tiff" : "png"
-        panel.nameFieldStringValue = "\(meta.title)_snapshot.\(ext)"
+        let safeStem = SlideCaptureGeometry.sanitizeFilenameStem(meta.title)
+        panel.nameFieldStringValue = "\(safeStem)_\(suffix).\(ext)"
         guard panel.runModal() == .OK, let destURL = panel.url else { return }
 
-        let effectiveCanvas = controller.canvasPointSize.width > 10 && controller.canvasPointSize.height > 10
-            ? controller.canvasPointSize
-            : CGSize(width: 1200, height: 800)
-        let rectL0 = controller.viewport.visibleLevel0Rect(viewSize: effectiveCanvas)
-        let dims = resolvedPixelDimensions(for: scaleMultiplier)
-        let finalSize = CGSize(width: dims.width, height: dims.height)
         let settings = controller.channelSettings
         let asTIFF = (exportFormat == .tiff)
-        let drawBar = includeScaleBar
+        let drawBar = includeScaleBar && (meta.micronsPerPixelX ?? 0) > 0
 
         isExporting = true
         exportError = nil

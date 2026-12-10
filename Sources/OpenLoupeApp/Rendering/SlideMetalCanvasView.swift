@@ -119,8 +119,15 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
     private var hadThrottledTiles = false
     private var lastSyncedSlideGeneration: UInt64 = 0
 
-    private var lastDragLocation: NSPoint?
-    private var isDragging = false
+    private enum DragInteraction {
+        case panSlide(lastViewPoint: NSPoint)
+        case drawFreeRegion(startLevel0: CGPoint)
+        case moveCaptureBox(lastTopLeftPoint: CGPoint)
+        case resizeFreeRegion(handle: CaptureHandle, initialLevel0Rect: CGRect)
+    }
+
+    private var dragInteraction: DragInteraction?
+    private var pointerTrackingArea: NSTrackingArea?
 
     init(frame frameRect: CGRect, device: MTLDevice?, controller: SlideDocumentController) {
         self.controller = controller
@@ -229,6 +236,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
     }
 
     private func clearGPUCache() {
+        dragInteraction = nil
         for entry in activeTasks.values { entry.task.cancel() }
         activeTasks.removeAll()
         inFlightKeys.removeAll()
@@ -265,7 +273,109 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         }
     }
 
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = pointerTrackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        pointerTrackingArea = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        updateHoverCursor(for: event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if dragInteraction == nil {
+            NSCursor.arrow.set()
+        }
+    }
+
+    private func updateHoverCursor(for event: NSEvent) {
+        guard dragInteraction == nil else { return }
+        guard window?.contentView?.hitTest(event.locationInWindow) === self else {
+            return
+        }
+        guard controller.metadata != nil,
+              controller.capture.isOverlayActive,
+              controller.capture.mode != .viewport else {
+            NSCursor.arrow.set()
+            return
+        }
+
+        let pt = convert(event.locationInWindow, from: nil)
+        let topLeftPt = CGPoint(x: pt.x, y: bounds.height - pt.y)
+
+        if let boxRect = controller.capture.activeSelectionViewRect {
+            let resizable = (controller.capture.mode == .freeRegion)
+            if let handle = SlideCaptureGeometry.hitTestHandle(pointInView: topLeftPt, boxInView: boxRect, resizable: resizable) {
+                switch handle {
+                case .inside:
+                    NSCursor.openHand.set()
+                case .left, .right:
+                    NSCursor.resizeLeftRight.set()
+                case .top, .bottom:
+                    NSCursor.resizeUpDown.set()
+                case .topLeft, .topRight, .bottomLeft, .bottomRight:
+                    NSCursor.crosshair.set()
+                }
+            } else if controller.capture.mode == .freeRegion && event.modifierFlags.contains(.option) {
+                NSCursor.crosshair.set()
+            } else {
+                NSCursor.arrow.set()
+            }
+        } else if controller.capture.mode == .freeRegion {
+            NSCursor.crosshair.set()
+        } else {
+            NSCursor.arrow.set()
+        }
+    }
+
     override func keyDown(with event: NSEvent) {
+        if controller.metadata != nil && controller.capture.isOverlayActive {
+            switch event.keyCode {
+            case 53: // Escape
+                controller.capture.closeOverlay()
+                NSCursor.arrow.set()
+                return
+            case 36, 76: // Return / Enter
+                if controller.capture.canCaptureCurrentSelection {
+                    controller.capture.captureNow()
+                    return
+                }
+            case 51, 117: // Delete / Forward Delete — clear freehand region for redraw
+                if controller.capture.mode == .freeRegion, controller.capture.freeRegionRectL0 != nil {
+                    controller.capture.clearFreeRegion()
+                    NSCursor.crosshair.set()
+                    return
+                }
+            case 123, 124, 125, 126: // Left, Right, Down, Up arrows
+                if controller.capture.hasActiveBoxOnCanvas {
+                    let baseStep = event.modifierFlags.contains(.shift) ? 10.0 : 1.0
+                    let stepPoints = (controller.capture.mode == .fixedSize && controller.capture.effectiveFixedUnit == .pixels)
+                        ? (baseStep / max(1.0, controller.backingScaleFactor))
+                        : baseStep
+                    switch event.keyCode {
+                    case 123: controller.capture.moveActiveBoxByViewDelta(dxPoints: -stepPoints, dyPoints: 0)
+                    case 124: controller.capture.moveActiveBoxByViewDelta(dxPoints: stepPoints, dyPoints: 0)
+                    case 125: controller.capture.moveActiveBoxByViewDelta(dxPoints: 0, dyPoints: stepPoints)
+                    case 126: controller.capture.moveActiveBoxByViewDelta(dxPoints: 0, dyPoints: -stepPoints)
+                    default: break
+                    }
+                    return
+                }
+            default:
+                break
+            }
+        }
+
         let disallowedModifiers: NSEvent.ModifierFlags = [.command, .control, .option]
         if controller.metadata != nil,
            event.modifierFlags.intersection(disallowedModifiers).isEmpty,
@@ -277,6 +387,9 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
             case "h":
                 controller.showHUD.toggle()
                 return
+            case "c":
+                controller.capture.toggleOverlay()
+                return
             default:
                 break
             }
@@ -286,35 +399,132 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
+        let pt = convert(event.locationInWindow, from: nil)
+        let topLeftPt = CGPoint(x: pt.x, y: bounds.height - pt.y)
+
+        if controller.metadata != nil,
+           controller.capture.isOverlayActive,
+           controller.capture.mode != .viewport {
+            let visL0 = controller.viewport.visibleLevel0Rect(viewSize: bounds.size)
+
+            if let boxRect = controller.capture.activeSelectionViewRect {
+                let resizable = (controller.capture.mode == .freeRegion)
+                if let handle = SlideCaptureGeometry.hitTestHandle(pointInView: topLeftPt, boxInView: boxRect, resizable: resizable) {
+                    if handle == .inside {
+                        dragInteraction = .moveCaptureBox(lastTopLeftPoint: topLeftPt)
+                        controller.capture.isDraggingSelection = true
+                        NSCursor.closedHand.set()
+                        return
+                    } else if resizable, let initialL0 = controller.capture.freeRegionRectL0 {
+                        dragInteraction = .resizeFreeRegion(handle: handle, initialLevel0Rect: initialL0)
+                        controller.capture.isDraggingSelection = true
+                        return
+                    }
+                } else if controller.capture.mode == .freeRegion && event.modifierFlags.contains(.option) {
+                    let startL0 = SlideCaptureGeometry.viewPointToLevel0(
+                        topLeftPt,
+                        visibleLevel0Rect: visL0,
+                        viewportScale: controller.viewport.scale
+                    )
+                    controller.capture.freeRegionRectL0 = CGRect(origin: startL0, size: .zero)
+                    controller.capture.isDraggingSelection = true
+                    dragInteraction = .drawFreeRegion(startLevel0: startL0)
+                    NSCursor.crosshair.set()
+                    return
+                }
+            } else if controller.capture.mode == .freeRegion {
+                let startL0 = SlideCaptureGeometry.viewPointToLevel0(
+                    topLeftPt,
+                    visibleLevel0Rect: visL0,
+                    viewportScale: controller.viewport.scale
+                )
+                controller.capture.freeRegionRectL0 = CGRect(origin: startL0, size: .zero)
+                controller.capture.isDraggingSelection = true
+                dragInteraction = .drawFreeRegion(startLevel0: startL0)
+                NSCursor.crosshair.set()
+                return
+            }
+        }
+
         if event.clickCount == 2 {
-            let pt = convert(event.locationInWindow, from: nil)
-            let topLeftPt = CGPoint(x: pt.x, y: bounds.height - pt.y)
             let factor = event.modifierFlags.contains(.shift) ? 0.5 : 2.0
             controller.zoom(by: factor, anchorInView: topLeftPt)
             needsDisplay = true
             return
         }
-        lastDragLocation = convert(event.locationInWindow, from: nil)
-        isDragging = true
-        NSCursor.closedHand.push()
+        dragInteraction = .panSlide(lastViewPoint: pt)
+        NSCursor.closedHand.set()
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard isDragging, let prev = lastDragLocation else { return }
+        guard let interaction = dragInteraction else { return }
         let cur = convert(event.locationInWindow, from: nil)
-        let dx = cur.x - prev.x
-        let dy = -(cur.y - prev.y) // NSView y grows upward; slide y grows downward
-        lastDragLocation = cur
-        controller.pan(deltaViewPoints: CGSize(width: dx, height: dy))
-        needsDisplay = true
+        let topLeftPt = CGPoint(x: cur.x, y: bounds.height - cur.y)
+
+        switch interaction {
+        case .panSlide(let prev):
+            let dx = cur.x - prev.x
+            let dy = -(cur.y - prev.y) // NSView y grows upward; slide y grows downward
+            dragInteraction = .panSlide(lastViewPoint: cur)
+            controller.pan(deltaViewPoints: CGSize(width: dx, height: dy))
+            needsDisplay = true
+
+        case .drawFreeRegion(let startL0):
+            let visL0 = controller.viewport.visibleLevel0Rect(viewSize: bounds.size)
+            let curL0 = SlideCaptureGeometry.viewPointToLevel0(
+                topLeftPt,
+                visibleLevel0Rect: visL0,
+                viewportScale: controller.viewport.scale
+            )
+            var dx = curL0.x - startL0.x
+            var dy = curL0.y - startL0.y
+            if event.modifierFlags.contains(.shift) {
+                let side = max(abs(dx), abs(dy))
+                dx = dx >= 0 ? side : -side
+                dy = dy >= 0 ? side : -side
+            }
+            controller.capture.freeRegionRectL0 = CGRect(
+                x: min(startL0.x, startL0.x + dx),
+                y: min(startL0.y, startL0.y + dy),
+                width: abs(dx),
+                height: abs(dy)
+            )
+
+        case .moveCaptureBox(let prevTopLeft):
+            let dx = Double(topLeftPt.x - prevTopLeft.x)
+            let dy = Double(topLeftPt.y - prevTopLeft.y)
+            dragInteraction = .moveCaptureBox(lastTopLeftPoint: topLeftPt)
+            controller.capture.moveActiveBoxByViewDelta(dxPoints: dx, dyPoints: dy)
+
+        case .resizeFreeRegion(let handle, let initialL0):
+            let visL0 = controller.viewport.visibleLevel0Rect(viewSize: bounds.size)
+            let curL0 = SlideCaptureGeometry.viewPointToLevel0(
+                topLeftPt,
+                visibleLevel0Rect: visL0,
+                viewportScale: controller.viewport.scale
+            )
+            let minEdgeL0 = 12.0 / max(controller.viewport.scale, 1e-6)
+            let lockAspect = event.modifierFlags.contains(.shift)
+            controller.capture.freeRegionRectL0 = SlideCaptureGeometry.resizedRect(
+                initialRect: initialL0,
+                handle: handle,
+                currentPoint: curL0,
+                lockAspect: lockAspect,
+                minEdge: minEdgeL0
+            )
+        }
     }
 
     override func mouseUp(with event: NSEvent) {
-        if isDragging {
-            isDragging = false
-            lastDragLocation = nil
-            NSCursor.pop()
+        if case .drawFreeRegion = dragInteraction {
+            if let viewRect = controller.capture.activeSelectionViewRect,
+               (viewRect.width < 6 || viewRect.height < 6) {
+                controller.capture.clearFreeRegion()
+            }
         }
+        dragInteraction = nil
+        controller.capture.isDraggingSelection = false
+        updateHoverCursor(for: event)
     }
 
     override func scrollWheel(with event: NSEvent) {
