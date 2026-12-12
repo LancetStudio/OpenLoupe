@@ -249,9 +249,23 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         gpuTextureBytes = 0
     }
 
-    // MARK: - Layout & Mouse / Trackpad / Keyboard Gestures
+    // MARK: - Layout, Accessibility & Mouse / Trackpad / Keyboard Gestures
 
     override var acceptsFirstResponder: Bool { true }
+
+    override func isAccessibilityElement() -> Bool {
+        controller.metadata != nil
+    }
+
+    override func accessibilityRole() -> NSAccessibility.Role? {
+        .image
+    }
+
+    override func accessibilityLabel() -> String? {
+        guard let meta = controller.metadata else { return nil }
+        let mag = SlideMagnification.formatMagnification(controller.currentDisplayMagnification)
+        return AppLanguageStore.shared.format("%@ slide canvas, %@", meta.title, mag)
+    }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -373,6 +387,30 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                     }
                     return
                 }
+            default:
+                break
+            }
+        }
+
+        if controller.metadata != nil && !controller.capture.hasActiveBoxOnCanvas {
+            let step: CGFloat = event.modifierFlags.contains(.shift) ? 160.0 : 48.0
+            switch event.keyCode {
+            case 123: // Left arrow: pan view left (content moves right)
+                controller.pan(deltaViewPoints: CGSize(width: step, height: 0))
+                needsDisplay = true
+                return
+            case 124: // Right arrow: pan view right (content moves left)
+                controller.pan(deltaViewPoints: CGSize(width: -step, height: 0))
+                needsDisplay = true
+                return
+            case 125: // Down arrow: pan view down (content moves up)
+                controller.pan(deltaViewPoints: CGSize(width: 0, height: -step))
+                needsDisplay = true
+                return
+            case 126: // Up arrow: pan view up (content moves down)
+                controller.pan(deltaViewPoints: CGSize(width: 0, height: step))
+                needsDisplay = true
+                return
             default:
                 break
             }

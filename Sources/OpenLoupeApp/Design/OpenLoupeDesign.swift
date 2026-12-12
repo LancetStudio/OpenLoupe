@@ -1,29 +1,30 @@
 import SwiftUI
 
-/// Unified macOS design tokens for OpenLoupe's borderless card & Liquid Glass aesthetic.
+/// Unified macOS design tokens for OpenLoupe's native desktop chrome & Liquid Glass surfaces.
 enum OpenLoupeDesign {
     static let workspaceTitleFont: Font = .title2.weight(.bold)
     static let sectionTitleFont: Font = .headline
     static let rowTitleFont: Font = .body
     static let rowDetailFont: Font = .footnote
 
-    static let workspaceCardCornerRadius: CGFloat = 20
-    static let rowHighlightCornerRadius: CGFloat = 12
-    static let floatingCardCornerRadius: CGFloat = 20
-    static let sectionSpacing: CGFloat = 16
-    static let pageContentInset: CGFloat = 16
-    static let cardPadding: CGFloat = 16
-    static let sheetContentInset: CGFloat = 24
-    static let formMaxWidth: CGFloat = 680
+    static let workspaceCardCornerRadius: CGFloat = 14
+    static let rowHighlightCornerRadius: CGFloat = 10
+    static let floatingCardCornerRadius: CGFloat = 18
+    static let sectionSpacing: CGFloat = 14
+    static let pageContentInset: CGFloat = 14
+    static let cardPadding: CGFloat = 14
+    static let sheetContentInset: CGFloat = 22
+    static let formMaxWidth: CGFloat = 660
 
     static let primaryTint: Color = .accentColor
     static let enabledSwitchTint: Color = .green
 }
 
-// MARK: - Borderless Content Section Card
+// MARK: - Content Section Card (Contrast-Aware)
 
 struct WorkspaceSectionCardModifier: ViewModifier {
     let padding: CGFloat
+    @Environment(\.colorSchemeContrast) private var contrast
 
     private var shape: RoundedRectangle {
         RoundedRectangle(
@@ -39,7 +40,142 @@ struct WorkspaceSectionCardModifier: ViewModifier {
         .padding(padding)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.background.secondary, in: shape)
+        .overlay(
+            shape.strokeBorder(
+                Color.primary.opacity(contrast == .increased ? 0.30 : 0.08),
+                lineWidth: contrast == .increased ? 1.0 : 0.5
+            )
+        )
         .clipShape(shape)
+    }
+}
+
+// MARK: - Floating Liquid Glass Surfaces (Accessibility-Aware)
+
+private struct FloatingGlassCapsuleModifier: ViewModifier {
+    let interactive: Bool
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        if reduceTransparency {
+            content
+                .background(.windowBackground, in: Capsule())
+                .overlay(
+                    Capsule().strokeBorder(
+                        Color.primary.opacity(contrast == .increased ? 0.45 : 0.22),
+                        lineWidth: contrast == .increased ? 1.25 : 0.75
+                    )
+                )
+                .shadow(color: .black.opacity(0.16), radius: 8, y: 2)
+        } else {
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *) {
+                content
+                    .glassEffect(interactive ? .regular.interactive() : .regular, in: Capsule())
+                    .overlay(
+                        Capsule().strokeBorder(
+                            Color.primary.opacity(contrast == .increased ? 0.38 : 0.0),
+                            lineWidth: contrast == .increased ? 1.0 : 0.0
+                        )
+                    )
+            } else {
+                fallbackGlass(content)
+            }
+            #else
+            fallbackGlass(content)
+            #endif
+        }
+    }
+
+    private func fallbackGlass(_ content: Content) -> some View {
+        content
+            .background(.regularMaterial, in: Capsule())
+            .overlay(
+                Capsule().strokeBorder(
+                    Color.primary.opacity(contrast == .increased ? 0.38 : 0.12),
+                    lineWidth: contrast == .increased ? 1.0 : 0.5
+                )
+            )
+            .shadow(color: .black.opacity(0.14), radius: 10, y: 3)
+    }
+}
+
+private struct FloatingGlassCardModifier: ViewModifier {
+    let cornerRadius: CGFloat
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    private var shape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+    }
+
+    func body(content: Content) -> some View {
+        if reduceTransparency {
+            content
+                .background(.windowBackground, in: shape)
+                .overlay(
+                    shape.strokeBorder(
+                        Color.primary.opacity(contrast == .increased ? 0.45 : 0.22),
+                        lineWidth: contrast == .increased ? 1.25 : 0.75
+                    )
+                )
+                .shadow(color: .black.opacity(0.16), radius: 8, y: 2)
+        } else {
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *) {
+                content
+                    .glassEffect(.regular, in: shape)
+                    .overlay(
+                        shape.strokeBorder(
+                            Color.primary.opacity(contrast == .increased ? 0.38 : 0.0),
+                            lineWidth: contrast == .increased ? 1.0 : 0.0
+                        )
+                    )
+            } else {
+                fallbackGlass(content)
+            }
+            #else
+            fallbackGlass(content)
+            #endif
+        }
+    }
+
+    private func fallbackGlass(_ content: Content) -> some View {
+        content
+            .background(.regularMaterial, in: shape)
+            .overlay(
+                shape.strokeBorder(
+                    Color.primary.opacity(contrast == .increased ? 0.38 : 0.12),
+                    lineWidth: contrast == .increased ? 1.0 : 0.5
+                )
+            )
+            .shadow(color: .black.opacity(0.14), radius: 10, y: 3)
+    }
+}
+
+/// Groups nearby floating Liquid Glass views into a single `GlassEffectContainer` on macOS 26+.
+struct GlassGroupContainer<Content: View>: View {
+    let spacing: CGFloat
+    @ViewBuilder let content: () -> Content
+
+    init(spacing: CGFloat = 12, @ViewBuilder content: @escaping () -> Content) {
+        self.spacing = spacing
+        self.content = content
+    }
+
+    var body: some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            GlassEffectContainer(spacing: spacing) {
+                content()
+            }
+        } else {
+            content()
+        }
+        #else
+        content()
+        #endif
     }
 }
 
@@ -48,146 +184,181 @@ extension View {
         modifier(WorkspaceSectionCardModifier(padding: padding))
     }
 
-    @ViewBuilder
     func floatingGlassCapsule(interactive: Bool = true) -> some View {
-        #if compiler(>=6.2)
-        if #available(macOS 26.0, *) {
-            self.glassEffect(interactive ? .regular.interactive() : .regular, in: Capsule())
-        } else {
-            self
-                .background(.regularMaterial, in: Capsule())
-                .overlay(Capsule().stroke(Color.primary.opacity(0.10), lineWidth: 0.5))
-                .shadow(color: .black.opacity(0.14), radius: 10, y: 3)
-        }
-        #else
-        self
-            .background(.regularMaterial, in: Capsule())
-            .overlay(Capsule().stroke(Color.primary.opacity(0.10), lineWidth: 0.5))
-            .shadow(color: .black.opacity(0.14), radius: 10, y: 3)
-        #endif
+        modifier(FloatingGlassCapsuleModifier(interactive: interactive))
     }
 
-    @ViewBuilder
     func floatingGlassCard(cornerRadius: CGFloat = OpenLoupeDesign.floatingCardCornerRadius) -> some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        #if compiler(>=6.2)
-        if #available(macOS 26.0, *) {
-            self.glassEffect(.regular, in: shape)
-        } else {
-            self
-                .background(.regularMaterial, in: shape)
-                .overlay(shape.stroke(Color.primary.opacity(0.10), lineWidth: 0.5))
-                .shadow(color: .black.opacity(0.14), radius: 10, y: 3)
-        }
-        #else
-        self
-            .background(.regularMaterial, in: shape)
-            .overlay(shape.stroke(Color.primary.opacity(0.10), lineWidth: 0.5))
-            .shadow(color: .black.opacity(0.14), radius: 10, y: 3)
-        #endif
+        modifier(FloatingGlassCardModifier(cornerRadius: cornerRadius))
     }
 }
 
-// MARK: - Capsule Action Buttons (Native Prominent + Soft Neutral Pill)
+// MARK: - Native Action Buttons (Auto-Adapts to Accent Color, Contrast & Focus Rings)
 
 struct ProminentCapsuleActionModifier: ViewModifier {
     var controlSize: ControlSize = .large
+    var expandWidth: Bool = false
 
     func body(content: Content) -> some View {
-        // Match ShutterMapActionControlStyle(isProminent: true): crisp native
-        // borderedProminent capsule tinted with macOS system accent color.
         content
+            .frame(maxWidth: expandWidth ? .infinity : nil)
             .buttonStyle(.borderedProminent)
             .controlSize(controlSize)
             .buttonBorderShape(.capsule)
-            .font(nil)
             .tint(OpenLoupeDesign.primaryTint)
     }
 }
 
+struct SoftCapsuleActionModifier: ViewModifier {
+    var controlSize: ControlSize = .large
+    var expandWidth: Bool = false
+
+    func body(content: Content) -> some View {
+        content
+            .frame(maxWidth: expandWidth ? .infinity : nil)
+            .buttonStyle(.bordered)
+            .controlSize(controlSize)
+            .buttonBorderShape(.capsule)
+    }
+}
+
 extension View {
-    func prominentCapsuleActionButton(controlSize: ControlSize = .large) -> some View {
-        modifier(ProminentCapsuleActionModifier(controlSize: controlSize))
+    func prominentCapsuleActionButton(
+        controlSize: ControlSize = .large,
+        expandWidth: Bool = false
+    ) -> some View {
+        modifier(ProminentCapsuleActionModifier(controlSize: controlSize, expandWidth: expandWidth))
+    }
+
+    func softCapsuleActionButton(
+        controlSize: ControlSize = .large,
+        expandWidth: Bool = false
+    ) -> some View {
+        modifier(SoftCapsuleActionModifier(controlSize: controlSize, expandWidth: expandWidth))
     }
 }
 
-struct ProminentCapsuleButtonStyle: ButtonStyle {
-    var tint: Color = OpenLoupeDesign.primaryTint
-    var height: CGFloat = 36
-    @Environment(\.isEnabled) private var isEnabled
+// MARK: - Desktop Interactive Button Styles (Hover, Press, Contrast & Minimum Hit Regions)
 
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.body.weight(.semibold))
-            .foregroundStyle(.white)
-            .padding(.horizontal, 14)
-            .frame(maxWidth: .infinity)
-            .frame(height: height)
-            .background(Capsule().fill(tint))
-            .contentShape(Capsule())
-            .opacity(isEnabled ? (configuration.isPressed ? 0.84 : 1.0) : 0.45)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
-    }
-}
-
-struct SoftCapsuleButtonStyle: ButtonStyle {
-    var height: CGFloat = 36
+/// Circular/pill icon button for HUD bars, inspector rows, and floating controls.
+/// Always provides hover state, press feedback, contrast-aware border, and >= 24 pt hit target.
+struct InteractiveIconButtonStyle: ButtonStyle {
+    var minWidth: CGFloat = 28
+    var minHeight: CGFloat = 28
+    var showsRestingFill: Bool = false
     var isActive: Bool = false
-    @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.subheadline.weight(.medium))
-            .foregroundStyle(isActive ? .white : .primary)
-            .padding(.horizontal, 14)
-            .frame(maxWidth: .infinity)
-            .frame(height: height)
-            .background(
-                Capsule().fill(
-                    isActive
-                        ? AnyShapeStyle(OpenLoupeDesign.primaryTint)
-                        : AnyShapeStyle(Color.gray.opacity(configuration.isPressed ? 0.18 : 0.12))
+        InteractiveIconButtonBody(
+            configuration: configuration,
+            minWidth: minWidth,
+            minHeight: minHeight,
+            showsRestingFill: showsRestingFill,
+            isActive: isActive
+        )
+    }
+
+    private struct InteractiveIconButtonBody: View {
+        let configuration: Configuration
+        let minWidth: CGFloat
+        let minHeight: CGFloat
+        let showsRestingFill: Bool
+        let isActive: Bool
+
+        @State private var isHovered = false
+        @Environment(\.isEnabled) private var isEnabled
+        @Environment(\.colorSchemeContrast) private var contrast
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+        private var fillStyle: Color {
+            if isActive {
+                if configuration.isPressed { return OpenLoupeDesign.primaryTint.opacity(0.28) }
+                if isHovered { return OpenLoupeDesign.primaryTint.opacity(0.22) }
+                return OpenLoupeDesign.primaryTint.opacity(0.16)
+            }
+            if configuration.isPressed { return Color.primary.opacity(0.16) }
+            if isHovered { return Color.primary.opacity(0.10) }
+            if showsRestingFill { return Color.primary.opacity(0.06) }
+            return .clear
+        }
+
+        private var borderOpacity: Double {
+            if isActive { return contrast == .increased ? 0.85 : 0.40 }
+            if contrast == .increased && (isHovered || showsRestingFill) { return 0.35 }
+            return 0
+        }
+
+        var body: some View {
+            configuration.label
+                .frame(minWidth: minWidth, minHeight: minHeight)
+                .background(Capsule().fill(fillStyle))
+                .overlay(
+                    Capsule().strokeBorder(
+                        isActive ? OpenLoupeDesign.primaryTint.opacity(borderOpacity) : Color.primary.opacity(borderOpacity),
+                        lineWidth: contrast == .increased ? 1.0 : 0.75
+                    )
                 )
-            )
-            .contentShape(Capsule())
-            .opacity(isEnabled ? 1.0 : 0.45)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+                .contentShape(Capsule())
+                .opacity(isEnabled ? 1.0 : 0.45)
+                .scaleEffect((!reduceMotion && configuration.isPressed) ? 0.96 : 1.0)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: configuration.isPressed)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isHovered)
+                .onHover { hovering in
+                    isHovered = hovering
+                }
+        }
     }
 }
 
-// MARK: - Capsule Segmented Control
+/// Interactive row style for list-like clickable cards (e.g., Welcome Recent Slides, color popover items).
+struct InteractiveRowButtonStyle: ButtonStyle {
+    var cornerRadius: CGFloat = OpenLoupeDesign.rowHighlightCornerRadius
+    var showsRestingFill: Bool = true
 
-struct CapsuleSegmentedControl<Selection: Hashable & Identifiable>: View {
-    let options: [(Selection, LocalizedStringKey)]
-    @Binding var selection: Selection
+    func makeBody(configuration: Configuration) -> some View {
+        InteractiveRowButtonBody(
+            configuration: configuration,
+            cornerRadius: cornerRadius,
+            showsRestingFill: showsRestingFill
+        )
+    }
 
-    var body: some View {
-        HStack(spacing: 2) {
-            ForEach(options, id: \.0.id) { item, title in
-                let selected = (item == selection)
-                Button {
-                    withAnimation(.easeOut(duration: 0.16)) {
-                        selection = item
-                    }
-                } label: {
-                    Text(title)
-                        .font(.subheadline.weight(selected ? .semibold : .medium))
-                        .foregroundStyle(selected ? .white : .primary)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 30)
-                        .background(
-                            Group {
-                                if selected {
-                                    Capsule().fill(OpenLoupeDesign.primaryTint)
-                                }
-                            }
-                        )
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-            }
+    private struct InteractiveRowButtonBody: View {
+        let configuration: Configuration
+        let cornerRadius: CGFloat
+        let showsRestingFill: Bool
+
+        @State private var isHovered = false
+        @Environment(\.isEnabled) private var isEnabled
+        @Environment(\.colorSchemeContrast) private var contrast
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+        private var shape: RoundedRectangle {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         }
-        .padding(3)
-        .background(Capsule().fill(Color.gray.opacity(0.12)))
+
+        private var backgroundOpacity: Double {
+            if configuration.isPressed { return 0.13 }
+            if isHovered { return 0.085 }
+            return showsRestingFill ? 0.04 : 0.0
+        }
+
+        var body: some View {
+            configuration.label
+                .background(shape.fill(Color.primary.opacity(backgroundOpacity)))
+                .overlay(
+                    shape.strokeBorder(
+                        Color.primary.opacity(contrast == .increased ? (isHovered ? 0.40 : 0.20) : (isHovered ? 0.10 : 0.0)),
+                        lineWidth: contrast == .increased ? 1.0 : 0.5
+                    )
+                )
+                .contentShape(shape)
+                .opacity(isEnabled ? 1.0 : 0.45)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: isHovered)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: configuration.isPressed)
+                .onHover { hovering in
+                    isHovered = hovering
+                }
+        }
     }
 }

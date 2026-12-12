@@ -308,7 +308,7 @@ public enum SlideError: LocalizedError, Sendable {
         case .companionDirectoryMissing(let dirURL):
             return OpenLoupeLocalization.format("Missing companion MRXS data folder '%@'. Keep the .mrxs file and its same-name folder in the same directory.", dirURL.lastPathComponent)
         case .companionDirectoryAccessRequired(let dirURL):
-            return OpenLoupeLocalization.format("macOS Sandbox requires permission to read the companion MRXS folder '%@'.", dirURL.lastPathComponent)
+            return OpenLoupeLocalization.format("OpenLoupe needs permission to read the companion MRXS folder '%@'.", dirURL.lastPathComponent)
         case .invalidHeader(let detail):
             return OpenLoupeLocalization.format("Invalid slide header: %@", detail)
         case .corruptMetadata(let detail):

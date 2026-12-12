@@ -38,6 +38,61 @@ public struct RecentSlideEntry: Identifiable, Codable, Hashable, Sendable {
 
 @MainActor
 @Observable
+public final class RecentSlidesStore {
+    public static let shared = RecentSlidesStore()
+    private static let recentDefaultsKey = "OpenLoupe.RecentSlides.v1"
+
+    public private(set) var entries: [RecentSlideEntry] = []
+
+    private init() {
+        load()
+    }
+
+    public func record(url: URL, companionURL: URL?, metadata: SlideMetadata) {
+        let bm = try? url.bookmarkData(
+            options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess],
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        )
+        let cbm = try? companionURL?.bookmarkData(
+            options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess],
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        )
+        let entry = RecentSlideEntry(
+            title: metadata.title,
+            path: url.path,
+            formatLabel: metadata.format.shortLabel,
+            bookmarkData: bm,
+            companionBookmarkData: cbm,
+            lastOpenedAt: Date()
+        )
+        entries.removeAll { $0.path == entry.path }
+        entries.insert(entry, at: 0)
+        if entries.count > 10 {
+            entries = Array(entries.prefix(10))
+        }
+        if let encoded = try? JSONEncoder().encode(entries) {
+            UserDefaults.standard.set(encoded, forKey: Self.recentDefaultsKey)
+        }
+    }
+
+    public func clear() {
+        entries = []
+        UserDefaults.standard.removeObject(forKey: Self.recentDefaultsKey)
+    }
+
+    private func load() {
+        guard let data = UserDefaults.standard.data(forKey: Self.recentDefaultsKey),
+              let decoded = try? JSONDecoder().decode([RecentSlideEntry].self, from: data) else {
+            return
+        }
+        entries = decoded
+    }
+}
+
+@MainActor
+@Observable
 public final class SlideDocumentController {
     public private(set) var reader: (any SlideReader)?
     public private(set) var metadata: SlideMetadata?
@@ -60,9 +115,13 @@ public final class SlideDocumentController {
     public var inspectorTab: InspectorTab = .channels
     public let capture = SlideCaptureController()
 
-    public private(set) var recentSlides: [RecentSlideEntry] = []
+    public var recentSlides: [RecentSlideEntry] {
+        RecentSlidesStore.shared.entries
+    }
     /// Incremented whenever the active slide changes so Metal view discards old GPU textures.
     public private(set) var slideGeneration: UInt64 = 0
+    /// Currently soloed channel ID, if any (observable so UI & VoiceOver reflect solo state).
+    public private(set) var soloedChannelID: Int?
 
     public enum InspectorTab: String, CaseIterable, Identifiable {
         case channels
@@ -70,6 +129,7 @@ public final class SlideDocumentController {
         public var id: String { rawValue }
     }
 
+    @ObservationIgnored public weak var undoManager: UndoManager?
     @ObservationIgnored private var openTask: Task<Void, Never>?
     @ObservationIgnored private var overviewTask: Task<Void, Never>?
     @ObservationIgnored private var associatedImagesTask: Task<Void, Never>?
@@ -77,12 +137,10 @@ public final class SlideDocumentController {
     @ObservationIgnored private var soloBackupVisibility: [Int: Bool]?
     @ObservationIgnored private var pendingAutoFit = false
     @ObservationIgnored private var canvasRenderHook: (() -> Void)?
-    private static let recentDefaultsKey = "OpenLoupe.RecentSlides.v1"
     private static let customChannelNamesDefaultsKey = "OpenLoupe.CustomChannelNames.v1"
 
     public init() {
         capture.attach(to: self)
-        loadRecentSlides()
     }
 
     public func attachCanvasRenderHook(_ hook: @escaping () -> Void) {
@@ -140,6 +198,7 @@ public final class SlideDocumentController {
         errorMessage = nil
         isLoading = true
         soloBackupVisibility = nil
+        soloedChannelID = nil
 
         let targetURL = url
         let companionURL = companionDirectoryURL
@@ -242,6 +301,8 @@ public final class SlideDocumentController {
         reader = nil
         metadata = nil
         channelSettings = []
+        soloBackupVisibility = nil
+        soloedChannelID = nil
         overviewImage = nil
         associatedImages = [:]
         errorMessage = nil
@@ -256,7 +317,7 @@ public final class SlideDocumentController {
         let panel = NSOpenPanel()
         panel.title = OpenLoupeLocalization.string("Grant Access to MRXS Data Folder")
         panel.message = OpenLoupeLocalization.format(
-            "macOS App Sandbox needs your permission to read the companion folder '%@' containing Slidedat.ini and Index.dat.",
+            "Allow OpenLoupe to read the companion data folder '%@' so this MRXS slide can be opened.",
             expectedDirectoryURL.lastPathComponent
         )
         panel.prompt = OpenLoupeLocalization.string("Grant Folder Access")
@@ -428,9 +489,32 @@ public final class SlideDocumentController {
 
     // MARK: - Fluorescence Channel Controls
 
+    public func isChannelSoloed(id: Int) -> Bool {
+        soloedChannelID == id
+    }
+
+    private func applyChannelSettingsSnapshot(_ snapshot: [ChannelDisplaySetting], actionName: String) {
+        let previous = channelSettings
+        let gen = slideGeneration
+        channelSettings = snapshot
+        soloBackupVisibility = nil
+        soloedChannelID = nil
+        requestRender()
+        refreshOverviewForCurrentChannels()
+
+        undoManager?.registerUndo(withTarget: self) { target in
+            Task { @MainActor in
+                guard target.slideGeneration == gen else { return }
+                target.applyChannelSettingsSnapshot(previous, actionName: actionName)
+            }
+        }
+        undoManager?.setActionName(actionName)
+    }
+
     public func toggleChannelVisibility(id: Int) {
         guard let idx = channelSettings.firstIndex(where: { $0.id == id }) else { return }
         soloBackupVisibility = nil
+        soloedChannelID = nil
         channelSettings[idx].isVisible.toggle()
         requestRender()
         refreshOverviewForCurrentChannels()
@@ -444,6 +528,7 @@ public final class SlideDocumentController {
                 channelSettings[i].isVisible = backup[channelSettings[i].id] ?? true
             }
             soloBackupVisibility = nil
+            soloedChannelID = nil
         } else {
             if soloBackupVisibility == nil {
                 var snapshot: [Int: Bool] = [:]
@@ -453,6 +538,7 @@ public final class SlideDocumentController {
             for i in channelSettings.indices {
                 channelSettings[i].isVisible = (channelSettings[i].id == id)
             }
+            soloedChannelID = id
         }
         requestRender()
         refreshOverviewForCurrentChannels()
@@ -460,6 +546,7 @@ public final class SlideDocumentController {
 
     public func showAllChannels() {
         soloBackupVisibility = nil
+        soloedChannelID = nil
         for i in channelSettings.indices {
             channelSettings[i].isVisible = true
         }
@@ -469,12 +556,9 @@ public final class SlideDocumentController {
 
     public func resetAllChannels() {
         guard let meta = metadata else { return }
-        soloBackupVisibility = nil
         var defaults = ChannelDisplaySetting.defaultSettings(for: meta.channels)
         applySavedCustomChannelNames(to: &defaults, slideKey: meta.sourceURL.standardizedFileURL.path)
-        channelSettings = defaults
-        requestRender()
-        refreshOverviewForCurrentChannels()
+        applyChannelSettingsSnapshot(defaults, actionName: OpenLoupeLocalization.string("Reset Channels"))
     }
 
     public func renameChannel(id: Int, newName: String) {
@@ -565,23 +649,35 @@ public final class SlideDocumentController {
                 }.value
                 guard !Task.isCancelled, gen == self.slideGeneration else { return }
                 let computedByID = Dictionary(uniqueKeysWithValues: auto.map { ($0.id, $0) })
-                for idx in self.channelSettings.indices {
-                    let chID = self.channelSettings[idx].id
+                var merged = self.channelSettings
+                for idx in merged.indices {
+                    let chID = merged[idx].id
                     guard let computed = computedByID[chID],
                           let initial = initialLevelsByID[chID] else { continue }
                     // Preserve any user edits made while auto-contrast was running (visibility, color, gamma,
                     // custom channel name, or manual min/max slider adjustments).
-                    let unchangedMin = abs(self.channelSettings[idx].minLevel - initial.min) < 1e-6
-                    let unchangedMax = abs(self.channelSettings[idx].maxLevel - initial.max) < 1e-6
+                    let unchangedMin = abs(merged[idx].minLevel - initial.min) < 1e-6
+                    let unchangedMax = abs(merged[idx].maxLevel - initial.max) < 1e-6
                     if unchangedMin && unchangedMax {
-                        self.channelSettings[idx].minLevel = computed.minLevel
-                        self.channelSettings[idx].maxLevel = computed.maxLevel
+                        merged[idx].minLevel = computed.minLevel
+                        merged[idx].maxLevel = computed.maxLevel
                     }
                 }
-                self.requestRender()
-                self.refreshOverviewForCurrentChannels()
+                self.applyChannelSettingsSnapshot(
+                    merged,
+                    actionName: OpenLoupeLocalization.string("Auto Contrast")
+                )
+            } catch is CancellationError {
+                // Cancelled cleanly when switching slides
             } catch {
-                // Handled cleanly via defer
+                guard !Task.isCancelled, gen == self.slideGeneration else { return }
+                self.capture.showToast(
+                    title: OpenLoupeLocalization.string("Auto Contrast Failed"),
+                    subtitle: error.localizedDescription,
+                    savedFileURL: nil,
+                    previewImage: nil,
+                    isError: true
+                )
             }
         }
     }
@@ -642,36 +738,10 @@ public final class SlideDocumentController {
     }
 
     private func recordRecentSlide(url: URL, companionURL: URL?, metadata: SlideMetadata) {
-        let bm = try? url.bookmarkData(options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess], includingResourceValuesForKeys: nil, relativeTo: nil)
-        let cbm = try? companionURL?.bookmarkData(options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess], includingResourceValuesForKeys: nil, relativeTo: nil)
-        let entry = RecentSlideEntry(
-            title: metadata.title,
-            path: url.path,
-            formatLabel: metadata.format.shortLabel,
-            bookmarkData: bm,
-            companionBookmarkData: cbm,
-            lastOpenedAt: Date()
-        )
-        recentSlides.removeAll { $0.path == entry.path }
-        recentSlides.insert(entry, at: 0)
-        if recentSlides.count > 10 {
-            recentSlides = Array(recentSlides.prefix(10))
-        }
-        if let encoded = try? JSONEncoder().encode(recentSlides) {
-            UserDefaults.standard.set(encoded, forKey: Self.recentDefaultsKey)
-        }
-    }
-
-    private func loadRecentSlides() {
-        guard let data = UserDefaults.standard.data(forKey: Self.recentDefaultsKey),
-              let decoded = try? JSONDecoder().decode([RecentSlideEntry].self, from: data) else {
-            return
-        }
-        recentSlides = decoded
+        RecentSlidesStore.shared.record(url: url, companionURL: companionURL, metadata: metadata)
     }
 
     public func clearRecentSlides() {
-        recentSlides = []
-        UserDefaults.standard.removeObject(forKey: Self.recentDefaultsKey)
+        RecentSlidesStore.shared.clear()
     }
 }

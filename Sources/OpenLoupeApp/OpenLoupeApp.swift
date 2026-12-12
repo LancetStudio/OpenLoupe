@@ -18,6 +18,7 @@ private final class PendingWindowActionStore {
     enum Action {
         case openFilePanel
         case openFolderPanel
+        case openRecent(RecentSlideEntry)
     }
 
     static let shared = PendingWindowActionStore()
@@ -35,12 +36,15 @@ private final class PendingWindowActionStore {
             controller.openPanelForFile()
         case .openFolderPanel:
             controller.openPanelForFolder()
+        case .openRecent(let entry):
+            controller.openRecentSlide(entry)
         }
     }
 }
 
 private struct SlideWindowRootView: View {
     @State private var controller = SlideDocumentController()
+    @Environment(\.undoManager) private var undoManager
     private var languageStore = AppLanguageStore.shared
 
     var body: some View {
@@ -51,7 +55,11 @@ private struct SlideWindowRootView: View {
                 controller.openSlide(at: url)
             }
             .onAppear {
+                controller.undoManager = undoManager
                 PendingWindowActionStore.shared.drain(into: controller)
+            }
+            .onChange(of: undoManager) { _, newValue in
+                controller.undoManager = newValue
             }
             .handlesExternalEvents(preferring: Set(["*"]), allowing: Set(["*"]))
     }
@@ -59,6 +67,7 @@ private struct SlideWindowRootView: View {
 
 private struct OpenLoupeSettingsView: View {
     private var languageStore = AppLanguageStore.shared
+    private var capturePrefs = SharedCapturePreferences.shared
 
     private var languageBinding: Binding<AppLanguage> {
         Binding(
@@ -67,31 +76,76 @@ private struct OpenLoupeSettingsView: View {
         )
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: OpenLoupeDesign.sectionSpacing) {
-            VStack(alignment: .leading, spacing: 10) {
-                Label("App Language", systemImage: "globe")
-                    .font(OpenLoupeDesign.sectionTitleFont)
+    private var formatBinding: Binding<CaptureFileFormat> {
+        Binding(
+            get: { capturePrefs.format },
+            set: { capturePrefs.format = $0 }
+        )
+    }
 
-                CapsuleSegmentedControl(
-                    options: [
-                        (.system, "System Default"),
-                        (.zhHans, "简体中文"),
-                        (.english, "English")
-                    ],
-                    selection: languageBinding
-                )
+    private var includeScaleBarBinding: Binding<Bool> {
+        Binding(
+            get: { capturePrefs.includeScaleBar },
+            set: { capturePrefs.includeScaleBar = $0 }
+        )
+    }
+
+    private var alwaysAskBinding: Binding<Bool> {
+        Binding(
+            get: { capturePrefs.alwaysAskSaveLocation },
+            set: { capturePrefs.alwaysAskSaveLocation = $0 }
+        )
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Picker("App Language", selection: languageBinding) {
+                    Text("System Default").tag(AppLanguage.system)
+                    Text("简体中文").tag(AppLanguage.zhHans)
+                    Text("English").tag(AppLanguage.english)
+                }
+                .pickerStyle(.segmented)
 
                 Text("Interface language updates immediately. macOS system menus update on next launch.")
                     .font(OpenLoupeDesign.rowDetailFont)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+            } header: {
+                Text("Language")
             }
-            .workspaceSectionCard()
+
+            Section {
+                Picker("Default Format", selection: formatBinding) {
+                    Text("PNG").tag(CaptureFileFormat.png)
+                    Text("TIFF").tag(CaptureFileFormat.tiff)
+                }
+                .pickerStyle(.segmented)
+
+                Toggle("Include Calibrated Scale Bar", isOn: includeScaleBarBinding)
+
+                Toggle("Ask Save Location Every Time", isOn: alwaysAskBinding)
+
+                if !capturePrefs.alwaysAskSaveLocation {
+                    LabeledContent("Save Folder") {
+                        HStack(spacing: 8) {
+                            Text(capturePrefs.saveFolderName ?? languageStore.string("Not Set"))
+                                .foregroundStyle(capturePrefs.saveFolderName == nil ? .secondary : .primary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Button("Choose…") {
+                                _ = SlideCaptureController.chooseDefaultSaveFolder()
+                            }
+                        }
+                    }
+                }
+            } header: {
+                Text("Screenshots")
+            }
         }
-        .padding(OpenLoupeDesign.sheetContentInset)
-        .frame(width: 440)
-        .background(.background)
+        .formStyle(.grouped)
+        .frame(width: 460)
+        .fixedSize(horizontal: false, vertical: true)
         .environment(\.locale, languageStore.effectiveLocale)
     }
 }
@@ -100,12 +154,18 @@ private struct SlideMenuCommands: Commands {
     @FocusedValue(\.slideController) private var controller
     @Environment(\.openWindow) private var openWindow
     private var languageStore = AppLanguageStore.shared
+    private var recentStore = RecentSlidesStore.shared
 
     private func t(_ key: String) -> String {
         languageStore.string(key)
     }
 
+    private var isFluorescenceSlide: Bool {
+        controller?.metadata?.colorMode == .fluorescenceMultiChannel
+    }
+
     var body: some Commands {
+        // MARK: File Menu
         CommandGroup(replacing: .newItem) {
             Button(t("New Window")) {
                 openWindow(id: "viewer")
@@ -134,6 +194,27 @@ private struct SlideMenuCommands: Commands {
             }
             .keyboardShortcut("o", modifiers: [.command, .shift])
 
+            Menu(t("Open Recent")) {
+                if recentStore.entries.isEmpty {
+                    Text(t("No Recent Slides"))
+                } else {
+                    ForEach(recentStore.entries) { entry in
+                        Button(entry.title) {
+                            if let controller {
+                                controller.openRecentSlide(entry)
+                            } else {
+                                PendingWindowActionStore.shared.schedule(.openRecent(entry))
+                                openWindow(id: "viewer")
+                            }
+                        }
+                    }
+                    Divider()
+                    Button(t("Clear Menu")) {
+                        recentStore.clear()
+                    }
+                }
+            }
+
             Divider()
 
             Button(t("Capture Screenshot")) {
@@ -146,12 +227,6 @@ private struct SlideMenuCommands: Commands {
                 controller?.capture.captureSaveAs()
             }
             .keyboardShortcut("s", modifiers: [.command, .shift])
-            .disabled(controller?.metadata == nil || !(controller?.capture.canCaptureCurrentSelection ?? false))
-
-            Button(t("Copy Screenshot")) {
-                controller?.capture.captureToClipboard()
-            }
-            .keyboardShortcut("c", modifiers: [.command, .shift])
             .disabled(controller?.metadata == nil || !(controller?.capture.canCaptureCurrentSelection ?? false))
 
             Button(t((controller?.capture.isOverlayActive ?? false) ? "Close Region Capture" : "Region & Fixed-Size Capture")) {
@@ -178,23 +253,26 @@ private struct SlideMenuCommands: Commands {
             Button(t("Close Slide")) {
                 controller?.closeSlide()
             }
-            .keyboardShortcut("w", modifiers: [.command, .option])
+            .keyboardShortcut("w", modifiers: [.command, .shift])
             .disabled(controller?.metadata == nil)
         }
 
-        CommandMenu(t("View")) {
-            Button(t("Back to Recent Slides")) {
-                controller?.closeSlide()
-            }
-            .keyboardShortcut("[", modifiers: [.command])
-            .disabled(controller?.metadata == nil)
-
+        // MARK: Edit Menu (Clipboard Capture)
+        CommandGroup(after: .pasteboard) {
             Divider()
+            Button(t("Copy Screenshot")) {
+                controller?.capture.captureToClipboard()
+            }
+            .keyboardShortcut("c", modifiers: [.command, .shift])
+            .disabled(controller?.metadata == nil || !(controller?.capture.canCaptureCurrentSelection ?? false))
+        }
 
+        // MARK: System View Menu (Merged cleanly into macOS View menu — no duplicate View menu)
+        CommandGroup(before: .toolbar) {
             Button(t("Zoom In")) {
                 controller?.zoom(by: 1.5)
             }
-            .keyboardShortcut("+", modifiers: [.command])
+            .keyboardShortcut("=", modifiers: [.command])
             .disabled(controller?.metadata == nil)
 
             Button(t("Zoom Out")) {
@@ -215,14 +293,15 @@ private struct SlideMenuCommands: Commands {
             .keyboardShortcut("1", modifiers: [.command])
             .disabled(controller?.metadata == nil)
 
-            Divider()
-
-            ForEach(SlideDocumentController.defaultMagnificationPresets, id: \.self) { preset in
-                Button("\(Int(preset))×") {
-                    controller?.zoomToMagnification(preset)
+            Menu(t("Magnification")) {
+                ForEach(SlideDocumentController.defaultMagnificationPresets, id: \.self) { preset in
+                    Button("\(Int(preset))×") {
+                        controller?.zoomToMagnification(preset)
+                    }
+                    .disabled(controller?.metadata == nil)
                 }
-                .disabled(controller?.metadata == nil)
             }
+            .disabled(controller?.metadata == nil)
 
             Divider()
 
@@ -260,6 +339,54 @@ private struct SlideMenuCommands: Commands {
                     }
                 }
             }
+
+            Divider()
+        }
+
+        // MARK: App-Specific Slide Menu (Inspector & Capture Commands)
+        CommandMenu(t("Slide")) {
+            Button(t("Auto Contrast")) {
+                controller?.applyAutoContrast()
+            }
+            .keyboardShortcut("a", modifiers: [.command, .option])
+            .disabled(!isFluorescenceSlide || (controller?.isComputingAutoContrast ?? false))
+
+            Button(t("Show All Channels")) {
+                controller?.showAllChannels()
+            }
+            .disabled(!isFluorescenceSlide)
+
+            Button(t("Reset Channels")) {
+                controller?.resetAllChannels()
+            }
+            .disabled(!isFluorescenceSlide)
+
+            Divider()
+
+            Button(t("Lock Selection Size")) {
+                controller?.capture.lockFreeRegionAsFixedSize()
+            }
+            .disabled(
+                controller?.metadata == nil
+                    || !(controller?.capture.isOverlayActive ?? false)
+                    || controller?.capture.mode != .freeRegion
+                    || controller?.capture.freeRegionRectL0 == nil
+            )
+
+            Button(t("Redraw Capture Region")) {
+                controller?.capture.clearFreeRegion()
+            }
+            .disabled(
+                controller?.metadata == nil
+                    || !(controller?.capture.isOverlayActive ?? false)
+                    || controller?.capture.mode != .freeRegion
+                    || controller?.capture.freeRegionRectL0 == nil
+            )
+
+            Button(t("Center Capture Frame")) {
+                controller?.capture.recenterActiveBox()
+            }
+            .disabled(!(controller?.capture.hasActiveBoxOnCanvas ?? false))
         }
     }
 

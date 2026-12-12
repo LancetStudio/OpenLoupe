@@ -8,16 +8,13 @@ struct InspectorSidebarView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Unified top card: tab switcher + fluorescence quick actions share
-            // the exact same horizontal bounds as every card below (ShutterMap style).
             VStack(spacing: 10) {
-                CapsuleSegmentedControl(
-                    options: [
-                        (.channels, "Channels"),
-                        (.info, "Slide Info")
-                    ],
-                    selection: $controller.inspectorTab
-                )
+                Picker("Inspector Section", selection: $controller.inspectorTab) {
+                    Text("Channels").tag(SlideDocumentController.InspectorTab.channels)
+                    Text("Slide Info").tag(SlideDocumentController.InspectorTab.info)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
 
                 if controller.inspectorTab == .channels,
                    controller.metadata?.colorMode == .fluorescenceMultiChannel {
@@ -28,20 +25,27 @@ struct InspectorSidebarView: View {
                             controller.isComputingAutoContrast ? "Analyzing…" : "Auto",
                             systemImage: "wand.and.stars"
                         )
+                        .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(ProminentCapsuleButtonStyle(height: 36))
+                    .prominentCapsuleActionButton(controlSize: .regular)
                     .disabled(controller.isComputingAutoContrast)
 
                     HStack(spacing: 8) {
-                        Button("All On") {
+                        Button {
                             controller.showAllChannels()
+                        } label: {
+                            Text("All On")
+                                .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(SoftCapsuleButtonStyle(height: 32))
+                        .softCapsuleActionButton(controlSize: .regular)
 
-                        Button("Reset") {
+                        Button {
                             controller.resetAllChannels()
+                        } label: {
+                            Text("Reset")
+                                .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(SoftCapsuleButtonStyle(height: 32))
+                        .softCapsuleActionButton(controlSize: .regular)
                     }
                 }
             }
@@ -62,10 +66,7 @@ struct InspectorSidebarView: View {
                 .padding(.horizontal, OpenLoupeDesign.pageContentInset)
                 .padding(.bottom, OpenLoupeDesign.pageContentInset)
             }
-            .scrollIndicators(.hidden)
         }
-        .frame(width: 316)
-        .background(.background)
     }
 
     // MARK: - Channels Tab
@@ -74,12 +75,12 @@ struct InspectorSidebarView: View {
     private var channelsTab: some View {
         if let meta = controller.metadata {
             if meta.colorMode == .fluorescenceMultiChannel {
-                // Individual Fluorescence Channel Cards
                 ForEach($controller.channelSettings) { $setting in
                     let channelMeta = meta.channels.first(where: { $0.id == setting.id })
                     ChannelControlCard(
                         setting: $setting,
                         channelMeta: channelMeta,
+                        isSoloed: controller.isChannelSoloed(id: setting.id),
                         onToggle: { controller.toggleChannelVisibility(id: setting.id) },
                         onSolo: { controller.soloChannel(id: setting.id) },
                         onChange: { controller.notifyChannelParametersChanged() },
@@ -108,6 +109,7 @@ struct InspectorSidebarView: View {
             VStack(alignment: .leading, spacing: 10) {
                 Text("Overview")
                     .font(OpenLoupeDesign.sectionTitleFont)
+                    .accessibilityAddTraits(.isHeader)
                 VStack(spacing: 8) {
                     infoRow("Format", meta.format.rawValue)
                     infoRow("Mode", meta.colorMode == .fluorescenceMultiChannel
@@ -135,6 +137,7 @@ struct InspectorSidebarView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Scanner Properties")
                         .font(OpenLoupeDesign.sectionTitleFont)
+                        .accessibilityAddTraits(.isHeader)
                     VStack(spacing: 7) {
                         ForEach(meta.properties.keys.sorted(), id: \.self) { key in
                             if let val = meta.properties[key] {
@@ -150,6 +153,7 @@ struct InspectorSidebarView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("Associated Images")
                         .font(OpenLoupeDesign.sectionTitleFont)
+                        .accessibilityAddTraits(.isHeader)
                     ForEach(AssociatedImageKind.allCases) { kind in
                         if let img = controller.associatedImages[kind] {
                             VStack(alignment: .leading, spacing: 6) {
@@ -163,6 +167,7 @@ struct InspectorSidebarView: View {
                                     .frame(maxWidth: .infinity)
                                     .background(Color.primary.opacity(0.05))
                                     .clipShape(RoundedRectangle(cornerRadius: OpenLoupeDesign.rowHighlightCornerRadius, style: .continuous))
+                                    .accessibilityLabel(LocalizedStringKey(kind.rawValue.capitalized))
                             }
                         }
                     }
@@ -188,12 +193,14 @@ struct InspectorSidebarView: View {
                 .multilineTextAlignment(.trailing)
                 .textSelection(.enabled)
         }
+        .accessibilityElement(children: .combine)
     }
 }
 
 private struct ChannelControlCard: View {
     @Binding var setting: ChannelDisplaySetting
     let channelMeta: SlideChannel?
+    let isSoloed: Bool
     let onToggle: () -> Void
     let onSolo: () -> Void
     let onChange: () -> Void
@@ -221,6 +228,13 @@ private struct ChannelControlCard: View {
 
     private var isCustomNamed: Bool {
         setting.name != originalName
+    }
+
+    private var currentPresetColorName: String {
+        if let match = Self.presetColors.first(where: { isColorClose(setting.color, $0.1) }) {
+            return AppLanguageStore.shared.string(match.0)
+        }
+        return AppLanguageStore.shared.string("Custom Color")
     }
 
     private func beginRename() {
@@ -273,7 +287,7 @@ private struct ChannelControlCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Button {
                     showColorPopover.toggle()
                 } label: {
@@ -282,17 +296,18 @@ private struct ChannelControlCard: View {
                         .frame(width: 18, height: 18)
                         .overlay(
                             Circle()
-                                .strokeBorder(Color.primary.opacity(0.22), lineWidth: 1)
+                                .strokeBorder(Color.primary.opacity(0.24), lineWidth: 1)
                         )
                         .shadow(color: swiftUIColor.opacity(0.35), radius: 2, y: 0.5)
-                        .frame(width: 22, height: 22)
-                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
-                .help("Change pseudocolor")
+                .buttonStyle(InteractiveIconButtonStyle(minWidth: 26, minHeight: 26))
+                .accessibilityLabel(AppLanguageStore.shared.format("Change Pseudocolor for %@", setting.name))
+                .accessibilityValue(currentPresetColorName)
+                .help("Change Pseudocolor")
                 .popover(isPresented: $showColorPopover, arrowEdge: .leading) {
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 3) {
                         ForEach(Self.presetColors, id: \.0) { label, rgb in
+                            let selected = isColorClose(setting.color, rgb)
                             Button {
                                 setting.color = rgb
                                 onChange()
@@ -302,21 +317,23 @@ private struct ChannelControlCard: View {
                                     Circle()
                                         .fill(Color(red: Double(rgb.x), green: Double(rgb.y), blue: Double(rgb.z)))
                                         .frame(width: 13, height: 13)
-                                        .overlay(Circle().strokeBorder(Color.primary.opacity(0.2), lineWidth: 0.75))
+                                        .overlay(Circle().strokeBorder(Color.primary.opacity(0.22), lineWidth: 0.75))
+                                        .accessibilityHidden(true)
                                     Text(LocalizedStringKey(label))
                                         .font(.subheadline)
                                     Spacer(minLength: 10)
-                                    if isColorClose(setting.color, rgb) {
+                                    if selected {
                                         Image(systemName: "checkmark")
                                             .font(.caption.weight(.semibold))
                                             .foregroundStyle(OpenLoupeDesign.primaryTint)
+                                            .accessibilityHidden(true)
                                     }
                                 }
                                 .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .contentShape(Rectangle())
+                                .padding(.vertical, 6)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(InteractiveRowButtonStyle(cornerRadius: 7, showsRestingFill: false))
+                            .accessibilityAddTraits(selected ? .isSelected : [])
                         }
 
                         Divider()
@@ -328,16 +345,17 @@ private struct ChannelControlCard: View {
                             .padding(.vertical, 3)
                     }
                     .padding(8)
-                    .frame(width: 196)
+                    .frame(width: 204)
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
                     if isEditingName {
                         HStack(spacing: 4) {
-                            TextField(originalName, text: $nameDraft)
+                            TextField("Channel Name", text: $nameDraft, prompt: Text(originalName))
                                 .textFieldStyle(.plain)
                                 .font(OpenLoupeDesign.rowTitleFont.weight(.medium))
                                 .focused($isNameFieldFocused)
+                                .accessibilityLabel(AppLanguageStore.shared.format("Channel Name for %@", originalName))
                                 .onSubmit {
                                     commitRename()
                                 }
@@ -350,36 +368,35 @@ private struct ChannelControlCard: View {
                                     restoreOriginalName()
                                 } label: {
                                     Image(systemName: "arrow.counterclockwise")
-                                        .font(.system(size: 10, weight: .semibold))
+                                        .font(.system(size: 10.5, weight: .semibold))
                                         .foregroundStyle(.secondary)
-                                        .frame(width: 18, height: 18)
-                                        .contentShape(Circle())
                                 }
-                                .buttonStyle(.plain)
-                                .help("Restore default channel name")
+                                .buttonStyle(InteractiveIconButtonStyle(minWidth: 24, minHeight: 24))
+                                .accessibilityLabel("Restore Default Channel Name")
+                                .help("Restore Default Channel Name")
                             }
 
                             Button {
                                 commitRename()
                             } label: {
                                 Image(systemName: "return")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(.system(size: 10.5, weight: .semibold))
                                     .foregroundStyle(OpenLoupeDesign.primaryTint)
-                                    .frame(width: 18, height: 18)
-                                    .contentShape(Circle())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(InteractiveIconButtonStyle(minWidth: 24, minHeight: 24))
+                            .accessibilityLabel("Rename Channel")
                             .help("Rename Channel")
                         }
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
+                        .padding(.leading, 7)
+                        .padding(.trailing, 3)
+                        .padding(.vertical, 2)
                         .background(
                             RoundedRectangle(cornerRadius: 7, style: .continuous)
                                 .fill(Color.primary.opacity(0.07))
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .strokeBorder(OpenLoupeDesign.primaryTint.opacity(0.75), lineWidth: 1)
+                                .strokeBorder(OpenLoupeDesign.primaryTint.opacity(0.80), lineWidth: 1)
                         )
                         .onAppear {
                             DispatchQueue.main.async {
@@ -410,12 +427,15 @@ private struct ChannelControlCard: View {
                                 }
                                 Image(systemName: "pencil")
                                     .font(.system(size: 10, weight: .medium))
-                                    .foregroundStyle(.tertiary)
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityHidden(true)
                             }
-                            .contentShape(Rectangle())
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 2)
                         }
-                        .buttonStyle(.plain)
-                        .help("Click to rename channel")
+                        .buttonStyle(InteractiveRowButtonStyle(cornerRadius: 6, showsRestingFill: false))
+                        .accessibilityLabel(AppLanguageStore.shared.format("Rename Channel %@", setting.name))
+                        .help("Click to Rename Channel")
                     }
 
                     if let em = channelMeta?.emissionWavelengthNm,
@@ -428,6 +448,7 @@ private struct ChannelControlCard: View {
                         ))
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .padding(.leading, 4)
                     }
                 }
 
@@ -436,27 +457,32 @@ private struct ChannelControlCard: View {
                 Button(action: onSolo) {
                     Text("S")
                         .font(.caption.weight(.semibold))
-                        .frame(width: 24, height: 22)
-                        .background(Capsule().fill(Color.primary.opacity(0.07)))
+                        .foregroundStyle(isSoloed ? OpenLoupeDesign.primaryTint : .primary)
                 }
-                .buttonStyle(.plain)
-                .help("Solo this channel (click again to restore)")
+                .buttonStyle(InteractiveIconButtonStyle(minWidth: 28, minHeight: 26, showsRestingFill: true, isActive: isSoloed))
+                .accessibilityLabel(AppLanguageStore.shared.format("Solo Channel %@", setting.name))
+                .accessibilityAddTraits(isSoloed ? .isSelected : [])
+                .help("Solo Channel (Click Again to Restore)")
 
-                Toggle("", isOn: Binding(
-                    get: { setting.isVisible },
-                    set: { _ in onToggle() }
-                ))
+                Toggle(
+                    AppLanguageStore.shared.format("Show Channel %@", setting.name),
+                    isOn: Binding(
+                        get: { setting.isVisible },
+                        set: { _ in onToggle() }
+                    )
+                )
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .controlSize(.small)
                 .tint(OpenLoupeDesign.enabledSwitchTint)
-                .help("Toggle channel visibility")
+                .help("Toggle Channel Visibility")
             }
 
             if setting.isVisible {
                 VStack(spacing: 6) {
                     sliderRow(
                         label: "Min",
+                        accessibilityName: AppLanguageStore.shared.format("%@ Minimum Level", setting.name),
                         value: Binding(
                             get: { Double(setting.minLevel) },
                             set: { v in
@@ -470,6 +496,7 @@ private struct ChannelControlCard: View {
 
                     sliderRow(
                         label: "Max",
+                        accessibilityName: AppLanguageStore.shared.format("%@ Maximum Level", setting.name),
                         value: Binding(
                             get: { Double(setting.maxLevel) },
                             set: { v in
@@ -483,6 +510,7 @@ private struct ChannelControlCard: View {
 
                     sliderRow(
                         label: "γ",
+                        accessibilityName: AppLanguageStore.shared.format("%@ Gamma", setting.name),
                         value: Binding(
                             get: { Double(setting.gamma) },
                             set: { v in
@@ -511,19 +539,31 @@ private struct ChannelControlCard: View {
         Color(red: Double(setting.color.x), green: Double(setting.color.y), blue: Double(setting.color.z))
     }
 
-    private func sliderRow(label: LocalizedStringKey, value: Binding<Double>, range: ClosedRange<Double>, format: String) -> some View {
+    private func sliderRow(
+        label: LocalizedStringKey,
+        accessibilityName: String,
+        value: Binding<Double>,
+        range: ClosedRange<Double>,
+        format: String
+    ) -> some View {
         HStack(spacing: 8) {
             Text(label)
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                .frame(width: 28, alignment: .leading)
-            Slider(value: value, in: range)
-                .controlSize(.small)
-                .tint(OpenLoupeDesign.primaryTint)
+                .frame(minWidth: 36, alignment: .leading)
+                .lineLimit(1)
+                .accessibilityHidden(true)
+            Slider(value: value, in: range) {
+                Text(accessibilityName)
+            }
+            .controlSize(.small)
+            .tint(OpenLoupeDesign.primaryTint)
+            .accessibilityValue(format)
             Text(format)
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
-                .frame(width: 42, alignment: .trailing)
+                .frame(minWidth: 42, alignment: .trailing)
+                .accessibilityHidden(true)
         }
     }
 }

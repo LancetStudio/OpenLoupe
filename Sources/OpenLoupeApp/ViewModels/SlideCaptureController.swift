@@ -52,7 +52,7 @@ private struct PersistedCapturePreferences: Codable {
 
 @MainActor
 @Observable
-private final class SharedCapturePreferences {
+final class SharedCapturePreferences {
     static let shared = SharedCapturePreferences()
 
     @ObservationIgnored private static let preferencesDefaultsKey = "OpenLoupe.CapturePreferences.v1"
@@ -145,6 +145,7 @@ public final class SlideCaptureController {
     @ObservationIgnored private weak var document: SlideDocumentController?
     @ObservationIgnored private let sharedPrefs = SharedCapturePreferences.shared
     @ObservationIgnored private var toastDismissTask: Task<Void, Never>?
+    @ObservationIgnored private var isToastHovered: Bool = false
     @ObservationIgnored private var activeCaptureTask: Task<Void, Never>?
     @ObservationIgnored private var activeClipboardFileTask: Task<Void, Never>?
 
@@ -727,6 +728,49 @@ public final class SlideCaptureController {
     // MARK: - Save Folder Bookmark Management (macOS App Sandbox Safe)
 
     @discardableResult
+    static func chooseDefaultSaveFolder() -> URL? {
+        let panel = NSOpenPanel()
+        panel.title = OpenLoupeLocalization.string("Choose Screenshot Folder")
+        panel.message = OpenLoupeLocalization.string("Select a folder where OpenLoupe will automatically save consecutive screenshots with sequential filenames.")
+        panel.prompt = OpenLoupeLocalization.string("Use Folder")
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+
+        if let bm = SharedCapturePreferences.shared.saveFolderBookmarkData {
+            var stale = false
+            if let existing = try? URL(
+                resolvingBookmarkData: bm,
+                options: [.withSecurityScope],
+                relativeTo: nil,
+                bookmarkDataIsStale: &stale
+            ) {
+                panel.directoryURL = existing
+            }
+        }
+
+        guard panel.runModal() == .OK, let folderURL = panel.url else {
+            return nil
+        }
+
+        guard FileManager.default.isWritableFile(atPath: folderURL.path),
+              let bookmark = try? folderURL.bookmarkData(
+                options: [.withSecurityScope],
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+              ) else {
+            return nil
+        }
+        SharedCapturePreferences.shared.updateBookmark(
+            data: bookmark,
+            folderName: folderURL.lastPathComponent,
+            alwaysAsk: false
+        )
+        return folderURL
+    }
+
+    @discardableResult
     public func chooseSaveFolder() -> URL? {
         let panel = NSOpenPanel()
         panel.title = OpenLoupeLocalization.string("Choose Screenshot Folder")
@@ -1242,6 +1286,8 @@ public final class SlideCaptureController {
         isError: Bool
     ) {
         toastDismissTask?.cancel()
+        toastDismissTask = nil
+        isToastHovered = false
         let next = CaptureToast(
             title: title,
             subtitle: subtitle,
@@ -1250,10 +1296,38 @@ public final class SlideCaptureController {
             isError: isError
         )
         toast = next
-        let toastID = next.id
+
+        let announcement = subtitle.isEmpty ? title : "\(title). \(subtitle)"
+        NSAccessibility.post(
+            element: NSApp as Any,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: announcement,
+                .priority: (isError ? NSAccessibilityPriorityLevel.high : NSAccessibilityPriorityLevel.medium).rawValue
+            ]
+        )
+
+        // Error toasts stay visible until explicitly dismissed so users have time to read and act.
+        guard !isError else { return }
+        scheduleToastAutoDismiss(for: next.id, delaySeconds: 4.5)
+    }
+
+    public func setToastHovered(_ hovered: Bool) {
+        guard isToastHovered != hovered else { return }
+        isToastHovered = hovered
+        if hovered {
+            toastDismissTask?.cancel()
+            toastDismissTask = nil
+        } else if let current = toast, !current.isError {
+            scheduleToastAutoDismiss(for: current.id, delaySeconds: 2.5)
+        }
+    }
+
+    private func scheduleToastAutoDismiss(for toastID: UUID, delaySeconds: Double) {
+        toastDismissTask?.cancel()
         toastDismissTask = Task {
-            try? await Task.sleep(for: .seconds(isError ? 5.0 : 4.0))
-            guard !Task.isCancelled else { return }
+            try? await Task.sleep(for: .seconds(delaySeconds))
+            guard !Task.isCancelled, !self.isToastHovered else { return }
             if self.toast?.id == toastID {
                 self.toast = nil
             }
@@ -1262,6 +1336,8 @@ public final class SlideCaptureController {
 
     public func dismissToast() {
         toastDismissTask?.cancel()
+        toastDismissTask = nil
+        isToastHovered = false
         toast = nil
     }
 }

@@ -2,19 +2,31 @@
 "New Window" = "新建窗口";
 "Open Slide…" = "打开切片…";
 "Open MRXS Folder…" = "打开 MRXS 文件夹…";
-"Export Snapshot…" = "导出当前视野截图…";
+"Open Recent" = "打开最近切片";
+"No Recent Slides" = "暂无最近切片";
+"Clear Menu" = "清空菜单";
+"Export Snapshot…" = "导出当前视野快照…";
 "Close Slide" = "关闭切片";
+"Close Slide (⇧⌘W)" = "关闭切片 (⇧⌘W)";
 "View" = "显示";
+"Slide" = "切片";
+"Magnification" = "放大倍率";
 "Zoom In" = "放大";
 "Zoom Out" = "缩小";
 "Fit Slide to Window" = "适配窗口大小";
 "Actual Pixels (1:1)" = "原始像素 (1:1)";
-"Hide Inspector" = "隐藏侧栏";
-"Show Inspector" = "显示侧栏";
+"Hide Inspector" = "隐藏检查器";
+"Show Inspector" = "显示检查器";
 "Hide Minimap" = "隐藏导航缩略图";
 "Show Minimap" = "显示导航缩略图";
 "Hide HUD Overlays" = "隐藏浮层信息";
 "Show HUD Overlays" = "显示浮层信息";
+"Auto Contrast" = "自动对比度";
+"Show All Channels" = "显示全部通道";
+"Reset Channels" = "重置通道";
+"Lock Selection Size" = "锁定选区尺寸";
+"Redraw Capture Region" = "重新框选区域";
+"Center Capture Frame" = "居中截图选框";
 "Open" = "打开";
 "Fit" = "适配";
 "1:1" = "1:1";
@@ -22,32 +34,44 @@
 "Export" = "导出";
 "Inspector" = "检查器";
 "Open Slide or MRXS Folder (⌘O)" = "打开切片或 MRXS 文件夹 (⌘O)";
-"Fit to Window (⌘0)" = "适配窗口 (⌘0)";
 "Fit Slide to Window (⌘0)" = "适配窗口大小 (⌘0)";
 "Actual Pixels 1:1 (⌘1)" = "1:1 原始像素 (⌘1)";
-"Toggle Minimap Navigator (M)" = "显示/隐藏导航缩略图 (M)";
-"Export Current View Snapshot (⌘E)" = "导出当前视野高清图 (⌘E)";
-"Toggle Channels & Info Inspector (⌥⌘I)" = "显示/隐藏荧光通道与信息侧栏 (⌥⌘I)";
+"Toggle Minimap Navigator (⇧⌘M / M)" = "显示或隐藏导航缩略图 (⇧⌘M / M)";
+"Export Snapshot… (⌘E)" = "导出当前视野快照… (⌘E)";
+"Toggle Inspector (⌥⌘I)" = "显示或隐藏检查器 (⌥⌘I)";
 "Zoom Out (⌘-)" = "缩小 (⌘-)";
 "Zoom In (⌘+)" = "放大 (⌘+)";
-"Back" = "返回";
-"Back to Recent Slides" = "返回最近切片";
-"Back to Recent Slides (⌥⌘W)" = "返回欢迎页与最近切片 (⌥⌘W)";
-"Click to enter custom magnification" = "点击手动输入放大倍率";
+"Click to Enter Custom Magnification" = "点击手动输入放大倍率";
+"Custom Magnification" = "自定义放大倍率";
 "Apply Magnification" = "应用放大倍率";
 "Zoom to %lld×" = "缩放到 %lld×";
+"Minimap Navigator" = "导航缩略图";
+"Center Slide" = "居中切片";
+"Pan Left" = "向左平移";
+"Pan Right" = "向右平移";
+"Pan Up" = "向上平移";
+"Pan Down" = "向下平移";
+"%@ slide canvas, %@" = "%@ 切片画布，%@";
 
 /* Welcome & Alerts */
 "Drop a whole-slide image or MRXS folder here to inspect" = "将全景病理/荧光切片或 MRXS 数据文件夹拖入此处浏览";
+"Supported formats: MRXS, SVS, NDPI, OME-TIFF, and TIFF" = "支持格式：MRXS、SVS、NDPI、OME-TIFF 和 TIFF";
 "Recent Slides" = "最近打开的切片";
 "Clear" = "清空";
+"Clear Recent Slides" = "清空最近切片";
+"Clear Recent Slides?" = "确定清空最近切片列表？";
+"This removes all entries from your recent slides history. Your slide files on disk are not affected." = "此操作仅清空最近打开记录，不会删除磁盘上的任何切片文件。";
 "Opening slide…" = "正在打开切片…";
 "Unable to Open Slide" = "无法打开切片";
+"Invalid Magnification" = "放大倍率无效";
+"Enter a positive number such as 10 or 20×." = "请输入大于 0 的数字，例如 10 或 20×。";
+"Auto Contrast Failed" = "自动对比度分析失败";
 "OK" = "好";
 "Open-source MIT microscopy viewer · Research & educational use only — not for clinical diagnosis." = "MIT 开源显微切片阅片器 · 仅供科研与教学浏览，非医疗器械，不用于临床诊断。";
 "OpenLoupe is intended for research and educational microscopy viewing only — not for clinical diagnosis." = "OpenLoupe 仅供科研与教学显微图像浏览，非医疗器械，不可用于临床诊断。";
 
 /* Inspector */
+"Inspector Section" = "检查器分页";
 "Channels" = "通道";
 "Slide Info" = "切片信息";
 "Auto" = "自动对比度";
@@ -71,16 +95,25 @@
 "Thumbnail" = "缩略图";
 "Macro" = "宏观图";
 "Label" = "标签图";
-"Toggle channel visibility" = "显示或隐藏此通道";
-"Change pseudocolor" = "切换伪彩颜色";
-"Click to rename channel" = "点击自定义通道名称";
+"Toggle Channel Visibility" = "显示或隐藏此通道";
+"Show Channel %@" = "显示通道「%@」";
+"Change Pseudocolor" = "切换伪彩颜色";
+"Change Pseudocolor for %@" = "切换「%@」伪彩颜色";
+"Click to Rename Channel" = "点击自定义通道名称";
 "Rename Channel" = "重命名通道";
-"Restore default channel name" = "恢复原始通道名称";
+"Rename Channel %@" = "重命名通道「%@」";
+"Channel Name" = "通道名称";
+"Channel Name for %@" = "「%@」的通道名称";
+"Restore Default Channel Name" = "恢复原始通道名称";
 "Custom Color" = "自定义颜色";
-"Solo this channel (click again to restore)" = "仅查看此通道（再次点击恢复）";
+"Solo Channel (Click Again to Restore)" = "仅查看此通道（再次点击恢复）";
+"Solo Channel %@" = "仅查看通道「%@」";
 "Min" = "黑场";
 "Max" = "白场";
 "γ" = "γ";
+"%@ Minimum Level" = "「%@」黑场阈值";
+"%@ Maximum Level" = "「%@」白场阈值";
+"%@ Gamma" = "「%@」伽马值";
 "Em %lld nm · %lld-bit" = "发射 %lld nm · %lld 位";
 
 /* Scanner Properties */
@@ -124,6 +157,7 @@
 "Output Dimensions" = "输出尺寸";
 
 /* Screenshot & Consistent Capture */
+"Capture Mode" = "截图模式";
 "Capture Screenshot" = "截图";
 "Save Screenshot As…" = "截图另存为…";
 "Copy Screenshot" = "复制截图";
@@ -131,6 +165,7 @@
 "Region & Fixed-Size Capture" = "框选与固定尺寸截图";
 "Choose Screenshot Folder…" = "选择截图保存文件夹…";
 "Screenshot" = "截图";
+"Screenshots" = "截图";
 "Region Capture" = "框选截图";
 "Capture Active Selection (⌘S)" = "截取当前选区 (⌘S)";
 "Capture Current View (⌘S)" = "截取当前视野 (⌘S)";
@@ -148,6 +183,7 @@
 "Current View" = "当前视野";
 "Region" = "框选";
 "Fixed Size" = "固定尺寸";
+"Close Capture Bar" = "关闭截图栏";
 "Close Capture Bar (Esc)" = "关闭截图栏 (Esc)";
 "PNG" = "PNG";
 "TIFF" = "TIFF";
@@ -159,24 +195,30 @@
 "Capture" = "截图";
 "Capture Screenshot (⌘S / Return)" = "立即截图 (⌘S / 回车)";
 "Lock Size" = "锁定尺寸";
-"Lock current box dimensions for consistent capture" = "锁定当前选框长宽，用于一致截图";
-"Redraw capture region" = "重新框选区域";
+"Lock Current Dimensions for Consistent Capture" = "锁定当前选框长宽，用于一致截图";
 "Drag on the slide to draw a box · Hold Shift for square" = "在切片上拖动框选 · 按住 Shift 可画正方形";
 "W" = "宽";
 "H" = "高";
+"Capture Width (%@)" = "截图宽度 (%@)";
+"Capture Height (%@)" = "截图高度 (%@)";
 "Swap Width and Height" = "互换长宽";
 "Center Capture Frame in View" = "将选框居中到当前视野";
 "Fixed pixel viewfinder" = "固定像素取景框";
-"Switch between fixed pixel viewfinder (px) and real tissue size (µm)" = "在固定像素取景框 (px) 与真实组织微米 (µm) 之间切换";
-"Slide lacks µm/px calibration" = "当前切片缺少 µm/px 标定信息";
+"Fixed Size Unit" = "固定尺寸单位";
+"Switch Between Fixed Pixel Viewfinder (px) and Real Tissue Size (µm)" = "在固定像素取景框 (px) 与真实组织微米 (µm) 之间切换";
+"Slide Lacks µm/px Calibration" = "当前切片缺少 µm/px 标定信息";
 "Pixels (Fixed Viewfinder)" = "像素预设（固定取景框）";
 "Physical Size (Tissue µm)" = "物理尺寸预设（组织微米）";
 "Size Presets" = "常用长宽预设";
+"Viewport Capture Resolution" = "当前视野截图分辨率";
+"Region Capture Resolution" = "框选截图分辨率";
+"Physical Capture Resolution" = "物理尺寸截图分辨率";
 "Choose Save Folder…" = "选择保存文件夹…";
 "Show Folder in Finder" = "在访达中打开文件夹";
 "Auto-Save to Folder" = "自动保存到文件夹";
 "Ask Save Location Every Time" = "每次截图询问保存位置";
-"Auto-save destination folder for consecutive screenshots" = "设置连续截图的自动保存文件夹";
+"Auto-Save Destination Folder for Consecutive Screenshots" = "设置连续截图的自动保存文件夹";
+"Screenshot Save Destination: %@" = "截图保存位置：%@";
 "Ask Each Time" = "每次询问";
 "Choose Folder…" = "选择文件夹…";
 "1× Screen Resolution" = "1× 屏幕分辨率";
@@ -196,24 +238,27 @@
 "Language" = "语言";
 "System Default" = "跟随系统";
 "App Language" = "界面语言";
-"Choose Interface Language" = "切换界面语言";
+"Default Format" = "默认格式";
+"Save Folder" = "保存文件夹";
+"Not Set" = "未设置";
+"Choose…" = "选择…";
 "Interface language updates immediately. macOS system menus update on next launch." = "界面语言将立即生效；macOS 系统自带菜单项会在下次启动后同步。";
 
-/* Open Panels & Sandbox */
+/* Open Panels & Folder Access */
 "Open Whole-Slide Image" = "打开全景切片";
 "Select a .mrxs, .svs, .ndpi, .ome.tif, .tif file, or an MRXS data folder." = "请选择 .mrxs、.svs、.ndpi、.ome.tif、.tif 文件，或直接选择 MRXS 同名数据文件夹。";
 "Open MRXS Slide Folder" = "打开 MRXS 数据文件夹";
 "Select the folder containing Slidedat.ini (or the parent folder containing both .mrxs and its data folder)." = "请选择包含 Slidedat.ini 的同名文件夹（或同时包含 .mrxs 与数据文件夹的上级目录）。";
 "Grant Access to MRXS Data Folder" = "授权访问 MRXS 数据文件夹";
 "Grant Folder Access" = "允许访问文件夹";
-"macOS App Sandbox needs your permission to read the companion folder '%@' containing Slidedat.ini and Index.dat." = "macOS 沙盒需要你的授权，才能读取包含 Slidedat.ini 与 Index.dat 的配套文件夹「%@」。";
+"Allow OpenLoupe to read the companion data folder '%@' so this MRXS slide can be opened." = "请允许 OpenLoupe 读取配套数据文件夹「%@」，以完整打开此 MRXS 切片。";
 "Folder access cancelled. You can also drag the '%@' folder directly into OpenLoupe." = "已取消文件夹授权。你也可以直接把「%@」文件夹拖入 OpenLoupe 窗口打开。";
 
 /* Errors */
 "Unsupported slide format: %@" = "不支持的切片格式：%@";
 "File not found: %@" = "未找到文件：%@";
 "Missing companion MRXS data folder '%@'. Keep the .mrxs file and its same-name folder in the same directory." = "缺少配套 MRXS 数据文件夹「%@」。请将 .mrxs 文件与其同名文件夹放在同一目录下。";
-"macOS Sandbox requires permission to read the companion MRXS folder '%@'." = "macOS 沙盒需要你的授权，才能读取配套 MRXS 文件夹「%@」。";
+"OpenLoupe needs permission to read the companion MRXS folder '%@'." = "OpenLoupe 需要访问权限才能读取配套 MRXS 文件夹「%@」。";
 "Invalid slide header: %@" = "切片文件头无效：%@";
 "Invalid or incomplete slide metadata: %@" = "切片元数据无效或不完整：%@";
 "Invalid slide index structure: %@" = "切片索引结构损坏：%@";

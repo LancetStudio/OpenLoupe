@@ -7,6 +7,7 @@ import SwiftUI
 struct CaptureCanvasOverlayView: View {
     var controller: SlideDocumentController
     @State private var flashOpacity: Double = 0.0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var capture: SlideCaptureController { controller.capture }
 
@@ -29,8 +30,12 @@ struct CaptureCanvasOverlayView: View {
         }
         .allowsHitTesting(false)
         .onChange(of: capture.shutterFlashTick) { _, _ in
-            flashOpacity = 0.55
-            withAnimation(.easeOut(duration: 0.24)) {
+            guard !reduceMotion else {
+                flashOpacity = 0.0
+                return
+            }
+            flashOpacity = 0.48
+            withAnimation(.easeOut(duration: 0.22)) {
                 flashOpacity = 0.0
             }
         }
@@ -161,8 +166,9 @@ struct CaptureCanvasOverlayView: View {
         HStack(spacing: 5) {
             if isFixed {
                 Image(systemName: "lock.fill")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(OpenLoupeDesign.primaryTint)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .accessibilityHidden(true)
             }
             Text(badgeText(for: spec))
                 .font(.caption.monospacedDigit().weight(.semibold))
@@ -173,8 +179,8 @@ struct CaptureCanvasOverlayView: View {
         .padding(.vertical, 4)
         .background(
             Capsule()
-                .fill(Color.black.opacity(0.74))
-                .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.5))
+                .fill(Color.black.opacity(0.76))
+                .overlay(Capsule().stroke(Color.white.opacity(0.20), lineWidth: 0.5))
         )
         .shadow(color: .black.opacity(0.25), radius: 4, y: 1)
         .position(x: badgeX, y: badgeY)
@@ -202,7 +208,8 @@ struct CaptureCanvasOverlayView: View {
         HStack(spacing: 8) {
             Image(systemName: "viewfinder")
                 .font(.subheadline.weight(.semibold))
-                .foregroundStyle(OpenLoupeDesign.primaryTint)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
             Text("Drag on the slide to select a capture region")
                 .font(.subheadline.weight(.medium))
         }
@@ -231,16 +238,22 @@ struct CaptureCanvasOverlayView: View {
 
 struct CaptureFloatingControlsLayer: View {
     var controller: SlideDocumentController
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var capture: SlideCaptureController { controller.capture }
 
     private var avoidTopLeftHUDOverlapPadding: CGFloat {
         guard controller.showHUD,
+              controller.currentScaleBar != nil,
               controller.canvasPointSize.width > 10,
               controller.canvasPointSize.width < 660 else {
             return 0
         }
-        return 70
+        return 46
+    }
+
+    private var cardTransition: AnyTransition {
+        reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top))
     }
 
     var body: some View {
@@ -248,19 +261,22 @@ struct CaptureFloatingControlsLayer: View {
             VStack(spacing: 10) {
                 HStack(alignment: .top) {
                     Spacer(minLength: 0)
-                    VStack(alignment: .trailing, spacing: 10) {
-                        if capture.isOverlayActive {
-                            CaptureControlCard(controller: controller)
-                                .transition(.opacity.combined(with: .move(edge: .top)))
-                        }
-                        if let toast = capture.toast {
-                            CaptureToastCard(
-                                toast: toast,
-                                onReveal: { url in capture.revealFileInFinder(url) },
-                                onCopyFile: { url in capture.copySavedFileToClipboard(url) },
-                                onDismiss: { capture.dismissToast() }
-                            )
-                            .transition(.opacity.combined(with: .move(edge: .top)))
+                    GlassGroupContainer(spacing: 10) {
+                        VStack(alignment: .trailing, spacing: 10) {
+                            if capture.isOverlayActive {
+                                CaptureControlCard(controller: controller)
+                                    .transition(cardTransition)
+                            }
+                            if let toast = capture.toast {
+                                CaptureToastCard(
+                                    toast: toast,
+                                    onReveal: { url in capture.revealFileInFinder(url) },
+                                    onCopyFile: { url in capture.copySavedFileToClipboard(url) },
+                                    onDismiss: { capture.dismissToast() },
+                                    onHoverChanged: { hovered in capture.setToastHovered(hovered) }
+                                )
+                                .transition(cardTransition)
+                            }
                         }
                     }
                     .padding(.top, avoidTopLeftHUDOverlapPadding)
@@ -276,14 +292,14 @@ struct CaptureFloatingControlsLayer: View {
                     Label("Bring Capture Frame Here", systemImage: "scope")
                         .font(.subheadline.weight(.semibold))
                         .padding(.horizontal, 16)
-                        .padding(.vertical, 9)
+                        .padding(.vertical, 8)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(InteractiveIconButtonStyle(minHeight: 34))
                 .floatingGlassCapsule(interactive: true)
             }
         }
-        .animation(.easeOut(duration: 0.16), value: capture.isOverlayActive)
-        .animation(.easeOut(duration: 0.18), value: capture.toast)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: capture.isOverlayActive)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: capture.toast)
     }
 }
 
@@ -317,18 +333,28 @@ private struct CaptureControlCard: View {
         )
     }
 
+    private var unitBinding: Binding<FixedCaptureUnit> {
+        Binding(
+            get: { capture.effectiveFixedUnit },
+            set: { newValue in
+                commitDimensionInputs()
+                capture.fixedUnit = newValue
+            }
+        )
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             // Row 1: Mode switcher + close button
             HStack(spacing: 8) {
-                CompactCapsuleSegmentedControl(
-                    options: [
-                        (.viewport, "Current View"),
-                        (.freeRegion, "Region"),
-                        (.fixedSize, "Fixed Size")
-                    ],
-                    selection: modeBinding
-                )
+                Picker("Capture Mode", selection: modeBinding) {
+                    Text("Current View").tag(SlideCaptureMode.viewport)
+                    Text("Region").tag(SlideCaptureMode.freeRegion)
+                    Text("Fixed Size").tag(SlideCaptureMode.fixedSize)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.regular)
 
                 Button {
                     focusedField = nil
@@ -337,11 +363,9 @@ private struct CaptureControlCard: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 24)
-                        .background(Circle().fill(Color.primary.opacity(0.08)))
-                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(InteractiveIconButtonStyle(minWidth: 26, minHeight: 26, showsRestingFill: true))
+                .accessibilityLabel("Close Capture Bar")
                 .help("Close Capture Bar (Esc)")
             }
 
@@ -353,14 +377,14 @@ private struct CaptureControlCard: View {
 
             // Row 3: Format, scale bar, destination folder
             HStack(spacing: 8) {
-                CompactCapsuleSegmentedControl(
-                    options: [
-                        (.png, "PNG"),
-                        (.tiff, "TIFF")
-                    ],
-                    selection: formatBinding
-                )
-                .frame(width: 106)
+                Picker("File Format", selection: formatBinding) {
+                    Text("PNG").tag(CaptureFileFormat.png)
+                    Text("TIFF").tag(CaptureFileFormat.tiff)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(width: 108)
 
                 Button {
                     capture.includeScaleBar.toggle()
@@ -368,21 +392,17 @@ private struct CaptureControlCard: View {
                     HStack(spacing: 4) {
                         Image(systemName: "ruler")
                             .font(.system(size: 11, weight: .medium))
+                            .accessibilityHidden(true)
                         Text("Scale Bar")
                             .font(.caption.weight(.medium))
                     }
                     .foregroundStyle(scaleBarActive ? OpenLoupeDesign.primaryTint : Color.secondary)
                     .padding(.horizontal, 9)
-                    .frame(height: 26)
-                    .background(
-                        Capsule()
-                            .fill(scaleBarActive ? OpenLoupeDesign.primaryTint.opacity(0.15) : Color.primary.opacity(0.06))
-                    )
-                    .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(InteractiveIconButtonStyle(minHeight: 26, showsRestingFill: true, isActive: scaleBarActive))
                 .disabled(!capture.canUseMicrons)
-                .opacity(capture.canUseMicrons ? 1.0 : 0.45)
+                .accessibilityLabel("Include Calibrated Scale Bar")
+                .accessibilityAddTraits(scaleBarActive ? .isSelected : [])
                 .help("Include Calibrated Scale Bar")
 
                 Spacer(minLength: 4)
@@ -397,8 +417,9 @@ private struct CaptureControlCard: View {
                     capture.captureToClipboard()
                 } label: {
                     Label("Copy", systemImage: "doc.on.doc")
+                        .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(SoftCapsuleButtonStyle(height: 32))
+                .softCapsuleActionButton(controlSize: .regular)
                 .disabled(!capture.canCaptureCurrentSelection)
                 .help("Copy Screenshot to Clipboard (⇧⌘C)")
 
@@ -407,13 +428,10 @@ private struct CaptureControlCard: View {
                     capture.captureSaveAs()
                 } label: {
                     Image(systemName: "square.and.arrow.down")
-                        .font(.system(size: 13, weight: .medium))
-                        .frame(width: 34, height: 32)
-                        .background(Capsule().fill(Color.gray.opacity(0.12)))
-                        .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .softCapsuleActionButton(controlSize: .regular)
                 .disabled(!capture.canCaptureCurrentSelection)
+                .accessibilityLabel("Save Screenshot As…")
                 .help("Save Screenshot As… (⇧⌘S)")
 
                 Button {
@@ -424,14 +442,15 @@ private struct CaptureControlCard: View {
                         capture.isCapturing ? "Rendering…" : captureButtonTitle,
                         systemImage: capture.isCapturing ? "hourglass" : "camera.fill"
                     )
+                    .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(ProminentCapsuleButtonStyle(height: 32))
+                .prominentCapsuleActionButton(controlSize: .regular)
                 .disabled(!capture.canCaptureCurrentSelection)
                 .help("Capture Screenshot (⌘S / Return)")
             }
         }
         .padding(12)
-        .frame(width: 404)
+        .frame(width: 416)
         .floatingGlassCard(cornerRadius: 18)
         .onAppear {
             syncDimensionDraftsFromController()
@@ -514,6 +533,7 @@ private struct CaptureControlCard: View {
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
+                .accessibilityLabel("Viewport Capture Resolution")
 
                 Spacer(minLength: 4)
 
@@ -546,6 +566,7 @@ private struct CaptureControlCard: View {
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
+                    .accessibilityLabel("Region Capture Resolution")
 
                     Text("\(spec.outputWidth) × \(spec.outputHeight) px")
                         .font(.caption.monospacedDigit())
@@ -560,17 +581,15 @@ private struct CaptureControlCard: View {
                         HStack(spacing: 3) {
                             Image(systemName: "lock")
                                 .font(.system(size: 10, weight: .semibold))
+                                .accessibilityHidden(true)
                             Text("Lock Size")
                                 .font(.caption.weight(.medium))
                         }
                         .foregroundStyle(OpenLoupeDesign.primaryTint)
-                        .padding(.horizontal, 8)
-                        .frame(height: 24)
-                        .background(Capsule().fill(OpenLoupeDesign.primaryTint.opacity(0.14)))
-                        .contentShape(Capsule())
+                        .padding(.horizontal, 9)
                     }
-                    .buttonStyle(.plain)
-                    .help("Lock current box dimensions for consistent capture")
+                    .buttonStyle(InteractiveIconButtonStyle(minHeight: 26, isActive: true))
+                    .help("Lock Current Dimensions for Consistent Capture")
 
                     Button {
                         capture.clearFreeRegion()
@@ -578,48 +597,64 @@ private struct CaptureControlCard: View {
                         Image(systemName: "arrow.counterclockwise")
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(.secondary)
-                            .frame(width: 24, height: 24)
-                            .background(Circle().fill(Color.primary.opacity(0.07)))
-                            .contentShape(Circle())
                     }
-                    .buttonStyle(.plain)
-                    .help("Redraw capture region")
+                    .buttonStyle(InteractiveIconButtonStyle(minWidth: 26, minHeight: 26, showsRestingFill: true))
+                    .accessibilityLabel("Redraw Capture Region")
+                    .help("Redraw Capture Region")
                 }
             } else {
                 HStack(spacing: 6) {
                     Image(systemName: "hand.draw")
                         .font(.caption)
-                        .foregroundStyle(OpenLoupeDesign.primaryTint)
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
                     Text("Drag on the slide to draw a box · Hold Shift for square")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
-                .frame(height: 24)
+                .frame(minHeight: 26)
             }
 
         case .fixedSize:
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
-                    dimensionInputBox(label: "W", text: $widthDraft, field: .width)
+                    dimensionInputBox(
+                        label: "W",
+                        accessibilityName: AppLanguageStore.shared.format("Capture Width (%@)", unitLabel),
+                        text: $widthDraft,
+                        field: .width
+                    )
 
                     Button {
                         commitDimensionInputs()
                         capture.swapFixedDimensions()
                     } label: {
                         Image(systemName: "arrow.left.arrow.right")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(.secondary)
-                            .frame(width: 22, height: 24)
-                            .background(Circle().fill(Color.primary.opacity(0.07)))
-                            .contentShape(Circle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(InteractiveIconButtonStyle(minWidth: 26, minHeight: 26, showsRestingFill: true))
+                    .accessibilityLabel("Swap Width and Height")
                     .help("Swap Width and Height")
 
-                    dimensionInputBox(label: "H", text: $heightDraft, field: .height)
+                    dimensionInputBox(
+                        label: "H",
+                        accessibilityName: AppLanguageStore.shared.format("Capture Height (%@)", unitLabel),
+                        text: $heightDraft,
+                        field: .height
+                    )
 
-                    unitTogglePill
+                    Picker("Fixed Size Unit", selection: unitBinding) {
+                        Text("px").tag(FixedCaptureUnit.pixels)
+                        Text("µm").tag(FixedCaptureUnit.microns)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(width: 72)
+                    .disabled(!capture.canUseMicrons)
+                    .help(capture.canUseMicrons ? "Switch Between Fixed Pixel Viewfinder (px) and Real Tissue Size (µm)" : "Slide Lacks µm/px Calibration")
 
                     presetsMenu
 
@@ -629,11 +664,9 @@ private struct CaptureControlCard: View {
                         Image(systemName: "scope")
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(.secondary)
-                            .frame(width: 26, height: 26)
-                            .background(Circle().fill(Color.primary.opacity(0.07)))
-                            .contentShape(Circle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(InteractiveIconButtonStyle(minWidth: 26, minHeight: 26, showsRestingFill: true))
+                    .accessibilityLabel("Center Capture Frame in View")
                     .help("Center Capture Frame in View")
                 }
 
@@ -658,6 +691,7 @@ private struct CaptureControlCard: View {
                         }
                         .menuStyle(.borderlessButton)
                         .fixedSize()
+                        .accessibilityLabel("Physical Capture Resolution")
                     } else {
                         Text("Fixed pixel viewfinder")
                             .font(.caption)
@@ -677,17 +711,28 @@ private struct CaptureControlCard: View {
         }
     }
 
-    private func dimensionInputBox(label: LocalizedStringKey, text: Binding<String>, field: DimensionField) -> some View {
+    private var unitLabel: String {
+        capture.effectiveFixedUnit == .microns ? "µm" : "px"
+    }
+
+    private func dimensionInputBox(
+        label: LocalizedStringKey,
+        accessibilityName: String,
+        text: Binding<String>,
+        field: DimensionField
+    ) -> some View {
         HStack(spacing: 4) {
             Text(label)
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.secondary)
-            TextField("", text: text)
+                .accessibilityHidden(true)
+            TextField(accessibilityName, text: text)
                 .textFieldStyle(.plain)
                 .font(.caption.monospacedDigit().weight(.medium))
                 .multilineTextAlignment(.trailing)
-                .frame(width: 54)
+                .frame(width: 52)
                 .focused($focusedField, equals: field)
+                .accessibilityLabel(accessibilityName)
                 .onSubmit {
                     commitDimensionInputs()
                     focusedField = nil
@@ -706,43 +751,10 @@ private struct CaptureControlCard: View {
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(
-                    focusedField == field ? OpenLoupeDesign.primaryTint.opacity(0.8) : Color.primary.opacity(0.10),
-                    lineWidth: focusedField == field ? 1.2 : 0.5
+                    focusedField == field ? OpenLoupeDesign.primaryTint.opacity(0.85) : Color.primary.opacity(0.14),
+                    lineWidth: focusedField == field ? 1.25 : 0.5
                 )
         )
-    }
-
-    private var unitTogglePill: some View {
-        HStack(spacing: 2) {
-            unitButton(unit: .pixels, label: "px", enabled: true)
-            unitButton(unit: .microns, label: "µm", enabled: capture.canUseMicrons)
-        }
-        .padding(2)
-        .background(Capsule().fill(Color.primary.opacity(0.08)))
-        .help(capture.canUseMicrons ? "Switch between fixed pixel viewfinder (px) and real tissue size (µm)" : "Slide lacks µm/px calibration")
-    }
-
-    private func unitButton(unit: FixedCaptureUnit, label: String, enabled: Bool) -> some View {
-        let selected = (capture.effectiveFixedUnit == unit)
-        return Button {
-            commitDimensionInputs()
-            capture.fixedUnit = unit
-        } label: {
-            Text(label)
-                .font(.caption.weight(selected ? .semibold : .medium))
-                .foregroundStyle(selected ? .white : (enabled ? Color.primary : Color.secondary.opacity(0.45)))
-                .frame(width: 30, height: 22)
-                .background(
-                    Group {
-                        if selected {
-                            Capsule().fill(OpenLoupeDesign.primaryTint)
-                        }
-                    }
-                )
-                .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .disabled(!enabled)
     }
 
     private var presetsMenu: some View {
@@ -778,6 +790,7 @@ private struct CaptureControlCard: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
+        .accessibilityLabel("Size Presets")
         .help("Size Presets")
     }
 
@@ -826,8 +839,9 @@ private struct CaptureControlCard: View {
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: capture.alwaysAskSaveLocation ? "questionmark.folder" : "folder.fill")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(OpenLoupeDesign.primaryTint)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
                 Text(destinationLabel)
                     .font(.caption.weight(.medium))
                     .lineLimit(1)
@@ -836,10 +850,10 @@ private struct CaptureControlCard: View {
                 if !capture.alwaysAskSaveLocation && capture.savedCountThisSession > 0 {
                     Text("\(capture.savedCountThisSession)")
                         .font(.caption2.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(.primary)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
-                        .background(Capsule().fill(OpenLoupeDesign.primaryTint))
+                        .background(Capsule().fill(Color.primary.opacity(0.12)))
                 }
             }
             .padding(.horizontal, 8)
@@ -849,7 +863,8 @@ private struct CaptureControlCard: View {
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
-        .help("Auto-save destination folder for consecutive screenshots")
+        .accessibilityLabel(AppLanguageStore.shared.format("Screenshot Save Destination: %@", destinationLabel))
+        .help("Auto-Save Destination Folder for Consecutive Screenshots")
     }
 
     private var destinationLabel: String {
@@ -864,11 +879,12 @@ private struct CaptureControlCard: View {
             Text(title)
                 .font(.caption.weight(.medium))
             Image(systemName: "chevron.up.chevron.down")
-                .font(.system(size: 8.5, weight: .semibold))
+                .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
         }
         .padding(.horizontal, 8)
-        .frame(height: 24)
+        .frame(height: 26)
         .background(Capsule().fill(Color.primary.opacity(0.07)))
     }
 
@@ -945,51 +961,14 @@ private struct CaptureControlCard: View {
     }
 }
 
-// MARK: - Compact Segmented Pill for Floating Bar
-
-private struct CompactCapsuleSegmentedControl<Selection: Hashable & Identifiable>: View {
-    let options: [(Selection, LocalizedStringKey)]
-    @Binding var selection: Selection
-
-    var body: some View {
-        HStack(spacing: 2) {
-            ForEach(options, id: \.0.id) { item, title in
-                let selected = (item == selection)
-                Button {
-                    withAnimation(.easeOut(duration: 0.14)) {
-                        selection = item
-                    }
-                } label: {
-                    Text(title)
-                        .font(.caption.weight(selected ? .semibold : .medium))
-                        .foregroundStyle(selected ? .white : .primary)
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 22)
-                        .background(
-                            Group {
-                                if selected {
-                                    Capsule().fill(OpenLoupeDesign.primaryTint)
-                                }
-                            }
-                        )
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(2)
-        .background(Capsule().fill(Color.primary.opacity(0.08)))
-    }
-}
-
-// MARK: - Capture Confirmation Toast Card
+// MARK: - Capture Confirmation Toast Card (Hover-Pause & Multi-Line Error Safe)
 
 private struct CaptureToastCard: View {
     let toast: CaptureToast
     let onReveal: (URL) -> Void
     let onCopyFile: (URL) -> Void
     let onDismiss: () -> Void
+    let onHoverChanged: (Bool) -> Void
 
     var body: some View {
         HStack(spacing: 10) {
@@ -1008,6 +987,7 @@ private struct CaptureToastCard: View {
                     .font(.title3)
                     .foregroundStyle(toast.isError ? .red : .green)
                     .frame(width: 30, height: 30)
+                    .accessibilityHidden(true)
             }
 
             VStack(alignment: .leading, spacing: 2) {
@@ -1018,7 +998,8 @@ private struct CaptureToastCard: View {
                 Text(toast.subtitle)
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .lineLimit(toast.isError ? 3 : 1)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Spacer(minLength: 4)
@@ -1029,11 +1010,9 @@ private struct CaptureToastCard: View {
                 } label: {
                     Image(systemName: "folder")
                         .font(.system(size: 12, weight: .medium))
-                        .frame(width: 26, height: 26)
-                        .background(Circle().fill(Color.primary.opacity(0.08)))
-                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(InteractiveIconButtonStyle(minWidth: 26, minHeight: 26, showsRestingFill: true))
+                .accessibilityLabel("Show in Finder")
                 .help("Show in Finder")
 
                 Button {
@@ -1041,27 +1020,27 @@ private struct CaptureToastCard: View {
                 } label: {
                     Image(systemName: "doc.on.doc")
                         .font(.system(size: 11.5, weight: .medium))
-                        .frame(width: 26, height: 26)
-                        .background(Circle().fill(Color.primary.opacity(0.08)))
-                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(InteractiveIconButtonStyle(minWidth: 26, minHeight: 26, showsRestingFill: true))
+                .accessibilityLabel("Copy to Clipboard")
                 .help("Copy to Clipboard")
             }
 
             Button(action: onDismiss) {
                 Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(.secondary)
-                    .frame(width: 20, height: 20)
-                    .contentShape(Circle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(InteractiveIconButtonStyle(minWidth: 26, minHeight: 26))
+            .accessibilityLabel("Dismiss")
             .help("Dismiss")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
-        .frame(width: 360)
+        .frame(width: 376)
         .floatingGlassCard(cornerRadius: 16)
+        .onHover { hovering in
+            onHoverChanged(hovering)
+        }
     }
 }

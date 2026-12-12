@@ -6,6 +6,19 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @Bindable var controller: SlideDocumentController
     @State private var isDropTargeted = false
+    @State private var showClearRecentsConfirmation = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var inspectorPresentedBinding: Binding<Bool> {
+        Binding(
+            get: { controller.metadata != nil && controller.showInspector },
+            set: { newValue in
+                if controller.metadata != nil {
+                    controller.showInspector = newValue
+                }
+            }
+        )
+    }
 
     var body: some View {
         ZStack {
@@ -31,10 +44,12 @@ struct ContentView: View {
             }
         }
         .frame(minWidth: 900, minHeight: 600)
-        .navigationTitle(controller.metadata?.title ?? "OpenLoupe")
+        .navigationTitle(controller.metadata?.title ?? "")
         .navigationSubtitle(subtitleText)
-        .toolbar {
-            viewerToolbar
+        .inspector(isPresented: inspectorPresentedBinding) {
+            InspectorSidebarView(controller: controller)
+                .inspectorColumnWidth(min: 280, ideal: 316, max: 420)
+                .environment(\.locale, AppLanguageStore.shared.effectiveLocale)
         }
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleDrop(providers: providers)
@@ -50,6 +65,18 @@ struct ContentView: View {
             Button("OK", role: .cancel) { controller.errorMessage = nil }
         } message: {
             Text(controller.errorMessage ?? "")
+        }
+        .confirmationDialog(
+            "Clear Recent Slides?",
+            isPresented: $showClearRecentsConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Clear Recent Slides", role: .destructive) {
+                controller.clearRecentSlides()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This removes all entries from your recent slides history. Your slide files on disk are not affected.")
         }
     }
 
@@ -71,27 +98,75 @@ struct ContentView: View {
     // MARK: - Viewer Workspace
 
     private var viewerWorkspace: some View {
-        HStack(spacing: 0) {
-            ZStack {
-                SlideMetalCanvasView(controller: controller)
-                    .ignoresSafeArea(.container, edges: .bottom)
+        ZStack {
+            SlideMetalCanvasView(controller: controller)
+                .ignoresSafeArea(.container, edges: .bottom)
 
-                CaptureCanvasOverlayView(controller: controller)
-                    .ignoresSafeArea(.container, edges: .bottom)
+            CaptureCanvasOverlayView(controller: controller)
+                .ignoresSafeArea(.container, edges: .bottom)
 
-                if controller.showHUD {
-                    ViewerHUDOverlay(controller: controller)
-                }
-
-                CaptureFloatingControlsLayer(controller: controller)
+            if controller.showHUD {
+                ViewerHUDOverlay(controller: controller)
             }
 
-            if controller.showInspector {
-                InspectorSidebarView(controller: controller)
-                    .transition(.move(edge: .trailing))
+            CaptureFloatingControlsLayer(controller: controller)
+        }
+        .toolbar(id: "OpenLoupeViewerToolbar") {
+            ToolbarItem(id: "back", placement: .navigation) {
+                Button {
+                    controller.closeSlide()
+                } label: {
+                    Label("Close Slide", systemImage: "chevron.backward")
+                }
+                .help("Close Slide (⇧⌘W)")
+            }
+
+            ToolbarItem(id: "open", placement: .navigation) {
+                Button {
+                    controller.openPanelForFile()
+                } label: {
+                    Label("Open", systemImage: "folder")
+                }
+                .help("Open Slide or MRXS Folder (⌘O)")
+            }
+
+            ToolbarItem(id: "navigator", placement: .primaryAction) {
+                Toggle(isOn: $controller.showMinimap) {
+                    Label("Navigator", systemImage: controller.showMinimap ? "map.fill" : "map")
+                }
+                .help("Toggle Minimap Navigator (⇧⌘M / M)")
+            }
+
+            ToolbarItem(id: "screenshot", placement: .primaryAction) {
+                ToolbarQuickCaptureButton(capture: controller.capture)
+            }
+
+            ToolbarItem(id: "regionCapture", placement: .primaryAction) {
+                Toggle(isOn: Binding(
+                    get: { controller.capture.isOverlayActive },
+                    set: { _ in controller.capture.toggleOverlay() }
+                )) {
+                    Label("Region Capture", systemImage: "viewfinder")
+                }
+                .help("Region & Fixed-Size Capture (⇧⌘E / C)")
+            }
+
+            ToolbarItem(id: "export", placement: .primaryAction) {
+                Button {
+                    controller.showExportSheet = true
+                } label: {
+                    Label("Export…", systemImage: "arrow.down.doc")
+                }
+                .help("Export Snapshot… (⌘E)")
+            }
+
+            ToolbarItem(id: "inspector", placement: .primaryAction) {
+                Toggle(isOn: $controller.showInspector) {
+                    Label("Inspector", systemImage: "sidebar.right")
+                }
+                .help("Toggle Inspector (⌥⌘I)")
             }
         }
-        .animation(.easeOut(duration: 0.16), value: controller.showInspector)
     }
 
     // MARK: - Welcome Workspace
@@ -107,6 +182,7 @@ struct ContentView: View {
                         .frame(width: 84, height: 84)
                         .clipShape(RoundedRectangle(cornerRadius: 19, style: .continuous))
                         .shadow(color: .black.opacity(0.08), radius: 8, y: 2)
+                        .accessibilityHidden(true)
 
                     VStack(spacing: 6) {
                         Text("OpenLoupe")
@@ -122,15 +198,17 @@ struct ContentView: View {
                             controller.openPanelForFile()
                         } label: {
                             Label("Open Slide…", systemImage: "doc.badge.plus")
+                                .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(ProminentCapsuleButtonStyle(height: 38))
+                        .prominentCapsuleActionButton(controlSize: .large)
 
                         Button {
                             controller.openPanelForFolder()
                         } label: {
                             Label("Open MRXS Folder…", systemImage: "folder")
+                                .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(SoftCapsuleButtonStyle(height: 38))
+                        .softCapsuleActionButton(controlSize: .large)
                     }
                     .frame(maxWidth: 420)
 
@@ -141,9 +219,11 @@ struct ContentView: View {
                                 .foregroundStyle(.secondary)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 4)
-                                .background(Capsule().fill(Color.primary.opacity(0.055)))
+                                .background(Capsule().fill(Color.primary.opacity(0.06)))
                         }
                     }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Supported formats: MRXS, SVS, NDPI, OME-TIFF, and TIFF")
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 12)
@@ -155,13 +235,18 @@ struct ContentView: View {
                         HStack {
                             Text("Recent Slides")
                                 .font(OpenLoupeDesign.sectionTitleFont)
+                                .accessibilityAddTraits(.isHeader)
                             Spacer()
-                            Button("Clear") {
-                                controller.clearRecentSlides()
+                            Button {
+                                showClearRecentsConfirmation = true
+                            } label: {
+                                Text("Clear")
+                                    .font(OpenLoupeDesign.rowDetailFont.weight(.medium))
+                                    .foregroundStyle(OpenLoupeDesign.primaryTint)
+                                    .padding(.horizontal, 10)
                             }
-                            .buttonStyle(.plain)
-                            .font(OpenLoupeDesign.rowDetailFont)
-                            .foregroundStyle(OpenLoupeDesign.primaryTint)
+                            .buttonStyle(InteractiveIconButtonStyle(minWidth: 44, minHeight: 26))
+                            .accessibilityLabel("Clear Recent Slides")
                         }
 
                         VStack(spacing: 6) {
@@ -172,33 +257,28 @@ struct ContentView: View {
                                     HStack(spacing: 10) {
                                         Text(entry.formatLabel)
                                             .font(.caption2.monospaced().weight(.semibold))
-                                            .foregroundStyle(OpenLoupeDesign.primaryTint)
+                                            .foregroundStyle(.secondary)
                                             .padding(.horizontal, 8)
                                             .padding(.vertical, 3)
-                                            .background(Capsule().fill(OpenLoupeDesign.primaryTint.opacity(0.12)))
+                                            .background(Capsule().fill(Color.primary.opacity(0.07)))
 
                                         Text(entry.title)
                                             .font(OpenLoupeDesign.rowTitleFont)
+                                            .foregroundStyle(.primary)
                                             .lineLimit(1)
 
                                         Spacer()
 
                                         Image(systemName: "chevron.right")
                                             .font(.caption.weight(.semibold))
-                                            .foregroundStyle(.tertiary)
+                                            .foregroundStyle(.secondary)
+                                            .accessibilityHidden(true)
                                     }
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 9)
-                                    .background(
-                                        RoundedRectangle(
-                                            cornerRadius: OpenLoupeDesign.rowHighlightCornerRadius,
-                                            style: .continuous
-                                        )
-                                        .fill(Color.primary.opacity(0.04))
-                                    )
-                                    .contentShape(Rectangle())
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(InteractiveRowButtonStyle())
+                                .accessibilityLabel("\(entry.title), \(entry.formatLabel)")
                             }
                         }
                     }
@@ -207,7 +287,7 @@ struct ContentView: View {
 
                 Text("Open-source MIT microscopy viewer · Research & educational use only — not for clinical diagnosis.")
                     .font(.caption)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .padding(.top, 4)
             }
@@ -216,6 +296,16 @@ struct ContentView: View {
             .frame(maxWidth: .infinity)
         }
         .background(.background)
+        .toolbar {
+            ToolbarItem(placement: .navigation) {
+                Button {
+                    controller.openPanelForFile()
+                } label: {
+                    Label("Open", systemImage: "folder")
+                }
+                .help("Open Slide or MRXS Folder (⌘O)")
+            }
+        }
     }
 
     private var loadingOverlay: some View {
@@ -227,70 +317,9 @@ struct ContentView: View {
         }
         .padding(22)
         .floatingGlassCard(cornerRadius: OpenLoupeDesign.floatingCardCornerRadius)
-    }
-
-    // MARK: - Toolbar
-
-    @ToolbarContentBuilder
-    private var viewerToolbar: some ToolbarContent {
-        if controller.metadata != nil {
-            ToolbarItem(placement: .navigation) {
-                Button {
-                    controller.closeSlide()
-                } label: {
-                    Label("Back", systemImage: "chevron.backward")
-                }
-                .help("Back to Recent Slides (⌥⌘W)")
-            }
-        }
-
-        ToolbarItem(placement: .navigation) {
-            Button {
-                controller.openPanelForFile()
-            } label: {
-                Label("Open", systemImage: "folder")
-            }
-            .help("Open Slide or MRXS Folder (⌘O)")
-        }
-
-        if controller.metadata != nil {
-            ToolbarItemGroup(placement: .primaryAction) {
-                Button {
-                    controller.showMinimap.toggle()
-                } label: {
-                    Label("Navigator", systemImage: controller.showMinimap ? "map.fill" : "map")
-                }
-                .help("Toggle Minimap Navigator (M)")
-
-                ToolbarQuickCaptureButton(capture: controller.capture)
-
-                Button {
-                    controller.capture.toggleOverlay()
-                } label: {
-                    Label("Region Capture", systemImage: "viewfinder")
-                        .foregroundStyle(controller.capture.isOverlayActive ? OpenLoupeDesign.primaryTint : Color.primary)
-                }
-                .help("Region & Fixed-Size Capture (⇧⌘E / C)")
-
-                Button {
-                    controller.showExportSheet = true
-                } label: {
-                    Label("Export", systemImage: "square.and.arrow.up")
-                }
-                .help("Export Current View Snapshot (⌘E)")
-
-                Button {
-                    controller.showInspector.toggle()
-                } label: {
-                    Label("Inspector", systemImage: "sidebar.right")
-                }
-                .help("Toggle Channels & Info Inspector (⌥⌘I)")
-            }
-        } else {
-            ToolbarItem(placement: .primaryAction) {
-                ToolbarLanguageMenuButton()
-            }
-        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Opening slide…")
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: controller.isLoading)
     }
 
     // MARK: - Drag & Drop
@@ -314,40 +343,6 @@ struct ContentView: View {
             }
         }
         return true
-    }
-}
-
-// MARK: - Welcome Toolbar Language Switcher
-
-private struct ToolbarLanguageMenuButton: View {
-    private var languageStore: AppLanguageStore { AppLanguageStore.shared }
-
-    var body: some View {
-        Menu {
-            ForEach(AppLanguage.allCases) { option in
-                Button {
-                    languageStore.language = option
-                } label: {
-                    HStack {
-                        Text(label(for: option))
-                        if languageStore.language == option {
-                            Image(systemName: "checkmark")
-                        }
-                    }
-                }
-            }
-        } label: {
-            Label("Language", systemImage: "globe")
-        }
-        .help("Choose Interface Language")
-    }
-
-    private func label(for option: AppLanguage) -> String {
-        switch option {
-        case .system: return languageStore.string("System Default")
-        case .zhHans: return "简体中文"
-        case .english: return "English"
-        }
     }
 }
 
@@ -397,8 +392,16 @@ private struct ViewerHUDOverlay: View {
         let draft = magnificationDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         isEditingMagnification = false
         isMagnificationFieldFocused = false
-        if !draft.isEmpty {
-            controller.applyMagnificationInput(draft)
+        guard !draft.isEmpty else { return }
+        if !controller.applyMagnificationInput(draft) {
+            NSSound.beep()
+            controller.capture.showToast(
+                title: AppLanguageStore.shared.string("Invalid Magnification"),
+                subtitle: AppLanguageStore.shared.string("Enter a positive number such as 10 or 20×."),
+                savedFileURL: nil,
+                previewImage: nil,
+                isError: true
+            )
         }
     }
 
@@ -414,36 +417,37 @@ private struct ViewerHUDOverlay: View {
 
     var body: some View {
         VStack {
-            // Top-left floating status & calibrated scale card
-            HStack(alignment: .top) {
-                if let meta = controller.metadata {
-                    TopSlideStatusHUD(
-                        formatLabel: meta.format.shortLabel,
-                        dimensionsText: "\(meta.baseWidth.formatted()) × \(meta.baseHeight.formatted())",
-                        scaleBar: controller.currentScaleBar
-                    )
+            // Top-left floating calibrated scale bar (only shown when physical µm/px calibration exists)
+            if let scaleBar = controller.currentScaleBar {
+                HStack(alignment: .top) {
+                    TopSlideScaleHUD(scaleBar: scaleBar)
+                    Spacer()
                 }
-                Spacer()
             }
 
             Spacer()
 
-            // Bottom floating glass capsule bar + bottom-right minimap card
-            HStack(alignment: .bottom, spacing: 14) {
-                bottomControlCapsule
+            // Bottom floating glass capsule bar + bottom-right minimap card grouped in one GlassEffectContainer
+            GlassGroupContainer(spacing: 14) {
+                HStack(alignment: .bottom, spacing: 14) {
+                    bottomControlCapsule
 
-                Spacer()
+                    Spacer()
 
-                if controller.showMinimap, let meta = controller.metadata {
-                    MinimapNavigatorView(
-                        overviewImage: controller.overviewImage,
-                        slideWidth: meta.baseWidth,
-                        slideHeight: meta.baseHeight,
-                        visibleRect: controller.viewport.visibleLevel0Rect(viewSize: controller.canvasPointSize),
-                        onJump: { normPt in
-                            controller.jumpToNormalizedPoint(normPt)
-                        }
-                    )
+                    if controller.showMinimap, let meta = controller.metadata {
+                        MinimapNavigatorView(
+                            overviewImage: controller.overviewImage,
+                            slideWidth: meta.baseWidth,
+                            slideHeight: meta.baseHeight,
+                            visibleRect: controller.viewport.visibleLevel0Rect(viewSize: controller.canvasPointSize),
+                            onJump: { normPt in
+                                controller.jumpToNormalizedPoint(normPt)
+                            },
+                            onPanByPoints: { delta in
+                                controller.pan(deltaViewPoints: delta)
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -461,10 +465,9 @@ private struct ViewerHUDOverlay: View {
             } label: {
                 Image(systemName: "minus")
                     .font(.system(size: 13, weight: .medium))
-                    .frame(width: 28, height: 28)
-                    .contentShape(Circle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(InteractiveIconButtonStyle(minWidth: 28, minHeight: 28))
+            .accessibilityLabel("Zoom Out")
             .help("Zoom Out (⌘-)")
 
             magnificationInputPill
@@ -475,10 +478,9 @@ private struct ViewerHUDOverlay: View {
             } label: {
                 Image(systemName: "plus")
                     .font(.system(size: 13, weight: .medium))
-                    .frame(width: 28, height: 28)
-                    .contentShape(Circle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(InteractiveIconButtonStyle(minWidth: 28, minHeight: 28))
+            .accessibilityLabel("Zoom In")
             .help("Zoom In (⌘+)")
 
             Divider()
@@ -495,14 +497,10 @@ private struct ViewerHUDOverlay: View {
                         .font(.footnote.monospacedDigit().weight(active ? .semibold : .medium))
                         .foregroundStyle(active ? OpenLoupeDesign.primaryTint : Color.primary)
                         .padding(.horizontal, 7)
-                        .frame(height: 28)
-                        .background(
-                            Capsule()
-                                .fill(active ? OpenLoupeDesign.primaryTint.opacity(0.16) : Color.clear)
-                        )
-                        .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(InteractiveIconButtonStyle(minWidth: 30, minHeight: 28, isActive: active))
+                .accessibilityLabel(AppLanguageStore.shared.format("Zoom to %lld×", Int64(preset)))
+                .accessibilityAddTraits(active ? .isSelected : [])
                 .help(AppLanguageStore.shared.format("Zoom to %lld×", Int64(preset)))
             }
 
@@ -517,11 +515,10 @@ private struct ViewerHUDOverlay: View {
                 Text("Fit")
                     .font(.footnote.weight(.medium))
                     .padding(.horizontal, 7)
-                    .frame(height: 28)
-                    .contentShape(Capsule())
             }
-            .buttonStyle(.plain)
-            .help("Fit to Window (⌘0)")
+            .buttonStyle(InteractiveIconButtonStyle(minWidth: 32, minHeight: 28))
+            .accessibilityLabel("Fit Slide to Window")
+            .help("Fit Slide to Window (⌘0)")
 
             Button {
                 cancelMagnificationEdit()
@@ -531,14 +528,10 @@ private struct ViewerHUDOverlay: View {
                     .font(.footnote.monospacedDigit().weight(isOneToOneActive ? .semibold : .medium))
                     .foregroundStyle(isOneToOneActive ? OpenLoupeDesign.primaryTint : Color.primary)
                     .padding(.horizontal, 7)
-                    .frame(height: 28)
-                    .background(
-                        Capsule()
-                            .fill(isOneToOneActive ? OpenLoupeDesign.primaryTint.opacity(0.16) : Color.clear)
-                    )
-                    .contentShape(Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(InteractiveIconButtonStyle(minWidth: 32, minHeight: 28, isActive: isOneToOneActive))
+            .accessibilityLabel("Actual Pixels (1:1)")
+            .accessibilityAddTraits(isOneToOneActive ? .isSelected : [])
             .help("Actual Pixels 1:1 (⌘1)")
         }
         .padding(.horizontal, 10)
@@ -550,12 +543,13 @@ private struct ViewerHUDOverlay: View {
     private var magnificationInputPill: some View {
         if isEditingMagnification {
             HStack(spacing: 3) {
-                TextField("10", text: $magnificationDraft)
+                TextField("Magnification", text: $magnificationDraft, prompt: Text("10"))
                     .textFieldStyle(.plain)
                     .font(.subheadline.monospacedDigit().weight(.medium))
                     .multilineTextAlignment(.trailing)
-                    .frame(width: 46)
+                    .frame(width: 48)
                     .focused($isMagnificationFieldFocused)
+                    .accessibilityLabel("Custom Magnification")
                     .onSubmit {
                         commitMagnificationEdit()
                     }
@@ -566,21 +560,21 @@ private struct ViewerHUDOverlay: View {
                 Text("×")
                     .font(.subheadline.monospacedDigit().weight(.medium))
                     .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
 
                 Button {
                     commitMagnificationEdit()
                 } label: {
                     Image(systemName: "return")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(OpenLoupeDesign.primaryTint)
-                        .frame(width: 18, height: 18)
-                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(InteractiveIconButtonStyle(minWidth: 24, minHeight: 24))
+                .accessibilityLabel("Apply Magnification")
                 .help("Apply Magnification")
             }
             .padding(.leading, 8)
-            .padding(.trailing, 5)
+            .padding(.trailing, 3)
             .frame(height: 28)
             .background(
                 Capsule()
@@ -588,7 +582,7 @@ private struct ViewerHUDOverlay: View {
             )
             .overlay(
                 Capsule()
-                    .strokeBorder(OpenLoupeDesign.primaryTint.opacity(0.75), lineWidth: 1.25)
+                    .strokeBorder(OpenLoupeDesign.primaryTint.opacity(0.80), lineWidth: 1.25)
             )
             .onAppear {
                 DispatchQueue.main.async {
@@ -607,54 +601,36 @@ private struct ViewerHUDOverlay: View {
                 Text(zoomLabelText)
                     .font(.subheadline.monospacedDigit().weight(.medium))
                     .padding(.horizontal, 8)
-                    .frame(minWidth: 62, minHeight: 28)
-                    .background(
-                        Capsule()
-                            .fill(Color.primary.opacity(0.07))
-                    )
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
-                    )
-                    .contentShape(Capsule())
             }
-            .buttonStyle(.plain)
-            .help("Click to enter custom magnification")
+            .buttonStyle(InteractiveIconButtonStyle(minWidth: 62, minHeight: 28, showsRestingFill: true))
+            .accessibilityLabel("Magnification")
+            .accessibilityValue(zoomLabelText)
+            .accessibilityHint("Click to Enter Custom Magnification")
+            .help("Click to Enter Custom Magnification")
         }
     }
 }
 
-// MARK: - Top-Left Floating Status & Calibrated Scale Card
+// MARK: - Top-Left Floating Calibrated Scale Bar (No Duplicate Titlebar Info)
 
-private struct TopSlideStatusHUD: View {
-    let formatLabel: String
-    let dimensionsText: String
-    let scaleBar: (pixels: Double, label: String)?
+private struct TopSlideScaleHUD: View {
+    let scaleBar: (pixels: Double, label: String)
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Text(formatLabel)
-                    .font(.caption.monospaced().weight(.semibold))
-                    .foregroundStyle(OpenLoupeDesign.primaryTint)
-                Text(dimensionsText)
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
-
-            if let scaleBar {
-                HStack(spacing: 8) {
-                    Capsule()
-                        .fill(Color.primary)
-                        .frame(width: CGFloat(scaleBar.pixels), height: 3.5)
-                    Text(scaleBar.label)
-                        .font(.caption.monospacedDigit().weight(.semibold))
-                }
-            }
+        HStack(spacing: 8) {
+            Capsule()
+                .fill(Color.primary)
+                .frame(width: CGFloat(scaleBar.pixels), height: 3.5)
+                .accessibilityHidden(true)
+            Text(scaleBar.label)
+                .font(.caption.monospacedDigit().weight(.semibold))
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .floatingGlassCard(cornerRadius: 16)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .floatingGlassCapsule(interactive: false)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Scale Bar")
+        .accessibilityValue(scaleBar.label)
     }
 }
 
@@ -666,6 +642,7 @@ private struct MinimapNavigatorView: View {
     let slideHeight: Int
     let visibleRect: CGRect
     let onJump: (CGPoint) -> Void
+    let onPanByPoints: (CGSize) -> Void
 
     private let maxBoxWidth: CGFloat = 176
     private let maxBoxHeight: CGFloat = 128
@@ -677,6 +654,12 @@ private struct MinimapNavigatorView: View {
         } else {
             return CGSize(width: max(36, maxBoxHeight * aspect), height: maxBoxHeight)
         }
+    }
+
+    private var normalizedCenterDescription: String {
+        let cx = min(max(Int((visibleRect.midX / Double(max(1, slideWidth)) * 100.0).rounded()), 0), 100)
+        let cy = min(max(Int((visibleRect.midY / Double(max(1, slideHeight)) * 100.0).rounded()), 0), 100)
+        return "\(cx)%, \(cy)%"
     }
 
     var body: some View {
@@ -712,7 +695,8 @@ private struct MinimapNavigatorView: View {
                 )
         }
         .frame(width: size.width, height: size.height)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        // Concentric inner corner radius: outer glass card radius (18) - padding (7) = 11
+        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
         .padding(7)
         .floatingGlassCard(cornerRadius: 18)
         .gesture(
@@ -723,5 +707,23 @@ private struct MinimapNavigatorView: View {
                     onJump(CGPoint(x: nx, y: ny))
                 }
         )
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Minimap Navigator")
+        .accessibilityValue(normalizedCenterDescription)
+        .accessibilityAction(named: Text("Center Slide")) {
+            onJump(CGPoint(x: 0.5, y: 0.5))
+        }
+        .accessibilityAction(named: Text("Pan Left")) {
+            onPanByPoints(CGSize(width: 120, height: 0))
+        }
+        .accessibilityAction(named: Text("Pan Right")) {
+            onPanByPoints(CGSize(width: -120, height: 0))
+        }
+        .accessibilityAction(named: Text("Pan Up")) {
+            onPanByPoints(CGSize(width: 0, height: 120))
+        }
+        .accessibilityAction(named: Text("Pan Down")) {
+            onPanByPoints(CGSize(width: 0, height: -120))
+        }
     }
 }

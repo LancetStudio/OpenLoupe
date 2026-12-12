@@ -43,13 +43,12 @@ struct ExportSnapshotSheet: View {
                         Text("Capture Scope")
                             .font(OpenLoupeDesign.rowDetailFont)
                             .foregroundStyle(.secondary)
-                        CapsuleSegmentedControl(
-                            options: [
-                                (.viewport, "Current View"),
-                                (.selectedRegion, "Selected Region")
-                            ],
-                            selection: $exportScope
-                        )
+                        Picker("Capture Scope", selection: $exportScope) {
+                            Text("Current View").tag(ExportScope.viewport)
+                            Text("Selected Region").tag(ExportScope.selectedRegion)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
                     }
                 }
 
@@ -81,25 +80,21 @@ struct ExportSnapshotSheet: View {
                     Text("File Format")
                         .font(OpenLoupeDesign.rowDetailFont)
                         .foregroundStyle(.secondary)
-                    CapsuleSegmentedControl(
-                        options: [
-                            (.png, "PNG (Lossless)"),
-                            (.tiff, "TIFF (Lossless)")
-                        ],
-                        selection: $exportFormat
-                    )
+                    Picker("File Format", selection: $exportFormat) {
+                        Text("PNG (Lossless)").tag(ExportFormat.png)
+                        Text("TIFF (Lossless)").tag(ExportFormat.tiff)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
                 }
 
-                HStack {
+                Toggle(isOn: $includeScaleBar) {
                     Text("Include Calibrated Scale Bar")
                         .font(OpenLoupeDesign.rowTitleFont)
-                    Spacer()
-                    Toggle("", isOn: $includeScaleBar)
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .tint(OpenLoupeDesign.enabledSwitchTint)
-                        .disabled(controller.metadata?.micronsPerPixelX == nil)
                 }
+                .toggleStyle(.switch)
+                .tint(OpenLoupeDesign.enabledSwitchTint)
+                .disabled(controller.metadata?.micronsPerPixelX == nil)
             }
             .workspaceSectionCard()
 
@@ -107,24 +102,29 @@ struct ExportSnapshotSheet: View {
                 Text(exportError)
                     .font(OpenLoupeDesign.rowDetailFont)
                     .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             HStack(spacing: 10) {
-                Button("Cancel") {
+                Button {
                     exportTask?.cancel()
                     exportTask = nil
                     isExporting = false
                     dismiss()
+                } label: {
+                    Text("Cancel")
+                        .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(SoftCapsuleButtonStyle(height: 38))
+                .softCapsuleActionButton(controlSize: .large)
                 .keyboardShortcut(.cancelAction)
 
                 Button {
                     performExport()
                 } label: {
                     Text(isExporting ? "Rendering…" : "Export…")
+                        .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(ProminentCapsuleButtonStyle(height: 38))
+                .prominentCapsuleActionButton(controlSize: .large)
                 .keyboardShortcut(.defaultAction)
                 .disabled(isExporting)
             }
