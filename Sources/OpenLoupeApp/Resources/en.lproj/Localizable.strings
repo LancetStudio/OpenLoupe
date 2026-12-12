@@ -192,6 +192,13 @@
 "Dismiss" = "Dismiss";
 "Folder is Not Writable" = "Folder is Not Writable";
 
+/* Language & Settings */
+"Language" = "Language";
+"System Default" = "System Default";
+"App Language" = "App Language";
+"Choose Interface Language" = "Choose Interface Language";
+"Interface language updates immediately. macOS system menus update on next launch." = "Interface language updates immediately. macOS system menus update on next launch.";
+
 /* Open Panels & Sandbox */
 "Open Whole-Slide Image" = "Open Whole-Slide Image";
 "Select a .mrxs, .svs, .ndpi, .ome.tif, .tif file, or an MRXS data folder." = "Select a .mrxs, .svs, .ndpi, .ome.tif, .tif file, or an MRXS data folder.";
@@ -213,3 +220,15 @@
 "Unsupported image compression codec: %@" = "Unsupported image compression codec: %@";
 "Slide I/O error: %@" = "Slide I/O error: %@";
 "Tile decoding failed: %@" = "Tile decoding failed: %@";
+"Folder '%@' does not contain a Slidedat.ini or .mrxs slide." = "Folder '%@' does not contain a Slidedat.ini or .mrxs slide.";
+"Unsupported file extension '.%@'." = "Unsupported file extension '.%@'.";
+"Could not render export region." = "Could not render export region.";
+"Could not render capture region." = "Could not render capture region.";
+"Cannot read saved screenshot." = "Cannot read saved screenshot.";
+"Cannot create in-memory image encoder." = "Cannot create in-memory image encoder.";
+"Failed to encode lossless image data." = "Failed to encode lossless image data.";
+"Cannot create export destination '%@'." = "Cannot create export destination '%@'.";
+"Failed to write exported image '%@'." = "Failed to write exported image '%@'.";
+"Failed to write image to clipboard." = "Failed to write image to clipboard.";
+"Selection Exceeds Zoom Limit" = "Selection Exceeds Zoom Limit";
+"Could not fit the entire selection inside the fixed pixel viewfinder; kept your freehand region." = "Could not fit the entire selection inside the fixed pixel viewfinder; kept your freehand region.";

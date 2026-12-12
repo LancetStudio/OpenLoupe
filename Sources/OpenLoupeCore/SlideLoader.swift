@@ -31,7 +31,9 @@ public enum OpenLoupeLoader {
                     return try MRXSReader(url: mrxsFile, companionDirectoryURL: url)
                 }
             }
-            throw SlideError.unsupportedFormat("Folder '\(url.lastPathComponent)' does not contain a Slidedat.ini or .mrxs slide")
+            throw SlideError.unsupportedFormat(
+                OpenLoupeLocalization.format("Folder '%@' does not contain a Slidedat.ini or .mrxs slide.", url.lastPathComponent)
+            )
         }
 
         let ext = url.pathExtension.lowercased()
@@ -56,7 +58,9 @@ public enum OpenLoupeLoader {
             }
         }
 
-        throw SlideError.unsupportedFormat("Unsupported file extension '.\(ext)'")
+        throw SlideError.unsupportedFormat(
+            OpenLoupeLocalization.format("Unsupported file extension '.%@'.", ext)
+        )
     }
 
     private static func findSlidedatIni(in dir: URL) -> URL? {
@@ -157,9 +161,16 @@ public enum SlideCompositor {
                     var regions: [SampledTileRegion] = []
                     for r in sampleRows {
                         for c in sampleCols {
-                            guard let tile = try? await reader.readTile(level: candidateLevel.index, col: c, row: r, planeGroup: group) else {
+                            try Task.checkCancellation()
+                            let tile: DecodedTile?
+                            do {
+                                tile = try await reader.readTile(level: candidateLevel.index, col: c, row: r, planeGroup: group)
+                            } catch is CancellationError {
+                                throw CancellationError()
+                            } catch {
                                 continue
                             }
+                            guard let tile else { continue }
                             let tileOriginX = Double(c * candidateLevel.tileWidth)
                             let tileOriginY = Double(r * candidateLevel.tileHeight)
                             let validW = min(tile.width, max(0, candidateLevel.width - c * candidateLevel.tileWidth))
@@ -209,7 +220,16 @@ public enum SlideCompositor {
                     var regions: [SampledTileRegion] = []
                     for r in rows {
                         for c in cols {
-                            if let tile = try? await reader.readTile(level: fineLevel.index, col: c, row: r, planeGroup: group) {
+                            try Task.checkCancellation()
+                            let tile: DecodedTile?
+                            do {
+                                tile = try await reader.readTile(level: fineLevel.index, col: c, row: r, planeGroup: group)
+                            } catch is CancellationError {
+                                throw CancellationError()
+                            } catch {
+                                continue
+                            }
+                            if let tile {
                                 let validW = min(tile.width, max(0, fineLevel.width - c * fineLevel.tileWidth))
                                 let validH = min(tile.height, max(0, fineLevel.height - r * fineLevel.tileHeight))
                                 if validW > 0 && validH > 0 {
@@ -232,7 +252,16 @@ public enum SlideCompositor {
                     var list: [(Int, Int, DecodedTile, Int, Int)] = []
                     for r in scoutRows {
                         for c in scoutCols {
-                            if let tile = try? await reader.readTile(level: scoutLevel.index, col: c, row: r, planeGroup: group) {
+                            try Task.checkCancellation()
+                            let tile: DecodedTile?
+                            do {
+                                tile = try await reader.readTile(level: scoutLevel.index, col: c, row: r, planeGroup: group)
+                            } catch is CancellationError {
+                                throw CancellationError()
+                            } catch {
+                                continue
+                            }
+                            if let tile {
                                 let validW = min(tile.width, max(0, scoutLevel.width - c * scoutLevel.tileWidth))
                                 let validH = min(tile.height, max(0, scoutLevel.height - r * scoutLevel.tileHeight))
                                 if validW > 0 && validH > 0 {
@@ -313,7 +342,16 @@ public enum SlideCompositor {
                 for group in unresolvedGroups {
                     var regions: [SampledTileRegion] = []
                     for (c, r) in (groupFineCoords[group] ?? []) {
-                        if let tile = try? await reader.readTile(level: fineLevel.index, col: c, row: r, planeGroup: group) {
+                        try Task.checkCancellation()
+                        let tile: DecodedTile?
+                        do {
+                            tile = try await reader.readTile(level: fineLevel.index, col: c, row: r, planeGroup: group)
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch {
+                            continue
+                        }
+                        if let tile {
                             let validW = min(tile.width, max(0, fineLevel.width - c * fineLevel.tileWidth))
                             let validH = min(tile.height, max(0, fineLevel.height - r * fineLevel.tileHeight))
                             if validW > 0 && validH > 0 {
@@ -687,6 +725,7 @@ public enum SlideCompositor {
             if meta.colorMode == .brightfieldRGB {
                 for row in minRow...maxRow {
                     for col in minCol...maxCol {
+                        try Task.checkCancellation()
                         guard let tile = try await reader.readTile(level: level.index, col: col, row: row, planeGroup: 0),
                               case .rgba8(let tw, let th, let tData) = tile else { continue }
                         let validW = min(tw, max(0, level.width - col * level.tileWidth))
@@ -703,55 +742,107 @@ public enum SlideCompositor {
                     }
                 }
             } else {
-                // Multi-channel fluorescence additive floating-point accumulation
-                var accumRGB = [Float](repeating: 0, count: outW * outH * 3)
+                // Banded multi-channel fluorescence floating-point accumulation:
+                // bounds peak float buffer to <= 48 MiB even for 8192x8192 exports while keeping
+                // tile reads single-pass across adjacent bands via a tiny active-row cache.
                 let visibleChannels = meta.channels.compactMap { ch -> (SlideChannel, ChannelDisplaySetting)? in
                     guard let s = channelSettings.first(where: { $0.id == ch.id }), s.isVisible else { return nil }
                     return (ch, s)
                 }
                 let byGroup = Dictionary(grouping: visibleChannels, by: { $0.0.planeGroup })
+                let sortedGroups = byGroup.keys.sorted()
 
-                for (group, pairs) in byGroup {
-                    for row in minRow...maxRow {
-                        for col in minCol...maxCol {
-                            guard let tile = try await reader.readTile(level: level.index, col: col, row: row, planeGroup: group) else { continue }
-                            let validW = min(tile.width, max(0, level.width - col * level.tileWidth))
-                            let validH = min(tile.height, max(0, level.height - row * level.tileHeight))
-                            guard validW > 0, validH > 0 else { continue }
-                            let tileOriginX = Double(col * level.tileWidth)
-                            let tileOriginY = Double(row * level.tileHeight)
-                            for (ch, setting) in pairs {
-                                guard let plane = tile.channelPlane(componentIndex: ch.componentIndex) else { continue }
-                                accumulateFluorescenceTile(
-                                    planeData: plane.data,
-                                    bitDepth: plane.bitDepth,
-                                    tileW: tile.width,
-                                    tileH: tile.height,
-                                    validW: validW,
-                                    validH: validH,
-                                    tileOriginX: tileOriginX,
-                                    tileOriginY: tileOriginY,
-                                    lx0: lx0, ly0: ly0, scaleX: scaleX, scaleY: scaleY,
-                                    setting: setting,
-                                    accumRGB: &accumRGB, outW: outW, outH: outH
-                                )
+                let bandHeight = min(outH, 512)
+                var accumRGB = [Float](repeating: 0, count: outW * bandHeight * 3)
+                var cachedRowTiles: [TileKey: DecodedTile?] = [:]
+
+                var bandY0 = 0
+                while bandY0 < outH {
+                    try Task.checkCancellation()
+                    let bandY1 = min(outH, bandY0 + bandHeight)
+                    let curBandH = bandY1 - bandY0
+                    let bandFloatCount = outW * curBandH * 3
+                    accumRGB.withUnsafeMutableBufferPointer { buf in
+                        if let base = buf.baseAddress {
+                            base.initialize(repeating: 0, count: bandFloatCount)
+                        }
+                    }
+
+                    let bandLY0 = ly0 + Double(bandY0) * scaleY
+                    let bandLY1 = ly0 + Double(bandY1) * scaleY
+                    let bandMinRow = max(minRow, Int(floor(bandLY0 / Double(level.tileHeight))))
+                    let bandMaxRow = min(maxRow, Int(floor((bandLY1 - 1e-6) / Double(level.tileHeight))))
+
+                    // Drop tile rows strictly above the current band so memory stays bounded.
+                    if !cachedRowTiles.isEmpty {
+                        cachedRowTiles = cachedRowTiles.filter { $0.key.row >= bandMinRow }
+                    }
+
+                    if bandMinRow <= bandMaxRow {
+                        for group in sortedGroups {
+                            guard let pairs = byGroup[group] else { continue }
+                            for row in bandMinRow...bandMaxRow {
+                                for col in minCol...maxCol {
+                                    try Task.checkCancellation()
+                                    let tKey = TileKey(level: level.index, col: col, row: row, planeGroup: group)
+                                    let tileOpt: DecodedTile?
+                                    if let cached = cachedRowTiles[tKey] {
+                                        tileOpt = cached
+                                    } else {
+                                        let loaded = try await reader.readTile(level: level.index, col: col, row: row, planeGroup: group)
+                                        cachedRowTiles[tKey] = loaded
+                                        tileOpt = loaded
+                                    }
+                                    guard let tile = tileOpt else { continue }
+                                    let validW = min(tile.width, max(0, level.width - col * level.tileWidth))
+                                    let validH = min(tile.height, max(0, level.height - row * level.tileHeight))
+                                    guard validW > 0, validH > 0 else { continue }
+                                    let tileOriginX = Double(col * level.tileWidth)
+                                    let tileOriginY = Double(row * level.tileHeight)
+                                    for (ch, setting) in pairs {
+                                        guard let plane = tile.channelPlane(componentIndex: ch.componentIndex) else { continue }
+                                        accumulateFluorescenceTile(
+                                            planeData: plane.data,
+                                            bitDepth: plane.bitDepth,
+                                            tileW: tile.width,
+                                            tileH: tile.height,
+                                            validW: validW,
+                                            validH: validH,
+                                            tileOriginX: tileOriginX,
+                                            tileOriginY: tileOriginY,
+                                            lx0: lx0, ly0: ly0, scaleX: scaleX, scaleY: scaleY,
+                                            setting: setting,
+                                            accumRGB: &accumRGB,
+                                            outW: outW,
+                                            bandY0: bandY0,
+                                            bandY1: bandY1
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
-                }
 
-                outRGBA.withUnsafeMutableBytes { ptr in
-                    guard let p = ptr.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                    let count = outW * outH
-                    for i in 0..<count {
-                        let r = min(max(accumRGB[i * 3], 0), 1)
-                        let g = min(max(accumRGB[i * 3 + 1], 0), 1)
-                        let b = min(max(accumRGB[i * 3 + 2], 0), 1)
-                        p[i * 4] = UInt8((r * 255.0).rounded())
-                        p[i * 4 + 1] = UInt8((g * 255.0).rounded())
-                        p[i * 4 + 2] = UInt8((b * 255.0).rounded())
-                        p[i * 4 + 3] = 255
+                    outRGBA.withUnsafeMutableBytes { ptr in
+                        guard let p = ptr.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                        for localY in 0..<curBandH {
+                            let outRowBase = (bandY0 + localY) * outW
+                            let accumRowBase = localY * outW
+                            for ox in 0..<outW {
+                                let aIdx = (accumRowBase + ox) * 3
+                                let r = min(max(accumRGB[aIdx], 0), 1)
+                                let g = min(max(accumRGB[aIdx + 1], 0), 1)
+                                let b = min(max(accumRGB[aIdx + 2], 0), 1)
+                                let dIdx = (outRowBase + ox) * 4
+                                p[dIdx] = UInt8((r * 255.0).rounded())
+                                p[dIdx + 1] = UInt8((g * 255.0).rounded())
+                                p[dIdx + 2] = UInt8((b * 255.0).rounded())
+                                p[dIdx + 3] = 255
+                            }
+                        }
                     }
+
+                    bandY0 = bandY1
                 }
             }
         }
@@ -787,11 +878,11 @@ public enum SlideCompositor {
         let typeID: CFString = asTIFF ? (UTType.tiff.identifier as CFString) : (UTType.png.identifier as CFString)
         let mutableData = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(mutableData as CFMutableData, typeID, 1, nil) else {
-            throw SlideError.ioFailure("Cannot create in-memory image encoder")
+            throw SlideError.ioFailure(OpenLoupeLocalization.string("Cannot create in-memory image encoder."))
         }
         CGImageDestinationAddImage(dest, image, nil)
         guard CGImageDestinationFinalize(dest) else {
-            throw SlideError.ioFailure("Failed to encode lossless image data")
+            throw SlideError.ioFailure(OpenLoupeLocalization.string("Failed to encode lossless image data."))
         }
         return mutableData as Data
     }
@@ -800,11 +891,15 @@ public enum SlideCompositor {
     public static func exportImage(_ image: CGImage, to destinationURL: URL, asTIFF: Bool = false) throws {
         let typeID: CFString = asTIFF ? (UTType.tiff.identifier as CFString) : (UTType.png.identifier as CFString)
         guard let dest = CGImageDestinationCreateWithURL(destinationURL as CFURL, typeID, 1, nil) else {
-            throw SlideError.ioFailure("Cannot create export destination at '\(destinationURL.lastPathComponent)'")
+            throw SlideError.ioFailure(
+                OpenLoupeLocalization.format("Cannot create export destination '%@'.", destinationURL.lastPathComponent)
+            )
         }
         CGImageDestinationAddImage(dest, image, nil)
         guard CGImageDestinationFinalize(dest) else {
-            throw SlideError.ioFailure("Failed to write exported image '\(destinationURL.lastPathComponent)'")
+            throw SlideError.ioFailure(
+                OpenLoupeLocalization.format("Failed to write exported image '%@'.", destinationURL.lastPathComponent)
+            )
         }
     }
 
@@ -868,6 +963,8 @@ public enum SlideCompositor {
         let oyStart = max(0, Int(floor((tileOriginY - ly0) / scaleY)))
         let oyEnd = min(outH - 1, Int(ceil((tileOriginY + Double(validH) - ly0) / scaleY)))
         guard oxStart <= oxEnd, oyStart <= oyEnd else { return }
+        guard validW > 0, validH > 0, tileW > 0, tileH > 0 else { return }
+        guard tileData.count >= ((validH - 1) * tileW + validW) * 4 else { return }
 
         tileData.withUnsafeBytes { sRaw in
             outRGBA.withUnsafeMutableBytes { dRaw in
@@ -928,19 +1025,22 @@ public enum SlideCompositor {
         tileOriginX: Double, tileOriginY: Double,
         lx0: Double, ly0: Double, scaleX: Double, scaleY: Double,
         setting: ChannelDisplaySetting,
-        accumRGB: inout [Float], outW: Int, outH: Int
+        accumRGB: inout [Float], outW: Int, bandY0: Int, bandY1: Int
     ) {
         let oxStart = max(0, Int(floor((tileOriginX - lx0) / scaleX)))
         let oxEnd = min(outW - 1, Int(ceil((tileOriginX + Double(validW) - lx0) / scaleX)))
-        let oyStart = max(0, Int(floor((tileOriginY - ly0) / scaleY)))
-        let oyEnd = min(outH - 1, Int(ceil((tileOriginY + Double(validH) - ly0) / scaleY)))
+        let oyStart = max(bandY0, Int(floor((tileOriginY - ly0) / scaleY)))
+        let oyEnd = min(bandY1 - 1, Int(ceil((tileOriginY + Double(validH) - ly0) / scaleY)))
         guard oxStart <= oxEnd, oyStart <= oyEnd else { return }
+        guard validW > 0, validH > 0, tileW > 0, tileH > 0 else { return }
 
         let minL = setting.minLevel
         let invRange = 1.0 / max(setting.maxLevel - setting.minLevel, 1e-5)
         let invGamma = 1.0 / max(setting.gamma, 0.05)
         let color = setting.color
         let is16 = bitDepth > 8
+        let minNeededBytes = ((validH - 1) * tileW + validW) * (is16 ? 2 : 1)
+        guard planeData.count >= minNeededBytes else { return }
         let maxX = validW - 1
         let maxY = validH - 1
 
@@ -958,6 +1058,7 @@ public enum SlideCompositor {
                     let ity = 1.0 - ty
                     let row0 = y0 * tileW
                     let row1 = y1 * tileW
+                    let dstRow = (oy - bandY0) * outW
 
                     for ox in oxStart...oxEnd {
                         let cx = (lx0 + (Double(ox) + 0.5) * scaleX) - tileOriginX
@@ -977,7 +1078,7 @@ public enum SlideCompositor {
                         let norm = min(max((rawVal - minL) * invRange, 0), 1)
                         if norm <= 0 { continue }
                         let v = abs(invGamma - 1.0) < 0.001 ? norm : powf(norm, invGamma)
-                        let dIdx = (oy * outW + ox) * 3
+                        let dIdx = (dstRow + ox) * 3
                         accumRGB[dIdx] += v * color.x
                         accumRGB[dIdx + 1] += v * color.y
                         accumRGB[dIdx + 2] += v * color.z
@@ -996,6 +1097,7 @@ public enum SlideCompositor {
                     let ity = 1.0 - ty
                     let row0 = y0 * tileW
                     let row1 = y1 * tileW
+                    let dstRow = (oy - bandY0) * outW
 
                     for ox in oxStart...oxEnd {
                         let cx = (lx0 + (Double(ox) + 0.5) * scaleX) - tileOriginX
@@ -1015,7 +1117,7 @@ public enum SlideCompositor {
                         let norm = min(max((rawVal - minL) * invRange, 0), 1)
                         if norm <= 0 { continue }
                         let v = abs(invGamma - 1.0) < 0.001 ? norm : powf(norm, invGamma)
-                        let dIdx = (oy * outW + ox) * 3
+                        let dIdx = (dstRow + ox) * 3
                         accumRGB[dIdx] += v * color.x
                         accumRGB[dIdx + 1] += v * color.y
                         accumRGB[dIdx + 2] += v * color.z
@@ -1044,7 +1146,7 @@ public enum SlideCompositor {
         let minEdge = Double(min(w, h))
         let targetBarPx: Double
         if w < 320 {
-            targetBarPx = min(max(24.0, Double(w) * 0.36), max(24.0, Double(w) * 0.18))
+            targetBarPx = max(24.0, Double(w) * 0.22)
         } else {
             targetBarPx = max(60.0, Double(w) * 0.14)
         }

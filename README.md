@@ -28,6 +28,7 @@ A lightweight, native macOS whole-slide pathology & multiplex fluorescence micro
 - **Calibrated Scale Bar & Minimap:** Live µm/mm scale bar derived from slide `MPP` metadata and interactive click/drag overview minimap.
 - **Flexible Screenshot & Consistent Capture (`⌘S` / `⇧⌘E` / `C`):** Capture the current viewport in one click, draw and adjust a freehand marquee region, or lock exact width × height (`px` fixed viewfinder or `µm` tissue-calibrated size) for consistent multi-panel figure captures. Supports one-click sequential auto-save to a chosen folder (sandboxed bookmark), Save As (`⇧⌘S`), lossless clipboard copy (`⇧⌘C`), PNG/TIFF format, and calibrated scale bar burn-in.
 - **High-Resolution Snapshot Export (`⌘E`):** Export current viewport or active capture region at `1×`, `2×`, or `4×` resolution as lossless PNG or TIFF with optional calibrated scale bar.
+- **Bilingual Interface (`System Default` / `简体中文` / `English`):** Full Simplified Chinese & English UI with instant live switching from the Welcome toolbar, `View → Language`, or `Settings (⌘,)`.
 - **Strict Privacy by Architecture:** Compiled with macOS App Sandbox enabled and **no network entitlement** — slide files never leave your Mac.
 
 ## Download

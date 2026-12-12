@@ -322,13 +322,16 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         let ext = url.pathExtension.lowercased()
         let allowNDPI64 = !isBig && file.fileSize > UInt64(UInt32.max)
         var visited = Set<UInt64>()
+        var totalParsedIFDs = 0
         let topIFDs = try Self.parseIFDChain(
             file: file,
             startOffset: firstIFDOffset,
             isLittleEndian: isLE,
             isBigTIFF: isBig,
             allowNDPI64: allowNDPI64,
-            visited: &visited
+            visited: &visited,
+            depth: 0,
+            totalParsedIFDs: &totalParsedIFDs
         )
         guard !topIFDs.isEmpty else {
             throw SlideError.corruptMetadata("TIFF file contains no readable image directories (IFDs)")
@@ -650,18 +653,18 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
 
             if ifd.planarConfiguration == 2 && ifd.samplesPerPixel > 1 {
                 let spp = ifd.samplesPerPixel
-                let tilesPerPlane = tilesX * tilesY
+                let tilesPerPlane = try Self.checkedProduct([tilesX, tilesY], maxValue: 100_000_000)
                 var planes: [Data] = []
                 planes.reserveCapacity(spp)
                 var hasAnyData = false
-                let planeByteLen = ifd.tileWidth * ifd.tileHeight * (ifd.bitsPerSample > 8 ? 2 : 1)
+                let planeByteLen = try Self.checkedProduct([ifd.tileWidth, ifd.tileHeight, ifd.bitsPerSample > 8 ? 2 : 1], maxValue: Self.maxDecodedBlockBytes)
                 for c in 0..<spp {
                     let tileIndex = c * tilesPerPlane + baseIndex
                     guard tileIndex < ifd.tileOffsets.count, tileIndex < ifd.tileByteCounts.count else {
                         planes.append(Data(count: planeByteLen))
                         continue
                     }
-                    let byteCount = Int(ifd.tileByteCounts[tileIndex])
+                    let byteCount = try Self.checkedByteCount(ifd.tileByteCounts[tileIndex])
                     if byteCount == 0 {
                         planes.append(Data(count: planeByteLen))
                         continue
@@ -676,7 +679,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
 
             guard baseIndex < ifd.tileOffsets.count, baseIndex < ifd.tileByteCounts.count else { return nil }
             let offset = ifd.tileOffsets[baseIndex]
-            let byteCount = Int(ifd.tileByteCounts[baseIndex])
+            let byteCount = try Self.checkedByteCount(ifd.tileByteCounts[baseIndex])
             if byteCount == 0 {
                 return nil
             }
@@ -735,7 +738,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
 
         // Byte-stream codecs (Uncompressed, LZW, Deflate/Zlib, PackBits)
         let bytesPerSample = max(1, (bps + 7) / 8)
-        let expectedBytes = blockWidth * blockHeight * spp * bytesPerSample
+        let expectedBytes = try Self.checkedProduct([blockWidth, blockHeight, spp, bytesPerSample], maxValue: Self.maxDecodedBlockBytes)
         var decoded: Data
         switch comp {
         case 1:
@@ -1108,14 +1111,14 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 if ifd.planarConfiguration == 2 && spp > 1 {
                     var planes: [Data] = []
                     planes.reserveCapacity(spp)
-                    let planeByteLen = ifd.width * stripH * (ifd.bitsPerSample > 8 ? 2 : 1)
+                    let planeByteLen = try Self.checkedProduct([ifd.width, stripH, ifd.bitsPerSample > 8 ? 2 : 1], maxValue: Self.maxDecodedBlockBytes)
                     for c in 0..<spp {
                         let idx = c * stripsPerPlane + stripIdx
                         guard idx < ifd.stripOffsets.count, idx < ifd.stripByteCounts.count else {
                             planes.append(Data(count: planeByteLen))
                             continue
                         }
-                        let len = Int(ifd.stripByteCounts[idx])
+                        let len = try Self.checkedByteCount(ifd.stripByteCounts[idx])
                         if len == 0 {
                             planes.append(Data(count: planeByteLen))
                             continue
@@ -1128,11 +1131,12 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                     guard stripIdx < ifd.stripOffsets.count, stripIdx < ifd.stripByteCounts.count else {
                         throw SlideError.ioFailure("Strip \(stripIdx) out of range")
                     }
-                    let len = Int(ifd.stripByteCounts[stripIdx])
+                    let len = try Self.checkedByteCount(ifd.stripByteCounts[stripIdx])
                     if len == 0 {
+                        let blankBytes = try Self.checkedProduct([ifd.width, stripH, self.isFluorescence ? (ifd.bitsPerSample > 8 ? 2 : 1) : 4], maxValue: Self.maxDecodedBlockBytes)
                         return self.isFluorescence
-                            ? (ifd.bitsPerSample > 8 ? .gray16(width: ifd.width, height: stripH, data: Data(count: ifd.width * stripH * 2)) : .gray8(width: ifd.width, height: stripH, data: Data(count: ifd.width * stripH)))
-                            : .rgba8(width: ifd.width, height: stripH, data: Data(count: ifd.width * stripH * 4))
+                            ? (ifd.bitsPerSample > 8 ? .gray16(width: ifd.width, height: stripH, data: Data(count: blankBytes)) : .gray8(width: ifd.width, height: stripH, data: Data(count: blankBytes)))
+                            : .rgba8(width: ifd.width, height: stripH, data: Data(count: blankBytes))
                     }
                     let raw = try self.file.read(offset: ifd.stripOffsets[stripIdx], length: len)
                     return try self.decodeBlock(raw: raw, ifd: ifd, blockWidth: ifd.width, blockHeight: stripH)
@@ -1653,8 +1657,10 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
 
     private func renderFullIFDToCGImage(_ ifd: TIFFIFD) async throws -> CGImage? {
         guard ifd.width > 0, ifd.height > 0, ifd.width <= 8192, ifd.height <= 8192 else { return nil }
-        if !ifd.isTiled && ifd.stripOffsets.count == 1 && (ifd.compression == 7 || ifd.compression == 6) {
-            let raw = try file.read(offset: ifd.stripOffsets[0], length: Int(ifd.stripByteCounts[0]))
+        if !ifd.isTiled && ifd.stripOffsets.count == 1 && !ifd.stripByteCounts.isEmpty && (ifd.compression == 7 || ifd.compression == 6) {
+            let stripLen = try Self.checkedByteCount(ifd.stripByteCounts[0])
+            guard stripLen > 0 else { return nil }
+            let raw = try file.read(offset: ifd.stripOffsets[0], length: stripLen)
             let merged = ImageCodec.mergeTIFFJPEGTables(
                 tables: ifd.jpegTables,
                 tileData: raw,
@@ -1664,7 +1670,8 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             return ImageCodec.decodeCGImage(merged)
         }
         // Compose strips/tiles into an RGBA8 buffer (supporting RGB, grayscale 8/16-bit, and planar tiles)
-        var rgba = Data(count: ifd.width * ifd.height * 4)
+        let rgbaBytes = try Self.checkedProduct([ifd.width, ifd.height, 4], maxValue: 268_435_456)
+        var rgba = Data(count: rgbaBytes)
         let tw = ifd.virtualTileWidth
         let th = ifd.virtualTileHeight
         let cols = (ifd.width + tw - 1) / tw
@@ -1677,13 +1684,14 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                     let baseIndex = r * cols + c
                     if ifd.planarConfiguration == 2 && ifd.samplesPerPixel > 1 {
                         let spp = ifd.samplesPerPixel
-                        let tilesPerPlane = cols * rows
-                        let planeByteLen = ifd.tileWidth * ifd.tileHeight * (ifd.bitsPerSample > 8 ? 2 : 1)
+                        let tilesPerPlane = try Self.checkedProduct([cols, rows], maxValue: 100_000_000)
+                        let planeByteLen = try Self.checkedProduct([ifd.tileWidth, ifd.tileHeight, ifd.bitsPerSample > 8 ? 2 : 1], maxValue: Self.maxDecodedBlockBytes)
                         var planes: [Data] = []
                         for p in 0..<spp {
                             let idx = p * tilesPerPlane + baseIndex
                             if idx < ifd.tileOffsets.count, idx < ifd.tileByteCounts.count, ifd.tileByteCounts[idx] > 0 {
-                                let raw = try file.read(offset: ifd.tileOffsets[idx], length: Int(ifd.tileByteCounts[idx]))
+                                let len = try Self.checkedByteCount(ifd.tileByteCounts[idx])
+                                let raw = try file.read(offset: ifd.tileOffsets[idx], length: len)
                                 planes.append(try decodeSinglePlaneBlock(raw: raw, ifd: ifd, blockWidth: ifd.tileWidth, blockHeight: ifd.tileHeight))
                             } else {
                                 planes.append(Data(count: planeByteLen))
@@ -1692,7 +1700,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                         tile = combinePlanarSamplePlanes(planes, width: ifd.tileWidth, height: ifd.tileHeight, ifd: ifd)
                     } else {
                         guard baseIndex < ifd.tileOffsets.count, baseIndex < ifd.tileByteCounts.count else { continue }
-                        let len = Int(ifd.tileByteCounts[baseIndex])
+                        let len = try Self.checkedByteCount(ifd.tileByteCounts[baseIndex])
                         if len == 0 { continue }
                         let raw = try file.read(offset: ifd.tileOffsets[baseIndex], length: len)
                         tile = try decodeBlock(raw: raw, ifd: ifd, blockWidth: ifd.tileWidth, blockHeight: ifd.tileHeight)
@@ -1816,21 +1824,60 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
 
     // MARK: - TIFF IFD Binary Parser
 
+    private static let maxDecodedBlockBytes = 256 * 1024 * 1024
+    private static let maxSubIFDDepth = 16
+    private static let maxTotalIFDs = 8192
+
+    private static func checkedByteCount(_ raw: UInt64, maxBytes: Int = maxDecodedBlockBytes) throws -> Int {
+        guard let value = Int(exactly: raw), value >= 0, value <= maxBytes else {
+            throw SlideError.corruptMetadata("TIFF block byte count out of safe bounds (\(raw))")
+        }
+        return value
+    }
+
+    private static func checkedDimension(_ raw: UInt64, label: String, maxValue: Int) throws -> Int {
+        guard let value = Int(exactly: raw), value >= 0, value <= maxValue else {
+            throw SlideError.corruptMetadata("TIFF \(label) out of safe bounds (\(raw))")
+        }
+        return value
+    }
+
+    private static func checkedProduct(_ factors: [Int], maxValue: Int) throws -> Int {
+        var acc = 1
+        for factor in factors {
+            guard factor >= 0 else {
+                throw SlideError.corruptMetadata("Negative TIFF dimension in size calculation (\(factor))")
+            }
+            let (next, overflow) = acc.multipliedReportingOverflow(by: factor)
+            guard !overflow, next <= maxValue else {
+                throw SlideError.corruptMetadata("TIFF buffer size exceeds safe limit")
+            }
+            acc = next
+        }
+        return acc
+    }
+
     private static func parseIFDChain(
         file: RandomAccessFile,
         startOffset: UInt64,
         isLittleEndian: Bool,
         isBigTIFF: Bool,
         allowNDPI64: Bool = false,
-        visited: inout Set<UInt64>
+        visited: inout Set<UInt64>,
+        depth: Int = 0,
+        totalParsedIFDs: inout Int
     ) throws -> [TIFFIFD] {
+        guard depth <= maxSubIFDDepth else {
+            throw SlideError.corruptMetadata("TIFF SubIFD nesting exceeds maximum depth (\(maxSubIFDDepth))")
+        }
         var result: [TIFFIFD] = []
         var currentOffset = startOffset
         var idx = 0
 
-        while currentOffset != 0 && idx < 4096 {
+        while currentOffset != 0 && idx < 4096 && totalParsedIFDs < maxTotalIFDs {
             guard visited.insert(currentOffset).inserted else { break }
             guard currentOffset < file.fileSize else { break }
+            totalParsedIFDs += 1
 
             let (ifd, nextOffset) = try parseSingleIFD(
                 file: file,
@@ -1839,7 +1886,9 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 isLittleEndian: isLittleEndian,
                 isBigTIFF: isBigTIFF,
                 allowNDPI64: allowNDPI64,
-                visited: &visited
+                visited: &visited,
+                depth: depth,
+                totalParsedIFDs: &totalParsedIFDs
             )
             result.append(ifd)
             currentOffset = nextOffset
@@ -1855,7 +1904,9 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         isLittleEndian: Bool,
         isBigTIFF: Bool,
         allowNDPI64: Bool = false,
-        visited: inout Set<UInt64>
+        visited: inout Set<UInt64>,
+        depth: Int = 0,
+        totalParsedIFDs: inout Int
     ) throws -> (TIFFIFD, UInt64) {
         let countLen = isBigTIFF ? 8 : 2
         let entryLen = isBigTIFF ? 20 : 12
@@ -1964,11 +2015,12 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                     var valOffset = rawOff
                     if !isBigTIFF && entryHighWord > 0 {
                         let cand64 = rawOff | (entryHighWord << 32)
-                        if cand64 + totalBytes <= file.fileSize {
+                        if cand64 <= file.fileSize && totalBytes <= file.fileSize - cand64 {
                             valOffset = cand64
                         }
                     }
-                    return try file.read(offset: valOffset, length: Int(totalBytes))
+                    let readLen = try checkedByteCount(totalBytes)
+                    return try file.read(offset: valOffset, length: readLen)
                 }
             }
 
@@ -2024,11 +2076,11 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             case 254:
                 if let v = try readUIntArray().first { newSubfileType = UInt32(clamping: v) }
             case 256:
-                if let v = try readUIntArray().first { width = Int(v) }
+                if let v = try readUIntArray().first { width = try checkedDimension(v, label: "ImageWidth", maxValue: 10_000_000) }
             case 257:
-                if let v = try readUIntArray().first { height = Int(v) }
+                if let v = try readUIntArray().first { height = try checkedDimension(v, label: "ImageLength", maxValue: 10_000_000) }
             case 258:
-                if let v = try readUIntArray().first { bitsPerSample = Int(v) }
+                if let v = try readUIntArray().first { bitsPerSample = try checkedDimension(v, label: "BitsPerSample", maxValue: 64) }
             case 259:
                 if let v = try readUIntArray().first { compression = UInt16(clamping: v) }
             case 262:
@@ -2048,9 +2100,12 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                     }
                 }
             case 277:
-                if let v = try readUIntArray().first { samplesPerPixel = Int(v) }
+                if let v = try readUIntArray().first { samplesPerPixel = try checkedDimension(v, label: "SamplesPerPixel", maxValue: 64) }
             case 278:
-                if let v = try readUIntArray().first { rowsPerStrip = Int(v) }
+                if let v = try readUIntArray().first {
+                    let clampedRows = min(v, UInt64(10_000_000))
+                    rowsPerStrip = try checkedDimension(clampedRows, label: "RowsPerStrip", maxValue: 10_000_000)
+                }
             case 279:
                 stripByteCounts = try readUIntArray()
             case 282:
@@ -2064,9 +2119,9 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             case 317:
                 if let v = try readUIntArray().first { predictor = UInt16(clamping: v) }
             case 322:
-                if let v = try readUIntArray().first { tileWidth = Int(v) }
+                if let v = try readUIntArray().first { tileWidth = try checkedDimension(v, label: "TileWidth", maxValue: 32_768) }
             case 323:
-                if let v = try readUIntArray().first { tileHeight = Int(v) }
+                if let v = try readUIntArray().first { tileHeight = try checkedDimension(v, label: "TileHeight", maxValue: 32_768) }
             case 324:
                 tileOffsets = try readUIntArray()
             case 325:
@@ -2110,7 +2165,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             }
         }
 
-        // Recursively parse SubIFDs if present
+        // Recursively parse SubIFDs if present (bounded by `maxSubIFDDepth` and `maxTotalIFDs`)
         var parsedSubIFDs: [TIFFIFD] = []
         for subOff in subIFDOffsets {
             let chain = try parseIFDChain(
@@ -2119,7 +2174,9 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 isLittleEndian: isLittleEndian,
                 isBigTIFF: isBigTIFF,
                 allowNDPI64: allowNDPI64,
-                visited: &visited
+                visited: &visited,
+                depth: depth + 1,
+                totalParsedIFDs: &totalParsedIFDs
             )
             parsedSubIFDs.append(contentsOf: chain)
         }
@@ -2277,8 +2334,10 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                     }
                 } else if local == "Channel" && (inFirstImage || !finishedFirstImage) {
                     let name = attributeDict["Name"] ?? ""
-                    let ex = Double(attributeDict["ExcitationWavelength"] ?? "")
-                    let em = Double(attributeDict["EmissionWavelength"] ?? "")
+                    let rawEx = Double(attributeDict["ExcitationWavelength"] ?? "")
+                    let rawEm = Double(attributeDict["EmissionWavelength"] ?? "")
+                    let ex = rawEx.flatMap { ($0.isFinite && $0 > 0 && $0 <= 100_000) ? $0 : nil }
+                    let em = rawEm.flatMap { ($0.isFinite && $0 > 0 && $0 <= 100_000) ? $0 : nil }
                     var color: SIMD3<Float>? = nil
                     if let colorStr = attributeDict["Color"], let signed = Int64(colorStr) {
                         let u = UInt32(truncatingIfNeeded: signed)

@@ -302,25 +302,25 @@ public enum SlideError: LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .unsupportedFormat(let detail):
-            return String(format: NSLocalizedString("Unsupported slide format: %@", bundle: .main, comment: ""), detail)
+            return OpenLoupeLocalization.format("Unsupported slide format: %@", detail)
         case .fileNotFound(let url):
-            return String(format: NSLocalizedString("File not found: %@", bundle: .main, comment: ""), url.lastPathComponent)
+            return OpenLoupeLocalization.format("File not found: %@", url.lastPathComponent)
         case .companionDirectoryMissing(let dirURL):
-            return String(format: NSLocalizedString("Missing companion MRXS data folder '%@'. Keep the .mrxs file and its same-name folder in the same directory.", bundle: .main, comment: ""), dirURL.lastPathComponent)
+            return OpenLoupeLocalization.format("Missing companion MRXS data folder '%@'. Keep the .mrxs file and its same-name folder in the same directory.", dirURL.lastPathComponent)
         case .companionDirectoryAccessRequired(let dirURL):
-            return String(format: NSLocalizedString("macOS Sandbox requires permission to read the companion MRXS folder '%@'.", bundle: .main, comment: ""), dirURL.lastPathComponent)
+            return OpenLoupeLocalization.format("macOS Sandbox requires permission to read the companion MRXS folder '%@'.", dirURL.lastPathComponent)
         case .invalidHeader(let detail):
-            return String(format: NSLocalizedString("Invalid slide header: %@", bundle: .main, comment: ""), detail)
+            return OpenLoupeLocalization.format("Invalid slide header: %@", detail)
         case .corruptMetadata(let detail):
-            return String(format: NSLocalizedString("Invalid or incomplete slide metadata: %@", bundle: .main, comment: ""), detail)
+            return OpenLoupeLocalization.format("Invalid or incomplete slide metadata: %@", detail)
         case .corruptIndex(let detail):
-            return String(format: NSLocalizedString("Invalid slide index structure: %@", bundle: .main, comment: ""), detail)
+            return OpenLoupeLocalization.format("Invalid slide index structure: %@", detail)
         case .unsupportedCompression(let detail):
-            return String(format: NSLocalizedString("Unsupported image compression codec: %@", bundle: .main, comment: ""), detail)
+            return OpenLoupeLocalization.format("Unsupported image compression codec: %@", detail)
         case .ioFailure(let detail):
-            return String(format: NSLocalizedString("Slide I/O error: %@", bundle: .main, comment: ""), detail)
+            return OpenLoupeLocalization.format("Slide I/O error: %@", detail)
         case .decodingFailure(let detail):
-            return String(format: NSLocalizedString("Tile decoding failed: %@", bundle: .main, comment: ""), detail)
+            return OpenLoupeLocalization.format("Tile decoding failed: %@", detail)
         }
     }
 }

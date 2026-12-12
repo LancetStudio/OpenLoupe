@@ -52,28 +52,161 @@ private struct PersistedCapturePreferences: Codable {
 
 @MainActor
 @Observable
+private final class SharedCapturePreferences {
+    static let shared = SharedCapturePreferences()
+
+    @ObservationIgnored private static let preferencesDefaultsKey = "OpenLoupe.CapturePreferences.v1"
+    @ObservationIgnored private var isLoading = false
+
+    var mode: SlideCaptureMode = .freeRegion { didSet { persistIfNeeded() } }
+    var fixedUnit: FixedCaptureUnit = .pixels { didSet { persistIfNeeded() } }
+    var fixedWidthPx: Int = 1024 { didSet { persistIfNeeded() } }
+    var fixedHeightPx: Int = 1024 { didSet { persistIfNeeded() } }
+    var fixedWidthMicrons: Double = 500.0 { didSet { persistIfNeeded() } }
+    var fixedHeightMicrons: Double = 500.0 { didSet { persistIfNeeded() } }
+    var format: CaptureFileFormat = .png { didSet { persistIfNeeded() } }
+    var includeScaleBar: Bool = true { didSet { persistIfNeeded() } }
+    var viewportScaleMultiplier: Double = 2.0 { didSet { persistIfNeeded() } }
+    var regionResolution: RegionResolutionPreset = .screen2x { didSet { persistIfNeeded() } }
+    var micronsResolution: MicronsResolutionPreset = .native1to1 { didSet { persistIfNeeded() } }
+    var alwaysAskSaveLocation: Bool = false { didSet { persistIfNeeded() } }
+    var saveFolderName: String? { didSet { persistIfNeeded() } }
+    @ObservationIgnored var saveFolderBookmarkData: Data?
+
+    private init() {
+        load()
+    }
+
+    func updateBookmark(data: Data?, folderName: String?, alwaysAsk: Bool? = nil) {
+        isLoading = true
+        saveFolderBookmarkData = data
+        saveFolderName = folderName
+        if let alwaysAsk {
+            alwaysAskSaveLocation = alwaysAsk
+        }
+        isLoading = false
+        persist()
+    }
+
+    func load() {
+        isLoading = true
+        defer { isLoading = false }
+        guard let data = UserDefaults.standard.data(forKey: Self.preferencesDefaultsKey),
+              let prefs = try? JSONDecoder().decode(PersistedCapturePreferences.self, from: data) else {
+            return
+        }
+        mode = prefs.mode
+        fixedUnit = prefs.fixedUnit
+        fixedWidthPx = SlideCaptureGeometry.clampedPixelDimension(prefs.fixedWidthPx)
+        fixedHeightPx = SlideCaptureGeometry.clampedPixelDimension(prefs.fixedHeightPx)
+        fixedWidthMicrons = SlideCaptureGeometry.clampedMicronDimension(prefs.fixedWidthMicrons)
+        fixedHeightMicrons = SlideCaptureGeometry.clampedMicronDimension(prefs.fixedHeightMicrons)
+        format = prefs.format
+        includeScaleBar = prefs.includeScaleBar
+        viewportScaleMultiplier = prefs.viewportScaleMultiplier
+        regionResolution = prefs.regionResolution
+        micronsResolution = prefs.micronsResolution
+        saveFolderBookmarkData = prefs.saveFolderBookmarkData
+        saveFolderName = prefs.saveFolderName
+        alwaysAskSaveLocation = prefs.alwaysAskSaveLocation
+    }
+
+    private func persistIfNeeded() {
+        guard !isLoading else { return }
+        persist()
+    }
+
+    func persist() {
+        let prefs = PersistedCapturePreferences(
+            mode: mode,
+            fixedUnit: fixedUnit,
+            fixedWidthPx: fixedWidthPx,
+            fixedHeightPx: fixedHeightPx,
+            fixedWidthMicrons: fixedWidthMicrons,
+            fixedHeightMicrons: fixedHeightMicrons,
+            format: format,
+            includeScaleBar: includeScaleBar,
+            viewportScaleMultiplier: viewportScaleMultiplier,
+            regionResolution: regionResolution,
+            micronsResolution: micronsResolution,
+            saveFolderBookmarkData: saveFolderBookmarkData,
+            saveFolderName: saveFolderName,
+            alwaysAskSaveLocation: alwaysAskSaveLocation
+        )
+        if let encoded = try? JSONEncoder().encode(prefs) {
+            UserDefaults.standard.set(encoded, forKey: Self.preferencesDefaultsKey)
+        }
+    }
+}
+
+@MainActor
+@Observable
 public final class SlideCaptureController {
     @ObservationIgnored private weak var document: SlideDocumentController?
-    @ObservationIgnored private var saveFolderBookmarkData: Data?
+    @ObservationIgnored private let sharedPrefs = SharedCapturePreferences.shared
     @ObservationIgnored private var toastDismissTask: Task<Void, Never>?
-    private static let preferencesDefaultsKey = "OpenLoupe.CapturePreferences.v1"
+    @ObservationIgnored private var activeCaptureTask: Task<Void, Never>?
+    @ObservationIgnored private var activeClipboardFileTask: Task<Void, Never>?
 
     /// Whether the interactive Capture Control Bar & canvas selection overlay are open.
     public var isOverlayActive = false
-    public var mode: SlideCaptureMode = .freeRegion { didSet { handleModeChanged(from: oldValue) } }
-    public var fixedUnit: FixedCaptureUnit = .pixels { didSet { handleFixedUnitChanged() } }
-    public var fixedWidthPx: Int = 1024 { didSet { persistPreferences() } }
-    public var fixedHeightPx: Int = 1024 { didSet { persistPreferences() } }
-    public var fixedWidthMicrons: Double = 500.0 { didSet { persistPreferences() } }
-    public var fixedHeightMicrons: Double = 500.0 { didSet { persistPreferences() } }
-    public var format: CaptureFileFormat = .png { didSet { persistPreferences() } }
-    public var includeScaleBar: Bool = true { didSet { persistPreferences() } }
-    public var viewportScaleMultiplier: Double = 2.0 { didSet { persistPreferences() } }
-    public var regionResolution: RegionResolutionPreset = .screen2x { didSet { persistPreferences() } }
-    public var micronsResolution: MicronsResolutionPreset = .native1to1 { didSet { persistPreferences() } }
-    public var alwaysAskSaveLocation: Bool = false { didSet { persistPreferences() } }
+    public var mode: SlideCaptureMode {
+        get { sharedPrefs.mode }
+        set {
+            let oldValue = sharedPrefs.mode
+            sharedPrefs.mode = newValue
+            handleModeChanged(from: oldValue)
+        }
+    }
+    public var fixedUnit: FixedCaptureUnit {
+        get { sharedPrefs.fixedUnit }
+        set {
+            sharedPrefs.fixedUnit = newValue
+            handleFixedUnitChanged()
+        }
+    }
+    public var fixedWidthPx: Int {
+        get { sharedPrefs.fixedWidthPx }
+        set { sharedPrefs.fixedWidthPx = SlideCaptureGeometry.clampedPixelDimension(newValue) }
+    }
+    public var fixedHeightPx: Int {
+        get { sharedPrefs.fixedHeightPx }
+        set { sharedPrefs.fixedHeightPx = SlideCaptureGeometry.clampedPixelDimension(newValue) }
+    }
+    public var fixedWidthMicrons: Double {
+        get { sharedPrefs.fixedWidthMicrons }
+        set { sharedPrefs.fixedWidthMicrons = SlideCaptureGeometry.clampedMicronDimension(newValue) }
+    }
+    public var fixedHeightMicrons: Double {
+        get { sharedPrefs.fixedHeightMicrons }
+        set { sharedPrefs.fixedHeightMicrons = SlideCaptureGeometry.clampedMicronDimension(newValue) }
+    }
+    public var format: CaptureFileFormat {
+        get { sharedPrefs.format }
+        set { sharedPrefs.format = newValue }
+    }
+    public var includeScaleBar: Bool {
+        get { sharedPrefs.includeScaleBar }
+        set { sharedPrefs.includeScaleBar = newValue }
+    }
+    public var viewportScaleMultiplier: Double {
+        get { sharedPrefs.viewportScaleMultiplier }
+        set { sharedPrefs.viewportScaleMultiplier = newValue }
+    }
+    public var regionResolution: RegionResolutionPreset {
+        get { sharedPrefs.regionResolution }
+        set { sharedPrefs.regionResolution = newValue }
+    }
+    public var micronsResolution: MicronsResolutionPreset {
+        get { sharedPrefs.micronsResolution }
+        set { sharedPrefs.micronsResolution = newValue }
+    }
+    public var alwaysAskSaveLocation: Bool {
+        get { sharedPrefs.alwaysAskSaveLocation }
+        set { sharedPrefs.alwaysAskSaveLocation = newValue }
+    }
 
-    public private(set) var saveFolderName: String?
+    public var saveFolderName: String? { sharedPrefs.saveFolderName }
     public private(set) var savedCountThisSession: Int = 0
     public private(set) var isCapturing: Bool = false
     public private(set) var shutterFlashTick: UInt64 = 0
@@ -89,11 +222,7 @@ public final class SlideCaptureController {
     /// True while the user is actively dragging/resizing a capture box (renders alignment guides).
     public var isDraggingSelection: Bool = false
 
-    @ObservationIgnored private var isLoadingPreferences = false
-
-    public init() {
-        loadPreferences()
-    }
+    public init() {}
 
     public func attach(to document: SlideDocumentController) {
         self.document = document
@@ -102,12 +231,11 @@ public final class SlideCaptureController {
     // MARK: - Slide Lifecycle Hooks
 
     public func handleSlideOpened() {
+        // Only clear per-slide selection state here; fixed µm center is initialized once the new slide's
+        // viewport has been auto-fitted to its own bounds (see `handleSlideViewportAutoFitted()`).
         freeRegionRectL0 = nil
         fixedMicronsCenterL0 = nil
         isDraggingSelection = false
-        if isOverlayActive && mode == .fixedSize && effectiveFixedUnit == .microns {
-            ensureMicronsCenterInitialized()
-        }
     }
 
     public func handleSlideViewportAutoFitted() {
@@ -117,6 +245,11 @@ public final class SlideCaptureController {
     }
 
     public func handleSlideClosed() {
+        activeCaptureTask?.cancel()
+        activeCaptureTask = nil
+        activeClipboardFileTask?.cancel()
+        activeClipboardFileTask = nil
+        isCapturing = false
         freeRegionRectL0 = nil
         fixedMicronsCenterL0 = nil
         isDraggingSelection = false
@@ -136,7 +269,6 @@ public final class SlideCaptureController {
                 isDraggingSelection = false
             }
         } else {
-            loadPreferences()
             if let preferredMode {
                 mode = preferredMode
             }
@@ -153,22 +285,18 @@ public final class SlideCaptureController {
     }
 
     private func handleModeChanged(from oldValue: SlideCaptureMode) {
-        guard !isLoadingPreferences else { return }
         if mode == .fixedSize && effectiveFixedUnit == .microns {
             ensureMicronsCenterInitialized()
         }
         if oldValue != mode {
             isDraggingSelection = false
-            persistPreferences()
         }
     }
 
     private func handleFixedUnitChanged() {
-        guard !isLoadingPreferences else { return }
         if fixedUnit == .microns {
             ensureMicronsCenterInitialized()
         }
-        persistPreferences()
     }
 
     // MARK: - Calibration & Geometry Calculations
@@ -374,43 +502,13 @@ public final class SlideCaptureController {
     /// Applies a single live-typed width or height only if already within valid bounds (prevents jarring clamping mid-typing).
     public func applyLiveTypedDimension(_ rawText: String, isWidth: Bool) {
         let unit = effectiveFixedUnit
-        var normalized = String()
-        for scalar in rawText.unicodeScalars {
-            switch scalar.value {
-            case 0xFF10...0xFF19:
-                if let ascii = UnicodeScalar(scalar.value - 0xFF10 + 0x30) {
-                    normalized.unicodeScalars.append(ascii)
-                }
-            case 0x3002, 0xFF0E, 0x002C, 0xFF0C:
-                normalized.append(".")
-            default:
-                normalized.unicodeScalars.append(scalar)
-            }
+        guard let parsed = SlideCaptureGeometry.parseDimensionInput(rawText, unit: unit, clamp: false) else {
+            return
         }
-        var trimmed = normalized.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-
-        let lower = trimmed.lowercased()
-        var factor = 1.0
-        let suffixes: [(String, Double)] = [
-            ("mm", unit == .microns ? 1000.0 : 1.0),
-            ("毫米", unit == .microns ? 1000.0 : 1.0),
-            ("µm", 1.0), ("μm", 1.0), ("um", 1.0), ("微米", 1.0),
-            ("px", 1.0), ("像素", 1.0)
-        ]
-        for (suffix, mult) in suffixes where lower.hasSuffix(suffix) {
-            trimmed = String(trimmed.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-            factor = mult
-            break
-        }
-        guard let rawVal = Double(trimmed), rawVal.isFinite else { return }
-        let scaled = rawVal * factor
 
         switch unit {
         case .pixels:
-            let intVal = Int(scaled.rounded())
-            guard intVal >= SlideCaptureGeometry.minPixelDimension,
-                  intVal <= SlideCaptureGeometry.maxExportEdge else { return }
+            let intVal = SlideCaptureGeometry.clampedPixelDimension(Int(parsed.rounded()))
             if isWidth {
                 if fixedWidthPx != intVal { fixedWidthPx = intVal }
             } else {
@@ -420,12 +518,10 @@ public final class SlideCaptureController {
                 fixedPixelCenterOffset = layout.clampedCenterOffset
             }
         case .microns:
-            guard scaled >= SlideCaptureGeometry.minMicronDimension,
-                  scaled <= SlideCaptureGeometry.maxMicronDimension else { return }
             if isWidth {
-                if abs(fixedWidthMicrons - scaled) > 1e-4 { fixedWidthMicrons = scaled }
+                if abs(fixedWidthMicrons - parsed) > 1e-4 { fixedWidthMicrons = parsed }
             } else {
-                if abs(fixedHeightMicrons - scaled) > 1e-4 { fixedHeightMicrons = scaled }
+                if abs(fixedHeightMicrons - parsed) > 1e-4 { fixedHeightMicrons = parsed }
             }
         }
     }
@@ -434,7 +530,7 @@ public final class SlideCaptureController {
     public func applyFixedDimensions(widthText: String, heightText: String) -> Bool {
         let unit = effectiveFixedUnit
         var updated = false
-        if let parsedW = SlideCaptureGeometry.parseDimensionInput(widthText, unit: unit) {
+        if let parsedW = SlideCaptureGeometry.parseDimensionInput(widthText, unit: unit, clamp: true) {
             switch unit {
             case .pixels:
                 fixedWidthPx = SlideCaptureGeometry.clampedPixelDimension(Int(parsedW.rounded()))
@@ -443,7 +539,7 @@ public final class SlideCaptureController {
             }
             updated = true
         }
-        if let parsedH = SlideCaptureGeometry.parseDimensionInput(heightText, unit: unit) {
+        if let parsedH = SlideCaptureGeometry.parseDimensionInput(heightText, unit: unit, clamp: true) {
             switch unit {
             case .pixels:
                 fixedHeightPx = SlideCaptureGeometry.clampedPixelDimension(Int(parsedH.rounded()))
@@ -497,6 +593,8 @@ public final class SlideCaptureController {
     }
 
     /// Locks the currently drawn freehand region's dimensions into `.fixedSize` mode in-place for consistent capture.
+    /// When locking an oversized selection in `.pixels` mode, synchronizes the viewport zoom around the selection
+    /// center so the fitted viewfinder frame still encloses the exact original tissue area (WYSIWYG).
     public func lockFreeRegionAsFixedSize() {
         guard let doc = document, let meta = doc.metadata, let rectL0 = freeRegionRectL0 else { return }
         let canvas = effectiveCanvasSize
@@ -510,22 +608,64 @@ public final class SlideCaptureController {
             fixedWidthMicrons = SlideCaptureGeometry.clampedMicronDimension(wUm)
             fixedHeightMicrons = SlideCaptureGeometry.clampedMicronDimension(hUm)
             fixedMicronsCenterL0 = CGPoint(x: rectL0.midX, y: rectL0.midY)
-        } else {
+            mode = .fixedSize
+            return
+        }
+
+        let backing = max(1.0, doc.backingScaleFactor)
+        let rawWPx = min(Double(SlideCaptureGeometry.maxExportEdge), max(Double(SlideCaptureGeometry.minPixelDimension), (Double(viewRect.width) * backing).rounded()))
+        let rawHPx = min(Double(SlideCaptureGeometry.maxExportEdge), max(Double(SlideCaptureGeometry.minPixelDimension), (Double(viewRect.height) * backing).rounded()))
+        let wPx = SlideCaptureGeometry.clampedPixelDimension(Int(rawWPx))
+        let hPx = SlideCaptureGeometry.clampedPixelDimension(Int(rawHPx))
+        let proposedOffset = CGSize(
+            width: viewRect.midX - canvas.width * 0.5,
+            height: viewRect.midY - canvas.height * 0.5
+        )
+        let previewLayout = SlideCaptureGeometry.fixedPixelViewfinderLayout(
+            widthPx: wPx,
+            heightPx: hPx,
+            centerOffsetPoints: proposedOffset,
+            canvasPointSize: canvas,
+            backingScaleFactor: backing,
+            visibleLevel0Rect: visL0,
+            viewportScale: doc.viewport.scale
+        )
+
+        let widthDrift = abs(previewLayout.level0Rect.width - rectL0.width) / max(Double(rectL0.width), 1e-6)
+        let heightDrift = abs(previewLayout.level0Rect.height - rectL0.height) / max(Double(rectL0.height), 1e-6)
+        let centerDriftPt = hypot(
+            (previewLayout.level0Rect.midX - rectL0.midX) * doc.viewport.scale,
+            (previewLayout.level0Rect.midY - rectL0.midY) * doc.viewport.scale
+        )
+
+        if previewLayout.displayFitRatio < 0.995 || widthDrift > 0.015 || heightDrift > 0.015 || centerDriftPt > 1.5 {
+            let desiredScale = Double(previewLayout.viewRect.width) / max(Double(rectL0.width), 1e-6)
+            let savedViewport = doc.viewport
+            let aligned = doc.centerAndSetScale(desiredScale, centerL0: CGPoint(x: rectL0.midX, y: rectL0.midY))
+            guard aligned else {
+                doc.viewport = savedViewport
+                doc.requestRender()
+                showToast(
+                    title: OpenLoupeLocalization.string("Selection Exceeds Zoom Limit"),
+                    subtitle: OpenLoupeLocalization.string("Could not fit the entire selection inside the fixed pixel viewfinder; kept your freehand region."),
+                    savedFileURL: nil,
+                    previewImage: nil,
+                    isError: true
+                )
+                return
+            }
             fixedUnit = .pixels
-            let backing = max(1.0, doc.backingScaleFactor)
-            let wPx = SlideCaptureGeometry.clampedPixelDimension(Int((Double(viewRect.width) * backing).rounded()))
-            let hPx = SlideCaptureGeometry.clampedPixelDimension(Int((Double(viewRect.height) * backing).rounded()))
             fixedWidthPx = wPx
             fixedHeightPx = hPx
-            fixedPixelCenterOffset = CGSize(
-                width: viewRect.midX - canvas.width * 0.5,
-                height: viewRect.midY - canvas.height * 0.5
-            )
-            if let layout = fixedPixelLayout() {
-                fixedPixelCenterOffset = layout.clampedCenterOffset
-            }
+            fixedPixelCenterOffset = .zero
+            mode = .fixedSize
+        } else {
+            fixedUnit = .pixels
+            fixedWidthPx = wPx
+            fixedHeightPx = hPx
+            fixedPixelCenterOffset = previewLayout.clampedCenterOffset
+            mode = .fixedSize
         }
-        mode = .fixedSize
     }
 
     public func recenterActiveBox() {
@@ -589,9 +729,9 @@ public final class SlideCaptureController {
     @discardableResult
     public func chooseSaveFolder() -> URL? {
         let panel = NSOpenPanel()
-        panel.title = String(localized: "Choose Screenshot Folder")
-        panel.message = String(localized: "Select a folder where OpenLoupe will automatically save consecutive screenshots with sequential filenames.")
-        panel.prompt = String(localized: "Use Folder")
+        panel.title = OpenLoupeLocalization.string("Choose Screenshot Folder")
+        panel.message = OpenLoupeLocalization.string("Select a folder where OpenLoupe will automatically save consecutive screenshots with sequential filenames.")
+        panel.prompt = OpenLoupeLocalization.string("Use Folder")
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
@@ -607,7 +747,7 @@ public final class SlideCaptureController {
 
         guard FileManager.default.isWritableFile(atPath: folderURL.path) else {
             showToast(
-                title: String(localized: "Folder is Not Writable"),
+                title: OpenLoupeLocalization.string("Folder is Not Writable"),
                 subtitle: folderURL.lastPathComponent,
                 savedFileURL: nil,
                 previewImage: nil,
@@ -622,15 +762,12 @@ public final class SlideCaptureController {
                 includingResourceValuesForKeys: nil,
                 relativeTo: nil
             )
-            saveFolderBookmarkData = bookmark
-            saveFolderName = folderURL.lastPathComponent
-            alwaysAskSaveLocation = false
+            sharedPrefs.updateBookmark(data: bookmark, folderName: folderURL.lastPathComponent, alwaysAsk: false)
             savedCountThisSession = 0
-            persistPreferences()
             return folderURL
         } catch {
             showToast(
-                title: String(localized: "Unable to Save Folder Permission"),
+                title: OpenLoupeLocalization.string("Unable to Save Folder Permission"),
                 subtitle: error.localizedDescription,
                 savedFileURL: nil,
                 previewImage: nil,
@@ -661,7 +798,7 @@ public final class SlideCaptureController {
     }
 
     private func resolveSaveFolderURL() -> (url: URL, isStale: Bool)? {
-        guard let bm = saveFolderBookmarkData else { return nil }
+        guard let bm = sharedPrefs.saveFolderBookmarkData else { return nil }
         var isStale = false
         guard let url = try? URL(
             resolvingBookmarkData: bm,
@@ -674,9 +811,7 @@ public final class SlideCaptureController {
         if isStale {
             let token = SecurityScopedToken(url: url)
             if let refreshed = try? url.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil) {
-                saveFolderBookmarkData = refreshed
-                saveFolderName = url.lastPathComponent
-                persistPreferences()
+                sharedPrefs.updateBookmark(data: refreshed, folderName: url.lastPathComponent)
             }
             token.release()
         }
@@ -724,48 +859,42 @@ public final class SlideCaptureController {
         let gen = doc.slideGeneration
 
         isCapturing = true
-        Task {
+        activeCaptureTask?.cancel()
+        activeCaptureTask = Task {
             do {
-                let result: (url: URL, thumb: CGImage?) = try await Task.detached(priority: .userInitiated) {
-                    let token = SecurityScopedToken(url: targetFolder)
-                    defer { token.release() }
-
-                    guard let cg = try await SlideCompositor.renderRegion(
-                        reader: reader,
-                        rectInLevel0: spec.level0Rect,
-                        outputSize: CGSize(width: spec.outputWidth, height: spec.outputHeight),
-                        channelSettings: settings,
-                        includeScaleBar: drawBar
-                    ) else {
-                        throw SlideError.decodingFailure("Could not render capture region")
-                    }
-
-                    let destURL = SlideCaptureGeometry.nextSequentialFileURL(
-                        in: targetFolder,
-                        stem: slideTitle,
-                        descriptor: spec.descriptor,
-                        fileExtension: ext
-                    )
-                    try SlideCompositor.exportImage(cg, to: destURL, asTIFF: asTIFF)
-                    return (destURL, Self.makeThumbnail(from: cg, maxDimension: 144))
-                }.value
+                let result = try await Self.runOffMainCaptureNow(
+                    targetFolder: targetFolder,
+                    reader: reader,
+                    spec: spec,
+                    settings: settings,
+                    drawBar: drawBar,
+                    slideTitle: slideTitle,
+                    ext: ext,
+                    asTIFF: asTIFF
+                )
 
                 self.isCapturing = false
+                self.activeCaptureTask = nil
+                guard !Task.isCancelled else { return }
                 self.savedCountThisSession += 1
                 if gen == self.document?.slideGeneration {
                     self.triggerShutterFlash(viewRect: spec.viewRectForFlash)
                 }
                 self.showToast(
-                    title: String(format: NSLocalizedString("Saved %@", comment: ""), result.url.lastPathComponent),
+                    title: OpenLoupeLocalization.format("Saved %@", result.url.lastPathComponent),
                     subtitle: self.formatSpecSummary(spec),
                     savedFileURL: result.url,
                     previewImage: result.thumb,
                     isError: false
                 )
+            } catch is CancellationError {
+                self.isCapturing = false
+                self.activeCaptureTask = nil
             } catch {
                 self.isCapturing = false
+                self.activeCaptureTask = nil
                 self.showToast(
-                    title: String(localized: "Screenshot Failed"),
+                    title: OpenLoupeLocalization.string("Screenshot Failed"),
                     subtitle: error.localizedDescription,
                     savedFileURL: nil,
                     previewImage: nil,
@@ -807,37 +936,39 @@ public final class SlideCaptureController {
         let gen = doc.slideGeneration
 
         isCapturing = true
-        Task {
+        activeCaptureTask?.cancel()
+        activeCaptureTask = Task {
             do {
-                let thumb: CGImage? = try await Task.detached(priority: .userInitiated) {
-                    guard let cg = try await SlideCompositor.renderRegion(
-                        reader: reader,
-                        rectInLevel0: spec.level0Rect,
-                        outputSize: CGSize(width: spec.outputWidth, height: spec.outputHeight),
-                        channelSettings: settings,
-                        includeScaleBar: drawBar
-                    ) else {
-                        throw SlideError.decodingFailure("Could not render capture region")
-                    }
-                    try SlideCompositor.exportImage(cg, to: destURL, asTIFF: asTIFF)
-                    return Self.makeThumbnail(from: cg, maxDimension: 144)
-                }.value
+                let thumb = try await Self.runOffMainSaveAs(
+                    reader: reader,
+                    spec: spec,
+                    settings: settings,
+                    drawBar: drawBar,
+                    destURL: destURL,
+                    asTIFF: asTIFF
+                )
 
                 self.isCapturing = false
+                self.activeCaptureTask = nil
+                guard !Task.isCancelled else { return }
                 if gen == self.document?.slideGeneration {
                     self.triggerShutterFlash(viewRect: spec.viewRectForFlash)
                 }
                 self.showToast(
-                    title: String(format: NSLocalizedString("Saved %@", comment: ""), destURL.lastPathComponent),
+                    title: OpenLoupeLocalization.format("Saved %@", destURL.lastPathComponent),
                     subtitle: self.formatSpecSummary(spec),
                     savedFileURL: destURL,
                     previewImage: thumb,
                     isError: false
                 )
+            } catch is CancellationError {
+                self.isCapturing = false
+                self.activeCaptureTask = nil
             } catch {
                 self.isCapturing = false
+                self.activeCaptureTask = nil
                 self.showToast(
-                    title: String(localized: "Screenshot Failed"),
+                    title: OpenLoupeLocalization.string("Screenshot Failed"),
                     subtitle: error.localizedDescription,
                     savedFileURL: nil,
                     previewImage: nil,
@@ -859,47 +990,50 @@ public final class SlideCaptureController {
         let settings = doc.channelSettings
         let drawBar = includeScaleBar && (meta.micronsPerPixelX ?? 0) > 0
         let gen = doc.slideGeneration
+        let initialPasteboardChangeCount = NSPasteboard.general.changeCount
 
         isCapturing = true
-        Task {
+        activeCaptureTask?.cancel()
+        activeCaptureTask = Task {
             do {
-                let payload: (png: Data, tiff: Data, thumb: CGImage?) = try await Task.detached(priority: .userInitiated) {
-                    guard let cg = try await SlideCompositor.renderRegion(
-                        reader: reader,
-                        rectInLevel0: spec.level0Rect,
-                        outputSize: CGSize(width: spec.outputWidth, height: spec.outputHeight),
-                        channelSettings: settings,
-                        includeScaleBar: drawBar
-                    ) else {
-                        throw SlideError.decodingFailure("Could not render capture region")
-                    }
-                    let pngData = try SlideCompositor.encodeImageData(cg, asTIFF: false)
-                    let tiffData = try SlideCompositor.encodeImageData(cg, asTIFF: true)
-                    return (pngData, tiffData, Self.makeThumbnail(from: cg, maxDimension: 144))
-                }.value
+                let payload = try await Self.runOffMainClipboardRender(
+                    reader: reader,
+                    spec: spec,
+                    settings: settings,
+                    drawBar: drawBar
+                )
+
+                self.isCapturing = false
+                self.activeCaptureTask = nil
+                guard !Task.isCancelled, gen == self.document?.slideGeneration else { return }
 
                 let pb = NSPasteboard.general
+                // Do not clobber newer clipboard contents copied by the user while rendering ran.
+                guard pb.changeCount == initialPasteboardChangeCount else { return }
                 pb.clearContents()
                 let item = NSPasteboardItem()
                 item.setData(payload.png, forType: .png)
                 item.setData(payload.tiff, forType: .tiff)
-                pb.writeObjects([item])
-
-                self.isCapturing = false
-                if gen == self.document?.slideGeneration {
-                    self.triggerShutterFlash(viewRect: spec.viewRectForFlash)
+                guard pb.writeObjects([item]) else {
+                    throw SlideError.ioFailure(OpenLoupeLocalization.string("Failed to write image to clipboard."))
                 }
+
+                self.triggerShutterFlash(viewRect: spec.viewRectForFlash)
                 self.showToast(
-                    title: String(localized: "Copied to Clipboard"),
+                    title: OpenLoupeLocalization.string("Copied to Clipboard"),
                     subtitle: self.formatSpecSummary(spec),
                     savedFileURL: nil,
                     previewImage: payload.thumb,
                     isError: false
                 )
+            } catch is CancellationError {
+                self.isCapturing = false
+                self.activeCaptureTask = nil
             } catch {
                 self.isCapturing = false
+                self.activeCaptureTask = nil
                 self.showToast(
-                    title: String(localized: "Copy Failed"),
+                    title: OpenLoupeLocalization.string("Copy Failed"),
                     subtitle: error.localizedDescription,
                     savedFileURL: nil,
                     previewImage: nil,
@@ -911,42 +1045,41 @@ public final class SlideCaptureController {
 
     public func copySavedFileToClipboard(_ fileURL: URL) {
         let folderScopeURL = resolveSaveFolderURL()?.url
-        Task {
+        let initialPasteboardChangeCount = NSPasteboard.general.changeCount
+        activeClipboardFileTask?.cancel()
+        activeClipboardFileTask = Task {
             do {
-                let payload: (png: Data, tiff: Data, width: Int, height: Int, thumb: CGImage?) = try await Task.detached(priority: .userInitiated) {
-                    let folderToken = folderScopeURL.map { SecurityScopedToken(url: $0) }
-                    let fileToken = SecurityScopedToken(url: fileURL)
-                    defer {
-                        fileToken.release()
-                        folderToken?.release()
-                    }
+                let payload = try await Self.runOffMainClipboardFileRead(
+                    fileURL: fileURL,
+                    folderScopeURL: folderScopeURL
+                )
 
-                    guard let src = CGImageSourceCreateWithURL(fileURL as CFURL, nil),
-                          let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
-                        throw SlideError.ioFailure("Cannot read saved screenshot")
-                    }
-                    let pngData = try SlideCompositor.encodeImageData(cg, asTIFF: false)
-                    let tiffData = try SlideCompositor.encodeImageData(cg, asTIFF: true)
-                    return (pngData, tiffData, cg.width, cg.height, Self.makeThumbnail(from: cg, maxDimension: 144))
-                }.value
+                self.activeClipboardFileTask = nil
+                guard !Task.isCancelled else { return }
 
                 let pb = NSPasteboard.general
+                guard pb.changeCount == initialPasteboardChangeCount else { return }
                 pb.clearContents()
                 let item = NSPasteboardItem()
                 item.setData(payload.png, forType: .png)
                 item.setData(payload.tiff, forType: .tiff)
-                pb.writeObjects([item])
+                guard pb.writeObjects([item]) else {
+                    throw SlideError.ioFailure(OpenLoupeLocalization.string("Failed to write image to clipboard."))
+                }
 
                 self.showToast(
-                    title: String(localized: "Copied to Clipboard"),
+                    title: OpenLoupeLocalization.string("Copied to Clipboard"),
                     subtitle: "\(payload.width) × \(payload.height) px",
                     savedFileURL: nil,
                     previewImage: payload.thumb,
                     isError: false
                 )
+            } catch is CancellationError {
+                self.activeClipboardFileTask = nil
             } catch {
+                self.activeClipboardFileTask = nil
                 self.showToast(
-                    title: String(localized: "Copy Failed"),
+                    title: OpenLoupeLocalization.string("Copy Failed"),
                     subtitle: error.localizedDescription,
                     savedFileURL: nil,
                     previewImage: nil,
@@ -954,6 +1087,113 @@ public final class SlideCaptureController {
                 )
             }
         }
+    }
+
+    private nonisolated static func runOffMainCaptureNow(
+        targetFolder: URL,
+        reader: any SlideReader,
+        spec: CaptureTargetSpec,
+        settings: [ChannelDisplaySetting],
+        drawBar: Bool,
+        slideTitle: String,
+        ext: String,
+        asTIFF: Bool
+    ) async throws -> (url: URL, thumb: CGImage?) {
+        try Task.checkCancellation()
+        let token = SecurityScopedToken(url: targetFolder)
+        defer { token.release() }
+
+        guard let cg = try await SlideCompositor.renderRegion(
+            reader: reader,
+            rectInLevel0: spec.level0Rect,
+            outputSize: CGSize(width: spec.outputWidth, height: spec.outputHeight),
+            channelSettings: settings,
+            includeScaleBar: drawBar
+        ) else {
+            throw SlideError.decodingFailure(OpenLoupeLocalization.string("Could not render capture region."))
+        }
+
+        try Task.checkCancellation()
+        let destURL = try SlideCaptureGeometry.reserveUniqueSequentialFileURL(
+            in: targetFolder,
+            stem: slideTitle,
+            descriptor: spec.descriptor,
+            fileExtension: ext
+        )
+        do {
+            try SlideCompositor.exportImage(cg, to: destURL, asTIFF: asTIFF)
+        } catch {
+            try? FileManager.default.removeItem(at: destURL)
+            throw error
+        }
+        return (destURL, makeThumbnail(from: cg, maxDimension: 144))
+    }
+
+    private nonisolated static func runOffMainSaveAs(
+        reader: any SlideReader,
+        spec: CaptureTargetSpec,
+        settings: [ChannelDisplaySetting],
+        drawBar: Bool,
+        destURL: URL,
+        asTIFF: Bool
+    ) async throws -> CGImage? {
+        try Task.checkCancellation()
+        guard let cg = try await SlideCompositor.renderRegion(
+            reader: reader,
+            rectInLevel0: spec.level0Rect,
+            outputSize: CGSize(width: spec.outputWidth, height: spec.outputHeight),
+            channelSettings: settings,
+            includeScaleBar: drawBar
+        ) else {
+            throw SlideError.decodingFailure(OpenLoupeLocalization.string("Could not render capture region."))
+        }
+        try Task.checkCancellation()
+        try SlideCompositor.exportImage(cg, to: destURL, asTIFF: asTIFF)
+        return makeThumbnail(from: cg, maxDimension: 144)
+    }
+
+    private nonisolated static func runOffMainClipboardRender(
+        reader: any SlideReader,
+        spec: CaptureTargetSpec,
+        settings: [ChannelDisplaySetting],
+        drawBar: Bool
+    ) async throws -> (png: Data, tiff: Data, thumb: CGImage?) {
+        try Task.checkCancellation()
+        guard let cg = try await SlideCompositor.renderRegion(
+            reader: reader,
+            rectInLevel0: spec.level0Rect,
+            outputSize: CGSize(width: spec.outputWidth, height: spec.outputHeight),
+            channelSettings: settings,
+            includeScaleBar: drawBar
+        ) else {
+            throw SlideError.decodingFailure(OpenLoupeLocalization.string("Could not render capture region."))
+        }
+        try Task.checkCancellation()
+        let pngData = try SlideCompositor.encodeImageData(cg, asTIFF: false)
+        let tiffData = try SlideCompositor.encodeImageData(cg, asTIFF: true)
+        return (pngData, tiffData, makeThumbnail(from: cg, maxDimension: 144))
+    }
+
+    private nonisolated static func runOffMainClipboardFileRead(
+        fileURL: URL,
+        folderScopeURL: URL?
+    ) async throws -> (png: Data, tiff: Data, width: Int, height: Int, thumb: CGImage?) {
+        try Task.checkCancellation()
+        let folderToken = folderScopeURL.map { SecurityScopedToken(url: $0) }
+        let fileToken = SecurityScopedToken(url: fileURL)
+        defer {
+            fileToken.release()
+            folderToken?.release()
+        }
+
+        guard let src = CGImageSourceCreateWithURL(fileURL as CFURL, nil),
+              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+            throw SlideError.ioFailure(OpenLoupeLocalization.string("Cannot read saved screenshot."))
+        }
+        try Task.checkCancellation()
+        let pngData = try SlideCompositor.encodeImageData(cg, asTIFF: false)
+        let tiffData = try SlideCompositor.encodeImageData(cg, asTIFF: true)
+        return (pngData, tiffData, cg.width, cg.height, makeThumbnail(from: cg, maxDimension: 144))
     }
 
     private nonisolated static func makeThumbnail(from image: CGImage, maxDimension: Int) -> CGImage? {
@@ -1023,53 +1263,5 @@ public final class SlideCaptureController {
     public func dismissToast() {
         toastDismissTask?.cancel()
         toast = nil
-    }
-
-    // MARK: - Persistence
-
-    private func loadPreferences() {
-        isLoadingPreferences = true
-        defer { isLoadingPreferences = false }
-        guard let data = UserDefaults.standard.data(forKey: Self.preferencesDefaultsKey),
-              let prefs = try? JSONDecoder().decode(PersistedCapturePreferences.self, from: data) else {
-            return
-        }
-        mode = prefs.mode
-        fixedUnit = prefs.fixedUnit
-        fixedWidthPx = SlideCaptureGeometry.clampedPixelDimension(prefs.fixedWidthPx)
-        fixedHeightPx = SlideCaptureGeometry.clampedPixelDimension(prefs.fixedHeightPx)
-        fixedWidthMicrons = SlideCaptureGeometry.clampedMicronDimension(prefs.fixedWidthMicrons)
-        fixedHeightMicrons = SlideCaptureGeometry.clampedMicronDimension(prefs.fixedHeightMicrons)
-        format = prefs.format
-        includeScaleBar = prefs.includeScaleBar
-        viewportScaleMultiplier = prefs.viewportScaleMultiplier
-        regionResolution = prefs.regionResolution
-        micronsResolution = prefs.micronsResolution
-        saveFolderBookmarkData = prefs.saveFolderBookmarkData
-        saveFolderName = prefs.saveFolderName
-        alwaysAskSaveLocation = prefs.alwaysAskSaveLocation
-    }
-
-    private func persistPreferences() {
-        guard !isLoadingPreferences else { return }
-        let prefs = PersistedCapturePreferences(
-            mode: mode,
-            fixedUnit: fixedUnit,
-            fixedWidthPx: fixedWidthPx,
-            fixedHeightPx: fixedHeightPx,
-            fixedWidthMicrons: fixedWidthMicrons,
-            fixedHeightMicrons: fixedHeightMicrons,
-            format: format,
-            includeScaleBar: includeScaleBar,
-            viewportScaleMultiplier: viewportScaleMultiplier,
-            regionResolution: regionResolution,
-            micronsResolution: micronsResolution,
-            saveFolderBookmarkData: saveFolderBookmarkData,
-            saveFolderName: saveFolderName,
-            alwaysAskSaveLocation: alwaysAskSaveLocation
-        )
-        if let encoded = try? JSONEncoder().encode(prefs) {
-            UserDefaults.standard.set(encoded, forKey: Self.preferencesDefaultsKey)
-        }
     }
 }

@@ -13,6 +13,7 @@ struct ExportSnapshotSheet: View {
     @State private var exportScope: ExportScope = .viewport
     @State private var isExporting = false
     @State private var exportError: String?
+    @State private var exportTask: Task<Void, Never>?
 
     enum ExportScope: String, CaseIterable, Identifiable {
         case viewport
@@ -67,9 +68,9 @@ struct ExportSnapshotSheet: View {
                             .font(OpenLoupeDesign.rowDetailFont)
                             .foregroundStyle(.secondary)
                         Picker("Resolution", selection: $scaleMultiplier) {
-                            Text(String(format: NSLocalizedString("1× Viewport (%@)", comment: ""), outputPixelSize(1.0))).tag(1.0)
-                            Text(String(format: NSLocalizedString("2× High-DPI (%@)", comment: ""), outputPixelSize(2.0))).tag(2.0)
-                            Text(String(format: NSLocalizedString("4× Publication (%@)", comment: ""), outputPixelSize(4.0))).tag(4.0)
+                            Text(AppLanguageStore.shared.format("1× Viewport (%@)", outputPixelSize(1.0))).tag(1.0)
+                            Text(AppLanguageStore.shared.format("2× High-DPI (%@)", outputPixelSize(2.0))).tag(2.0)
+                            Text(AppLanguageStore.shared.format("4× Publication (%@)", outputPixelSize(4.0))).tag(4.0)
                         }
                         .labelsHidden()
                         .pickerStyle(.menu)
@@ -109,9 +110,14 @@ struct ExportSnapshotSheet: View {
             }
 
             HStack(spacing: 10) {
-                Button("Cancel") { dismiss() }
-                    .buttonStyle(SoftCapsuleButtonStyle(height: 38))
-                    .keyboardShortcut(.cancelAction)
+                Button("Cancel") {
+                    exportTask?.cancel()
+                    exportTask = nil
+                    isExporting = false
+                    dismiss()
+                }
+                .buttonStyle(SoftCapsuleButtonStyle(height: 38))
+                .keyboardShortcut(.cancelAction)
 
                 Button {
                     performExport()
@@ -128,6 +134,10 @@ struct ExportSnapshotSheet: View {
         .background(.background)
         .onAppear {
             exportScope = activeRegionSpec != nil ? .selectedRegion : .viewport
+        }
+        .onDisappear {
+            exportTask?.cancel()
+            exportTask = nil
         }
     }
 
@@ -177,27 +187,54 @@ struct ExportSnapshotSheet: View {
 
         isExporting = true
         exportError = nil
+        exportTask?.cancel()
 
-        Task {
+        exportTask = Task {
             do {
-                try await Task.detached(priority: .userInitiated) {
-                    guard let cg = try await SlideCompositor.renderRegion(
-                        reader: reader,
-                        rectInLevel0: rectL0,
-                        outputSize: finalSize,
-                        channelSettings: settings,
-                        includeScaleBar: drawBar
-                    ) else {
-                        throw SlideError.decodingFailure("Could not render export region")
-                    }
-                    try SlideCompositor.exportImage(cg, to: destURL, asTIFF: asTIFF)
-                }.value
+                try await Self.runOffMainExport(
+                    reader: reader,
+                    rectL0: rectL0,
+                    finalSize: finalSize,
+                    settings: settings,
+                    drawBar: drawBar,
+                    destURL: destURL,
+                    asTIFF: asTIFF
+                )
+                guard !Task.isCancelled else { return }
                 isExporting = false
+                exportTask = nil
                 dismiss()
+            } catch is CancellationError {
+                isExporting = false
+                exportTask = nil
             } catch {
                 isExporting = false
+                exportTask = nil
                 exportError = error.localizedDescription
             }
         }
+    }
+
+    private nonisolated static func runOffMainExport(
+        reader: any SlideReader,
+        rectL0: CGRect,
+        finalSize: CGSize,
+        settings: [ChannelDisplaySetting],
+        drawBar: Bool,
+        destURL: URL,
+        asTIFF: Bool
+    ) async throws {
+        try Task.checkCancellation()
+        guard let cg = try await SlideCompositor.renderRegion(
+            reader: reader,
+            rectInLevel0: rectL0,
+            outputSize: finalSize,
+            channelSettings: settings,
+            includeScaleBar: drawBar
+        ) else {
+            throw SlideError.decodingFailure(OpenLoupeLocalization.string("Could not render export region."))
+        }
+        try Task.checkCancellation()
+        try SlideCompositor.exportImage(cg, to: destURL, asTIFF: asTIFF)
     }
 }

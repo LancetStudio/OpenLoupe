@@ -108,8 +108,8 @@ public final class SlideDocumentController {
 
     public func openPanelForFile() {
         let panel = NSOpenPanel()
-        panel.title = String(localized: "Open Whole-Slide Image")
-        panel.message = String(localized: "Select a .mrxs, .svs, .ndpi, .ome.tif, .tif file, or an MRXS data folder.")
+        panel.title = OpenLoupeLocalization.string("Open Whole-Slide Image")
+        panel.message = OpenLoupeLocalization.string("Select a .mrxs, .svs, .ndpi, .ome.tif, .tif file, or an MRXS data folder.")
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
@@ -121,8 +121,8 @@ public final class SlideDocumentController {
 
     public func openPanelForFolder() {
         let panel = NSOpenPanel()
-        panel.title = String(localized: "Open MRXS Slide Folder")
-        panel.message = String(localized: "Select the folder containing Slidedat.ini (or the parent folder containing both .mrxs and its data folder).")
+        panel.title = OpenLoupeLocalization.string("Open MRXS Slide Folder")
+        panel.message = OpenLoupeLocalization.string("Select the folder containing Slidedat.ini (or the parent folder containing both .mrxs and its data folder).")
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
@@ -254,12 +254,12 @@ public final class SlideDocumentController {
 
     private func promptForMRXSCompanionFolder(mrxsURL: URL, expectedDirectoryURL: URL) {
         let panel = NSOpenPanel()
-        panel.title = String(localized: "Grant Access to MRXS Data Folder")
-        panel.message = String(
-            format: NSLocalizedString("macOS App Sandbox needs your permission to read the companion folder '%@' containing Slidedat.ini and Index.dat.", comment: ""),
+        panel.title = OpenLoupeLocalization.string("Grant Access to MRXS Data Folder")
+        panel.message = OpenLoupeLocalization.format(
+            "macOS App Sandbox needs your permission to read the companion folder '%@' containing Slidedat.ini and Index.dat.",
             expectedDirectoryURL.lastPathComponent
         )
-        panel.prompt = String(localized: "Grant Folder Access")
+        panel.prompt = OpenLoupeLocalization.string("Grant Folder Access")
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
@@ -268,8 +268,8 @@ public final class SlideDocumentController {
         if panel.runModal() == .OK, let grantedDir = panel.url {
             openSlide(at: mrxsURL, companionDirectoryURL: grantedDir)
         } else {
-            errorMessage = String(
-                format: NSLocalizedString("Folder access cancelled. You can also drag the '%@' folder directly into OpenLoupe.", comment: ""),
+            errorMessage = OpenLoupeLocalization.format(
+                "Folder access cancelled. You can also drag the '%@' folder directly into OpenLoupe.",
                 expectedDirectoryURL.lastPathComponent
             )
         }
@@ -301,6 +301,25 @@ public final class SlideDocumentController {
             scale: max(1e-5, min(scaleX, scaleY))
         )
         requestRender()
+    }
+
+    @discardableResult
+    public func centerAndSetScale(_ proposedScale: Double, centerL0: CGPoint) -> Bool {
+        guard metadata != nil, proposedScale.isFinite, proposedScale > 0 else { return false }
+        let bounds = scaleBounds
+        guard proposedScale >= bounds.min * 0.99, proposedScale <= bounds.max * 1.01 else {
+            return false
+        }
+        let newScale = min(max(proposedScale, bounds.min), bounds.max)
+        pendingAutoFit = false
+        viewport.centerX = Double(centerL0.x)
+        viewport.centerY = Double(centerL0.y)
+        viewport.scale = newScale
+        clampViewportCenter()
+        requestRender()
+        return abs(viewport.scale - proposedScale) / max(proposedScale, 1e-9) < 0.015
+            && abs(viewport.centerX - Double(centerL0.x)) < 1.0
+            && abs(viewport.centerY - Double(centerL0.y)) < 1.0
     }
 
     public func setScale(_ proposedScale: Double, anchorInView: CGPoint? = nil) {
@@ -523,6 +542,9 @@ public final class SlideDocumentController {
         autoContrastTask?.cancel()
         isComputingAutoContrast = true
         let current = channelSettings
+        let initialLevelsByID = Dictionary(
+            uniqueKeysWithValues: current.map { ($0.id, (min: $0.minLevel, max: $0.maxLevel)) }
+        )
         let gen = slideGeneration
         let visibleRect: CGRect? = (canvasPointSize.width > 10 && canvasPointSize.height > 10)
             ? viewport.visibleLevel0Rect(viewSize: canvasPointSize)
@@ -542,7 +564,20 @@ public final class SlideDocumentController {
                     )
                 }.value
                 guard !Task.isCancelled, gen == self.slideGeneration else { return }
-                self.channelSettings = auto
+                let computedByID = Dictionary(uniqueKeysWithValues: auto.map { ($0.id, $0) })
+                for idx in self.channelSettings.indices {
+                    let chID = self.channelSettings[idx].id
+                    guard let computed = computedByID[chID],
+                          let initial = initialLevelsByID[chID] else { continue }
+                    // Preserve any user edits made while auto-contrast was running (visibility, color, gamma,
+                    // custom channel name, or manual min/max slider adjustments).
+                    let unchangedMin = abs(self.channelSettings[idx].minLevel - initial.min) < 1e-6
+                    let unchangedMax = abs(self.channelSettings[idx].maxLevel - initial.max) < 1e-6
+                    if unchangedMin && unchangedMax {
+                        self.channelSettings[idx].minLevel = computed.minLevel
+                        self.channelSettings[idx].maxLevel = computed.maxLevel
+                    }
+                }
                 self.requestRender()
                 self.refreshOverviewForCurrentChannels()
             } catch {

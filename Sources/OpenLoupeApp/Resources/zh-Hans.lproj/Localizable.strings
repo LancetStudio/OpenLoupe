@@ -192,6 +192,13 @@
 "Dismiss" = "关闭提示";
 "Folder is Not Writable" = "该文件夹不可写入";
 
+/* Language & Settings */
+"Language" = "语言";
+"System Default" = "跟随系统";
+"App Language" = "界面语言";
+"Choose Interface Language" = "切换界面语言";
+"Interface language updates immediately. macOS system menus update on next launch." = "界面语言将立即生效；macOS 系统自带菜单项会在下次启动后同步。";
+
 /* Open Panels & Sandbox */
 "Open Whole-Slide Image" = "打开全景切片";
 "Select a .mrxs, .svs, .ndpi, .ome.tif, .tif file, or an MRXS data folder." = "请选择 .mrxs、.svs、.ndpi、.ome.tif、.tif 文件，或直接选择 MRXS 同名数据文件夹。";
@@ -213,3 +220,15 @@
 "Unsupported image compression codec: %@" = "不支持的图像压缩编码：%@";
 "Slide I/O error: %@" = "切片读写错误：%@";
 "Tile decoding failed: %@" = "瓦片解码失败：%@";
+"Folder '%@' does not contain a Slidedat.ini or .mrxs slide." = "文件夹「%@」中未找到 Slidedat.ini 或 .mrxs 切片文件。";
+"Unsupported file extension '.%@'." = "不支持的文件扩展名「.%@」。";
+"Could not render export region." = "无法渲染导出区域。";
+"Could not render capture region." = "无法渲染截图区域。";
+"Cannot read saved screenshot." = "无法读取已保存的截图文件。";
+"Cannot create in-memory image encoder." = "无法创建内存图像编码器。";
+"Failed to encode lossless image data." = "无损图像编码失败。";
+"Cannot create export destination '%@'." = "无法创建导出目标文件「%@」。";
+"Failed to write exported image '%@'." = "写入导出图像「%@」失败。";
+"Failed to write image to clipboard." = "写入剪贴板失败。";
+"Selection Exceeds Zoom Limit" = "选区超出缩放范围";
+"Could not fit the entire selection inside the fixed pixel viewfinder; kept your freehand region." = "当前缩放范围无法让固定像素取景框完整包住原选区，已保留原自由选区。";

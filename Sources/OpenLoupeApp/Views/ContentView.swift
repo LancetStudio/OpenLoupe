@@ -41,6 +41,7 @@ struct ContentView: View {
         }
         .sheet(isPresented: $controller.showExportSheet) {
             ExportSnapshotSheet(controller: controller)
+                .environment(\.locale, AppLanguageStore.shared.effectiveLocale)
         }
         .alert("Unable to Open Slide", isPresented: Binding(
             get: { controller.errorMessage != nil },
@@ -285,6 +286,10 @@ struct ContentView: View {
                 }
                 .help("Toggle Channels & Info Inspector (⌥⌘I)")
             }
+        } else {
+            ToolbarItem(placement: .primaryAction) {
+                ToolbarLanguageMenuButton()
+            }
         }
     }
 
@@ -309,6 +314,40 @@ struct ContentView: View {
             }
         }
         return true
+    }
+}
+
+// MARK: - Welcome Toolbar Language Switcher
+
+private struct ToolbarLanguageMenuButton: View {
+    private var languageStore: AppLanguageStore { AppLanguageStore.shared }
+
+    var body: some View {
+        Menu {
+            ForEach(AppLanguage.allCases) { option in
+                Button {
+                    languageStore.language = option
+                } label: {
+                    HStack {
+                        Text(label(for: option))
+                        if languageStore.language == option {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+        } label: {
+            Label("Language", systemImage: "globe")
+        }
+        .help("Choose Interface Language")
+    }
+
+    private func label(for option: AppLanguage) -> String {
+        switch option {
+        case .system: return languageStore.string("System Default")
+        case .zhHans: return "简体中文"
+        case .english: return "English"
+        }
     }
 }
 
@@ -464,7 +503,7 @@ private struct ViewerHUDOverlay: View {
                         .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .help(String(format: NSLocalizedString("Zoom to %lld×", comment: ""), Int64(preset)))
+                .help(AppLanguageStore.shared.format("Zoom to %lld×", Int64(preset)))
             }
 
             Divider()

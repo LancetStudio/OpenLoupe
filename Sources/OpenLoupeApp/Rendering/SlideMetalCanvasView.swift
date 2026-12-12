@@ -116,6 +116,8 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
     private var emptyKeys = Set<TileKey>()
     private var protectedTileKeys = Set<TileKey>()
     private var activeTasks: [TileKey: (id: UUID, task: Task<Void, Never>)] = [:]
+    /// Counts every tile load task actually running off-main until completion (never decremented early on cancel).
+    private var activeBackgroundLoadCount: Int = 0
     private var hadThrottledTiles = false
     private var lastSyncedSlideGeneration: UInt64 = 0
 
@@ -693,7 +695,24 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                 }
             }
         }
-        protectedTileKeys = neededKeys
+
+        // Enforce a hard GPU protection cap so giant single-level (non-pyramidal) slides can never
+        // pin more textures than `gpuFrameBudget` and defeat cache eviction.
+        let estBytesPerTileKey = max(1, Int(Double(level.tileWidth * level.tileHeight) * bytesPerPixel * 1.34) * maxPackCountPerGroup)
+        let maxProtectedKeys = max(1, gpuFrameBudget / estBytesPerTileKey)
+        if neededKeys.count <= maxProtectedKeys {
+            protectedTileKeys = neededKeys
+        } else {
+            let centerCol = (Double(minCol) + Double(maxCol)) * 0.5
+            let centerRow = (Double(minRow) + Double(maxRow)) * 0.5
+            let prioritized = neededKeys.sorted { lhs, rhs in
+                if lhs.level != rhs.level { return lhs.level > rhs.level }
+                let dl = hypot(Double(lhs.col) - centerCol, Double(lhs.row) - centerRow)
+                let dr = hypot(Double(rhs.col) - centerCol, Double(rhs.row) - centerRow)
+                return dl < dr
+            }
+            protectedTileKeys = Set(prioritized.prefix(maxProtectedKeys))
+        }
 
         if !activeTasks.isEmpty {
             let staleKeys = activeTasks.keys.filter { !neededKeys.contains($0) }
@@ -1033,58 +1052,75 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         }
     }
 
+    private nonisolated static func loadAndPrepareTile(
+        reader: any SlideReader,
+        cache: TileCache,
+        key: TileKey,
+        validW: Int,
+        validH: Int
+    ) async -> TileLoadOutcome {
+        if Task.isCancelled { return .failed }
+        if let cached = await cache.tile(for: key) {
+            if Task.isCancelled { return .failed }
+            let packs = preparePacks(from: cached, validW: validW, validH: validH)
+            return packs.isEmpty ? .empty : .hit(packs)
+        }
+        do {
+            if Task.isCancelled { return .failed }
+            let loaded = try await reader.readTile(
+                level: key.level,
+                col: key.col,
+                row: key.row,
+                planeGroup: key.planeGroup
+            )
+            if Task.isCancelled { return .failed }
+            if let loaded {
+                await cache.insert(loaded, for: key)
+                if Task.isCancelled { return .failed }
+                let packs = preparePacks(from: loaded, validW: validW, validH: validH)
+                return packs.isEmpty ? .empty : .hit(packs)
+            } else {
+                return .empty
+            }
+        } catch {
+            return .failed
+        }
+    }
+
     private func scheduleTileLoad(reader: any SlideReader, key: TileKey, validW: Int, validH: Int, generation: UInt64) {
-        guard inFlightKeys.count < maxConcurrentTileLoads else {
+        guard activeBackgroundLoadCount < maxConcurrentTileLoads else {
             hadThrottledTiles = true
             return
         }
         inFlightKeys.insert(key)
+        activeBackgroundLoadCount += 1
         let cache = controller.tileCache
         let taskID = UUID()
 
         let task = Task {
-            let outcome: TileLoadOutcome
-            if let cached = await cache.tile(for: key) {
-                let packs = await Task.detached(priority: .userInitiated) {
-                    Self.preparePacks(from: cached, validW: validW, validH: validH)
-                }.value
-                outcome = packs.isEmpty ? .empty : .hit(packs)
-            } else {
-                do {
-                    if Task.isCancelled {
-                        outcome = .failed
-                    } else {
-                        let loaded = try await Task.detached(priority: .userInitiated) {
-                            try await reader.readTile(
-                                level: key.level,
-                                col: key.col,
-                                row: key.row,
-                                planeGroup: key.planeGroup
-                            )
-                        }.value
-                        if let loaded {
-                            if !Task.isCancelled {
-                                await cache.insert(loaded, for: key)
-                            }
-                            let packs = await Task.detached(priority: .userInitiated) {
-                                Self.preparePacks(from: loaded, validW: validW, validH: validH)
-                            }.value
-                            outcome = packs.isEmpty ? .empty : .hit(packs)
-                        } else {
-                            outcome = .empty
-                        }
-                    }
-                } catch {
-                    outcome = .failed
-                }
-            }
+            let outcome = await Self.loadAndPrepareTile(
+                reader: reader,
+                cache: cache,
+                key: key,
+                validW: validW,
+                validH: validH
+            )
 
             await MainActor.run {
+                self.activeBackgroundLoadCount = max(0, self.activeBackgroundLoadCount - 1)
                 if self.activeTasks[key]?.id == taskID {
                     self.activeTasks.removeValue(forKey: key)
                     self.inFlightKeys.remove(key)
                 }
-                guard !Task.isCancelled, generation == self.controller.slideGeneration else { return }
+                guard !Task.isCancelled, generation == self.controller.slideGeneration else {
+                    if generation == self.controller.slideGeneration,
+                       self.hadThrottledTiles,
+                       self.activeBackgroundLoadCount < self.maxConcurrentTileLoads {
+                        self.hadThrottledTiles = false
+                        self.needsDisplay = true
+                    }
+                    return
+                }
 
                 switch outcome {
                 case .empty:
@@ -1094,7 +1130,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                     self.needsDisplay = true
                 case .failed:
                     // Do not permanently blacklist transient I/O or cancellation failures.
-                    if self.hadThrottledTiles && self.inFlightKeys.count < self.maxConcurrentTileLoads {
+                    if self.hadThrottledTiles && self.activeBackgroundLoadCount < self.maxConcurrentTileLoads {
                         self.hadThrottledTiles = false
                         self.needsDisplay = true
                     }
@@ -1183,6 +1219,19 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                 if gpuTextureBytes <= target { break }
                 if let removed = gpuTextures.removeValue(forKey: oldKey) {
                     gpuTextureBytes -= removed.byteCost
+                }
+            }
+            // Hard budget fallback for extreme single-level slides where even visible tiles exceed maxGPUTextureBytes.
+            if gpuTextureBytes > maxGPUTextureBytes {
+                let oldestRemaining = gpuTextures
+                    .filter { $0.key != key }
+                    .sorted { $0.value.stamp < $1.value.stamp }
+                    .map(\.key)
+                for oldKey in oldestRemaining {
+                    if gpuTextureBytes <= maxGPUTextureBytes { break }
+                    if let removed = gpuTextures.removeValue(forKey: oldKey) {
+                        gpuTextureBytes -= removed.byteCost
+                    }
                 }
             }
         }

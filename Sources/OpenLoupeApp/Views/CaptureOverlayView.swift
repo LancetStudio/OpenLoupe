@@ -854,9 +854,9 @@ private struct CaptureControlCard: View {
 
     private var destinationLabel: String {
         if capture.alwaysAskSaveLocation {
-            return String(localized: "Ask Each Time")
+            return AppLanguageStore.shared.string("Ask Each Time")
         }
-        return capture.saveFolderName ?? String(localized: "Choose Folder…")
+        return capture.saveFolderName ?? AppLanguageStore.shared.string("Choose Folder…")
     }
 
     private func compactMenuPill(title: String) -> some View {
@@ -898,9 +898,9 @@ private struct CaptureControlCard: View {
 
     private func viewportScaleLabel(_ mult: Double) -> String {
         switch mult {
-        case 1.0: return String(localized: "1× Screen Resolution")
-        case 2.0: return String(localized: "2× High-DPI")
-        default: return String(localized: "4× Publication")
+        case 1.0: return AppLanguageStore.shared.string("1× Screen Resolution")
+        case 2.0: return AppLanguageStore.shared.string("2× High-DPI")
+        default: return AppLanguageStore.shared.string("4× Publication")
         }
     }
 
@@ -910,10 +910,10 @@ private struct CaptureControlCard: View {
 
     private func regionPresetLabel(_ preset: RegionResolutionPreset) -> String {
         switch preset {
-        case .screen1x: return String(localized: "1× Screen Resolution")
-        case .screen2x: return String(localized: "2× High-DPI")
-        case .screen4x: return String(localized: "4× Publication")
-        case .native1to1: return String(localized: "Native 1:1 Pixels")
+        case .screen1x: return AppLanguageStore.shared.string("1× Screen Resolution")
+        case .screen2x: return AppLanguageStore.shared.string("2× High-DPI")
+        case .screen4x: return AppLanguageStore.shared.string("4× Publication")
+        case .native1to1: return AppLanguageStore.shared.string("Native 1:1 Pixels")
         }
     }
 
@@ -928,16 +928,16 @@ private struct CaptureControlCard: View {
 
     private func micronsPresetLabel(_ preset: MicronsResolutionPreset) -> String {
         switch preset {
-        case .native1to1: return String(localized: "Native 1:1 Pixels")
-        case .longEdge1024: return String(localized: "Long Edge 1024 px")
-        case .longEdge2048: return String(localized: "Long Edge 2048 px")
-        case .longEdge4096: return String(localized: "Long Edge 4096 px")
+        case .native1to1: return AppLanguageStore.shared.string("Native 1:1 Pixels")
+        case .longEdge1024: return AppLanguageStore.shared.string("Long Edge 1024 px")
+        case .longEdge2048: return AppLanguageStore.shared.string("Long Edge 2048 px")
+        case .longEdge4096: return AppLanguageStore.shared.string("Long Edge 4096 px")
         }
     }
 
     private func micronsPresetShortLabel(_ preset: MicronsResolutionPreset) -> String {
         switch preset {
-        case .native1to1: return String(localized: "Native 1:1")
+        case .native1to1: return AppLanguageStore.shared.string("Native 1:1")
         case .longEdge1024: return "1024 px"
         case .longEdge2048: return "2048 px"
         case .longEdge4096: return "4096 px"

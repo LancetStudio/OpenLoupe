@@ -2431,6 +2431,396 @@ final class OpenLoupeCoreTests: XCTestCase {
         XCTAssertEqual(decodedPNG.width, 160)
         XCTAssertEqual(decodedPNG.height, 120)
     }
+
+    // MARK: - 20. Live In-App Bilingual Language Switching & Persistence
+
+    func testAppLanguagePersistenceAppleLanguagesSyncAndBundleLookup() throws {
+        let suiteName = "OpenLoupeLocalizationTest-\(UUID().uuidString)"
+        let testDefaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let originalLang = OpenLoupeLocalization.currentLanguage
+        defer {
+            testDefaults.removePersistentDomain(forName: suiteName)
+            _ = OpenLoupeLocalization.reload(from: .standard)
+            if OpenLoupeLocalization.currentLanguage != originalLang {
+                OpenLoupeLocalization.setLanguage(originalLang, defaults: testDefaults)
+                _ = OpenLoupeLocalization.reload(from: .standard)
+            }
+        }
+
+        // 1. Persists preference and syncs AppleLanguages cleanly while preserving region formatting
+        OpenLoupeLocalization.setLanguage(.zhHans, defaults: testDefaults)
+        XCTAssertEqual(OpenLoupeLocalization.currentLanguage, .zhHans)
+        XCTAssertEqual(testDefaults.string(forKey: OpenLoupeLocalization.preferenceDefaultsKey), "zh-Hans")
+        XCTAssertEqual(testDefaults.stringArray(forKey: "AppleLanguages"), ["zh-Hans"])
+        let zhLocale = OpenLoupeLocalization.effectiveLocale(regionIdentifier: "CN")
+        XCTAssertEqual(zhLocale.language.languageCode?.identifier, "zh")
+        XCTAssertEqual(zhLocale.language.script?.identifier, "Hans")
+        XCTAssertEqual(zhLocale.region?.identifier, "CN")
+        XCTAssertEqual(OpenLoupeLocalization.effectiveLocale(regionIdentifier: nil).identifier, "zh-Hans")
+
+        OpenLoupeLocalization.setLanguage(.english, defaults: testDefaults)
+        XCTAssertEqual(OpenLoupeLocalization.currentLanguage, .english)
+        XCTAssertEqual(testDefaults.stringArray(forKey: "AppleLanguages"), ["en"])
+        let enLocale = OpenLoupeLocalization.effectiveLocale(regionIdentifier: "CN")
+        XCTAssertEqual(enLocale.language.languageCode?.identifier, "en")
+        XCTAssertEqual(enLocale.region?.identifier, "CN")
+        XCTAssertEqual(OpenLoupeLocalization.effectiveLocale(regionIdentifier: nil).identifier, "en")
+
+        OpenLoupeLocalization.setLanguage(.system, defaults: testDefaults)
+        XCTAssertEqual(OpenLoupeLocalization.currentLanguage, .system)
+        XCTAssertNil(testDefaults.persistentDomain(forName: suiteName)?["AppleLanguages"])
+        XCTAssertEqual(OpenLoupeLocalization.reload(from: testDefaults), .system)
+
+        // 2. Build a minimal synthetic .bundle with en.lproj & zh-Hans.lproj and verify live switching
+        //    including returning to `.system` after a launch-time override (independent of Bundle.main cache).
+        let fakeBundleURL = tempDir.appendingPathComponent("TestLoc.bundle", isDirectory: true)
+        let enDir = fakeBundleURL.appendingPathComponent("en.lproj", isDirectory: true)
+        let zhDir = fakeBundleURL.appendingPathComponent("zh-Hans.lproj", isDirectory: true)
+        try FileManager.default.createDirectory(at: enDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: zhDir, withIntermediateDirectories: true)
+        try "\"Open Slide…\" = \"Open Slide…\";\n\"Saved %@\" = \"Saved %@\";\n".write(
+            to: enDir.appendingPathComponent("Localizable.strings"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try "\"Open Slide…\" = \"打开切片…\";\n\"Saved %@\" = \"已保存 %@\";\n".write(
+            to: zhDir.appendingPathComponent("Localizable.strings"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let fakeBundle = try XCTUnwrap(Bundle(url: fakeBundleURL))
+
+        XCTAssertEqual(OpenLoupeLocalization.string("Open Slide…", bundle: fakeBundle, language: .english), "Open Slide…")
+        XCTAssertEqual(OpenLoupeLocalization.string("Open Slide…", bundle: fakeBundle, language: .zhHans), "打开切片…")
+        XCTAssertEqual(OpenLoupeLocalization.format("Saved %@", "A.png", bundle: fakeBundle, language: .english), "Saved A.png")
+        XCTAssertEqual(OpenLoupeLocalization.format("Saved %@", "A.png", bundle: fakeBundle, language: .zhHans), "已保存 A.png")
+
+        // Verify `.system` resolves strictly from explicit system preference languages rather than stale bundle cache
+        XCTAssertEqual(
+            OpenLoupeLocalization.resolvedLocalization(in: fakeBundle, for: .system, systemLanguages: ["zh-Hans-CN", "en-US"]),
+            "zh-Hans"
+        )
+        XCTAssertEqual(
+            OpenLoupeLocalization.string("Open Slide…", bundle: fakeBundle, language: .system, systemLanguages: ["zh-Hans-CN"]),
+            "打开切片…"
+        )
+        XCTAssertEqual(
+            OpenLoupeLocalization.effectiveLocale(for: .system, in: fakeBundle, systemLanguages: ["zh-Hans-CN"], regionIdentifier: "CN").language.languageCode?.identifier,
+            "zh"
+        )
+        XCTAssertEqual(
+            OpenLoupeLocalization.resolvedLocalization(in: fakeBundle, for: .system, systemLanguages: ["en-US", "zh-Hans-CN"]),
+            "en"
+        )
+        XCTAssertEqual(
+            OpenLoupeLocalization.string("Open Slide…", bundle: fakeBundle, language: .system, systemLanguages: ["en-US"]),
+            "Open Slide…"
+        )
+        XCTAssertEqual(
+            OpenLoupeLocalization.effectiveLocale(for: .system, in: fakeBundle, systemLanguages: ["en-US"], regionIdentifier: "US").language.languageCode?.identifier,
+            "en"
+        )
+    }
+
+    // MARK: - 21. Dual-Model Audit Regressions (Capture Input, Atomic Naming, Security & Parser Hardening)
+
+    func testCaptureDimensionInputSafetyDisambiguationAndConcurrentAtomicReservation() async throws {
+        // 1. Huge numbers never trap Int conversion (both clamped and live-typed unclamped modes)
+        XCTAssertEqual(SlideCaptureGeometry.parseDimensionInput("1e20", unit: .pixels, clamp: true), 8192)
+        XCTAssertNil(SlideCaptureGeometry.parseDimensionInput("1e20", unit: .pixels, clamp: false))
+        XCTAssertEqual(SlideCaptureGeometry.parseDimensionInput("999999999999999999999", unit: .pixels, clamp: true), 8192)
+        XCTAssertNil(SlideCaptureGeometry.parseDimensionInput("999999999999999999999", unit: .pixels, clamp: false))
+        XCTAssertFalse(SlideCaptureGeometry.formatMicrons(1e30).isEmpty)
+
+        // 2. Reject mismatched unit suffixes instead of silently dropping them
+        XCTAssertNil(SlideCaptureGeometry.parseDimensionInput("500px", unit: .microns))
+        XCTAssertNil(SlideCaptureGeometry.parseDimensionInput("500像素", unit: .microns))
+        XCTAssertNil(SlideCaptureGeometry.parseDimensionInput("2mm", unit: .pixels))
+        XCTAssertNil(SlideCaptureGeometry.parseDimensionInput("2毫米", unit: .pixels))
+        XCTAssertNil(SlideCaptureGeometry.parseDimensionInput("500µm", unit: .pixels))
+        XCTAssertNil(SlideCaptureGeometry.parseDimensionInput("500um", unit: .pixels))
+        XCTAssertNil(SlideCaptureGeometry.parseDimensionInput("500微米", unit: .pixels))
+
+        // 3. Standard thousands grouping works; ambiguous comma strings are rejected
+        XCTAssertEqual(SlideCaptureGeometry.parseDimensionInput("1,024", unit: .pixels), 1024)
+        XCTAssertEqual(SlideCaptureGeometry.parseDimensionInput("2,048px", unit: .pixels), 2048)
+        XCTAssertEqual(SlideCaptureGeometry.parseDimensionInput("1,024.5µm", unit: .microns) ?? 0, 1024.5, accuracy: 1e-5)
+        XCTAssertNil(SlideCaptureGeometry.parseDimensionInput("1,5", unit: .pixels))
+        XCTAssertNil(SlideCaptureGeometry.parseDimensionInput("10,20", unit: .microns))
+
+        // 4. Concurrent atomic sequential file reservation never hands out duplicate paths
+        let outDir = tempDir.appendingPathComponent("AtomicCaptureOut", isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+        let reserved: [URL] = try await withThrowingTaskGroup(of: URL.self) { group in
+            for _ in 0..<16 {
+                group.addTask {
+                    try SlideCaptureGeometry.reserveUniqueSequentialFileURL(
+                        in: outDir,
+                        stem: "SlideA",
+                        descriptor: "1024x1024px",
+                        fileExtension: "png"
+                    )
+                }
+            }
+            var urls: [URL] = []
+            for try await u in group {
+                urls.append(u)
+            }
+            return urls
+        }
+        XCTAssertEqual(reserved.count, 16)
+        XCTAssertEqual(Set(reserved.map(\.lastPathComponent)).count, 16)
+    }
+
+    func testParserHardeningBigTIFFOverflowSVSMissingCountsMRXSMetadataTraversalAndSubIFDDepth() async throws {
+        // 1. BigTIFF with ImageWidth > Int.max throws corruptMetadata instead of trapping
+        do {
+            var data = Data()
+            func appendU16(_ v: UInt16) { var le = v.littleEndian; withUnsafeBytes(of: &le) { data.append(contentsOf: $0) } }
+            func appendU64(_ v: UInt64) { var le = v.littleEndian; withUnsafeBytes(of: &le) { data.append(contentsOf: $0) } }
+            data.append(contentsOf: [0x49, 0x49]) // II
+            appendU16(43) // BigTIFF
+            appendU16(8)
+            appendU16(0)
+            appendU64(16) // first IFD at offset 16
+            appendU64(1) // 1 entry
+            appendU16(256) // ImageWidth
+            appendU16(16) // LONG8
+            appendU64(1)
+            appendU64(UInt64(Int.max) + 100) // overflows Int
+            appendU64(0) // next IFD = 0
+            let badBigTiff = tempDir.appendingPathComponent("overflow_width.btf")
+            try data.write(to: badBigTiff)
+            XCTAssertThrowsError(try TIFFPyramidReader(url: badBigTiff))
+        }
+
+        // 2. SVS single-strip JPEG thumbnail missing StripByteCounts never crashes on index [0]
+        do {
+            let jpeg = try makeJPEG(width: 64, height: 64, r: 220, g: 180, b: 200)
+            var data = Data()
+            func appendU16(_ v: UInt16) { var le = v.littleEndian; withUnsafeBytes(of: &le) { data.append(contentsOf: $0) } }
+            func appendU32(_ v: UInt32) { var le = v.littleEndian; withUnsafeBytes(of: &le) { data.append(contentsOf: $0) } }
+            // Header
+            data.append(contentsOf: [0x49, 0x49])
+            appendU16(42)
+            let ifd0Offset: UInt32 = 8
+            appendU32(ifd0Offset)
+
+            // Build 2 IFDs: IFD0 tiled SVS main image, IFD1 stripped JPEG thumbnail WITHOUT tag 279 (StripByteCounts)
+            let ifd0ByteLen = 2 + 9 * 12 + 4
+            let ifd1ByteLen = 2 + 6 * 12 + 4
+            let ifd1Offset = UInt32(8 + ifd0ByteLen)
+            let tileOffset = 8 + ifd0ByteLen + ifd1ByteLen
+            let descBytes = Array("Aperio Image Library v12\0".utf8)
+            let descOffset = tileOffset + jpeg.count
+
+            // IFD0 (9 entries)
+            appendU16(9)
+            func writeEntry(_ tag: UInt16, _ type: UInt16, _ count: UInt32, _ val: UInt32) {
+                appendU16(tag); appendU16(type); appendU32(count); appendU32(val)
+            }
+            writeEntry(256, 4, 1, 64) // width
+            writeEntry(257, 4, 1, 64) // height
+            writeEntry(258, 3, 1, 8) // bps
+            writeEntry(259, 3, 1, 7) // JPEG
+            writeEntry(270, 2, UInt32(descBytes.count), UInt32(descOffset))
+            writeEntry(277, 3, 1, 3) // spp
+            writeEntry(322, 4, 1, 64) // tileW
+            writeEntry(323, 4, 1, 64) // tileH
+            writeEntry(324, 4, 1, UInt32(tileOffset)) // tileOffsets
+            appendU32(ifd1Offset)
+
+            // IFD1 (6 entries): stripped JPEG, has StripOffsets (273) but intentionally omits StripByteCounts (279)
+            appendU16(6)
+            writeEntry(256, 4, 1, 64)
+            writeEntry(257, 4, 1, 64)
+            writeEntry(258, 3, 1, 8)
+            writeEntry(259, 3, 1, 7)
+            writeEntry(273, 4, 1, UInt32(tileOffset)) // StripOffsets
+            writeEntry(277, 3, 1, 3)
+            appendU32(0) // end of chain
+
+            data.append(jpeg)
+            data.append(contentsOf: descBytes)
+
+            let svsURL = tempDir.appendingPathComponent("missing_strip_counts.svs")
+            try data.write(to: svsURL)
+            let reader = try TIFFPyramidReader(url: svsURL)
+            // Must not trap with index-out-of-range; returns nil or throws cleanly
+            _ = try? await reader.readAssociatedImage(.thumbnail)
+        }
+
+        // 3. Deeply nested SubIFDs (> 16 levels) throw corruptMetadata instead of overflowing the call stack
+        do {
+            var data = Data()
+            func appendU16(_ v: UInt16) { var le = v.littleEndian; withUnsafeBytes(of: &le) { data.append(contentsOf: $0) } }
+            func appendU32(_ v: UInt32) { var le = v.littleEndian; withUnsafeBytes(of: &le) { data.append(contentsOf: $0) } }
+            data.append(contentsOf: [0x49, 0x49])
+            appendU16(42)
+            appendU32(8)
+            let depthCount = 20
+            let ifdSize: UInt32 = 2 + 3 * 12 + 4 // 42 bytes each
+            for level in 0..<depthCount {
+                let nextSubOffset: UInt32 = (level + 1 < depthCount) ? (8 + UInt32(level + 1) * ifdSize) : 0
+                appendU16(nextSubOffset > 0 ? 3 : 2)
+                appendU16(256); appendU16(4); appendU32(1); appendU32(64)
+                appendU16(257); appendU16(4); appendU32(1); appendU32(64)
+                if nextSubOffset > 0 {
+                    appendU16(330); appendU16(4); appendU32(1); appendU32(nextSubOffset)
+                }
+                appendU32(0)
+            }
+            let deepURL = tempDir.appendingPathComponent("deep_subifd.tif")
+            try data.write(to: deepURL)
+            XCTAssertThrowsError(try TIFFPyramidReader(url: deepURL))
+        }
+
+        // 4. MRXS negative HIER_COUNT, missing FILE_1 index hole, and path traversal are rejected cleanly
+        func makeMRXSDir(name: String, iniContent: String) throws -> URL {
+            let dir = tempDir.appendingPathComponent(name, isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try iniContent.write(to: dir.appendingPathComponent("Slidedat.ini"), atomically: true, encoding: .utf8)
+            try Data("01.02TESTID".utf8).write(to: dir.appendingPathComponent("Index.dat"))
+            try Data([0x00]).write(to: dir.appendingPathComponent("Data0000.dat"))
+            try Data([0x00]).write(to: dir.appendingPathComponent("Data0002.dat"))
+            return dir
+        }
+
+        let negHierDir = try makeMRXSDir(name: "MRXS_NegHier", iniContent: """
+        [GENERAL]
+        SLIDE_ID=TESTID
+        IMAGENUMBER_X=4
+        IMAGENUMBER_Y=4
+        OBJECTIVE_MAGNIFICATION=1e300
+        [HIERARCHICAL]
+        HIER_COUNT=-1
+        INDEXFILE=Index.dat
+        [DATAFILE]
+        FILE_COUNT=1
+        FILE_0=Data0000.dat
+        """)
+        XCTAssertThrowsError(try MRXSReader(url: negHierDir))
+
+        let holeFileDir = try makeMRXSDir(name: "MRXS_FileHole", iniContent: """
+        [GENERAL]
+        SLIDE_ID=TESTID
+        IMAGENUMBER_X=4
+        IMAGENUMBER_Y=4
+        [HIERARCHICAL]
+        HIER_COUNT=1
+        HIER_0_NAME=Slide zoom level
+        HIER_0_COUNT=1
+        HIER_0_VAL_0=ZoomLevel_0
+        INDEXFILE=Index.dat
+        [DATAFILE]
+        FILE_COUNT=3
+        FILE_0=Data0000.dat
+        FILE_2=Data0002.dat
+        """)
+        XCTAssertThrowsError(try MRXSReader(url: holeFileDir))
+
+        let traversalDir = try makeMRXSDir(name: "MRXS_Traversal", iniContent: """
+        [GENERAL]
+        SLIDE_ID=TESTID
+        IMAGENUMBER_X=4
+        IMAGENUMBER_Y=4
+        [HIERARCHICAL]
+        HIER_COUNT=1
+        HIER_0_NAME=Slide zoom level
+        HIER_0_COUNT=1
+        HIER_0_VAL_0=ZoomLevel_0
+        INDEXFILE=../outside_index.dat
+        [DATAFILE]
+        FILE_COUNT=1
+        FILE_0=../outside_data.dat
+        """)
+        XCTAssertThrowsError(try MRXSReader(url: traversalDir))
+    }
+
+    func testBandedFluorescenceRenderAcrossMultipleBandsAndCancellation() async throws {
+        // Synthesize a 2-channel 8-bit fluorescence slide with output height 700 (> 512 band height)
+        // to verify multi-band stitching matches expected color continuously across the y=512 seam,
+        // and verify cooperative cancellation throws CancellationError promptly.
+        let ch0 = Data(repeating: 200, count: 64 * 64)
+        let ch1 = Data(repeating: 150, count: 64 * 64)
+        let tile = DecodedTile.planar8(width: 64, height: 64, planes: [ch0, ch1])
+        let level = PyramidLevel(index: 0, width: 64, height: 64, downsample: 1.0, tileWidth: 64, tileHeight: 64)
+        let channels = [
+            SlideChannel(id: 0, name: "DAPI", defaultColor: SIMD3<Float>(0, 0, 1), bitDepth: 8, planeGroup: 0, componentIndex: 0),
+            SlideChannel(id: 1, name: "FITC", defaultColor: SIMD3<Float>(0, 1, 0), bitDepth: 8, planeGroup: 0, componentIndex: 1)
+        ]
+        final class BandedMockReader: SlideReader, @unchecked Sendable {
+            let metadata: SlideMetadata
+            let tiles: [TileKey: DecodedTile]
+            init(metadata: SlideMetadata, tiles: [TileKey: DecodedTile]) {
+                self.metadata = metadata
+                self.tiles = tiles
+            }
+            func readTile(level: Int, col: Int, row: Int, planeGroup: Int) async throws -> DecodedTile? {
+                tiles[TileKey(level: level, col: col, row: row, planeGroup: planeGroup)]
+            }
+            func readAssociatedImage(_ kind: AssociatedImageKind) async throws -> CGImage? { nil }
+        }
+
+        let meta = SlideMetadata(
+            title: "BandedFluo",
+            sourceURL: tempDir.appendingPathComponent("banded.ome.tif"),
+            format: .omeTiff,
+            colorMode: .fluorescenceMultiChannel,
+            levels: [level],
+            channels: channels,
+            micronsPerPixelX: 0.5,
+            micronsPerPixelY: 0.5,
+            backgroundColor: SIMD3<Float>(0, 0, 0)
+        )
+        let reader = BandedMockReader(metadata: meta, tiles: [TileKey(level: 0, col: 0, row: 0, planeGroup: 0): tile])
+        let settings = ChannelDisplaySetting.defaultSettings(for: channels)
+
+        let rendered = try await SlideCompositor.renderRegion(
+            reader: reader,
+            rectInLevel0: CGRect(x: 0, y: 0, width: 64, height: 64),
+            outputSize: CGSize(width: 120, height: 700),
+            channelSettings: settings,
+            includeScaleBar: false
+        )
+        let cg = try XCTUnwrap(rendered)
+        XCTAssertEqual(cg.width, 120)
+        XCTAssertEqual(cg.height, 700)
+
+        func samplePixel(_ img: CGImage, x: Int, y: Int) throws -> (Int, Int, Int) {
+            let data = try XCTUnwrap(img.dataProvider?.data as Data?)
+            let bpr = img.bytesPerRow
+            let off = y * bpr + x * 4
+            return (Int(data[off]), Int(data[off + 1]), Int(data[off + 2]))
+        }
+
+        // Compare pixel above band boundary (y=500) and below band boundary (y=520) — must be identical
+        let (rAbove, gAbove, bAbove) = try samplePixel(cg, x: 60, y: 500)
+        let (rBelow, gBelow, bBelow) = try samplePixel(cg, x: 60, y: 520)
+        XCTAssertEqual(rAbove, rBelow)
+        XCTAssertEqual(gAbove, gBelow)
+        XCTAssertEqual(bAbove, bBelow)
+        XCTAssertEqual(gAbove, 150, accuracy: 2)
+        XCTAssertEqual(bAbove, 200, accuracy: 2)
+
+        // Pre-cancelled task must throw CancellationError
+        let cancelledTask = Task {
+            try await SlideCompositor.renderRegion(
+                reader: reader,
+                rectInLevel0: CGRect(x: 0, y: 0, width: 64, height: 64),
+                outputSize: CGSize(width: 120, height: 700),
+                channelSettings: settings,
+                includeScaleBar: false
+            )
+        }
+        cancelledTask.cancel()
+        do {
+            _ = try await cancelledTask.value
+            XCTFail("Expected CancellationError for cancelled renderRegion task")
+        } catch is CancellationError {
+            // Expected
+        }
+    }
 }
 
 // MARK: - Minimal Test-Only Classic TIFF & BigTIFF Builders

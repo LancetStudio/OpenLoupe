@@ -31,6 +31,8 @@
 		010101010101010100009031 /* SlideCapture.swift */ = {isa = PBXBuildFile; fileRef = 010101010101010100009030 /* SlideCapture.swift */; };
 		010101010101010100009033 /* SlideCaptureController.swift */ = {isa = PBXBuildFile; fileRef = 010101010101010100009032 /* SlideCaptureController.swift */; };
 		010101010101010100009035 /* CaptureOverlayView.swift */ = {isa = PBXBuildFile; fileRef = 010101010101010100009034 /* CaptureOverlayView.swift */; };
+		010101010101010100009037 /* OpenLoupeLocalization.swift */ = {isa = PBXBuildFile; fileRef = 010101010101010100009036 /* OpenLoupeLocalization.swift */; };
+		010101010101010100009039 /* AppLanguageStore.swift */ = {isa = PBXBuildFile; fileRef = 010101010101010100009038 /* AppLanguageStore.swift */; };
 /* End PBXBuildFile section */
 /* Begin PBXContainerItemProxy section */
 		010101010101010100001038 /* PBXContainerItemProxy */ = {
@@ -71,6 +73,8 @@
 		010101010101010100009030 /* SlideCapture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SlideCapture.swift"; path = "Sources/OpenLoupeCore/SlideCapture.swift"; sourceTree = SOURCE_ROOT; };
 		010101010101010100009032 /* SlideCaptureController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SlideCaptureController.swift"; path = "Sources/OpenLoupeApp/ViewModels/SlideCaptureController.swift"; sourceTree = SOURCE_ROOT; };
 		010101010101010100009034 /* CaptureOverlayView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CaptureOverlayView.swift"; path = "Sources/OpenLoupeApp/Views/CaptureOverlayView.swift"; sourceTree = SOURCE_ROOT; };
+		010101010101010100009036 /* OpenLoupeLocalization.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "OpenLoupeLocalization.swift"; path = "Sources/OpenLoupeCore/OpenLoupeLocalization.swift"; sourceTree = SOURCE_ROOT; };
+		010101010101010100009038 /* AppLanguageStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AppLanguageStore.swift"; path = "Sources/OpenLoupeApp/ViewModels/AppLanguageStore.swift"; sourceTree = SOURCE_ROOT; };
 /* End PBXFileReference section */
 /* Begin PBXFrameworksBuildPhase section */
 		010101010101010100001034 /* Frameworks */ = {
@@ -113,6 +117,7 @@
 				010101010101010100001009 /* SlideLoader.swift */,
 				01010101010101010000100B /* SlideModels.swift */,
 				010101010101010100009030 /* SlideCapture.swift */,
+				010101010101010100009036 /* OpenLoupeLocalization.swift */,
 				01010101010101010000100D /* TIFFPyramidReader.swift */,
 				01010101010101010000100F /* TileCache.swift */,
 			);
@@ -126,6 +131,7 @@
 				010101010101010100009010 /* OpenLoupeDesign.swift */,
 				010101010101010100001013 /* SlideDocumentController.swift */,
 				010101010101010100009032 /* SlideCaptureController.swift */,
+				010101010101010100009038 /* AppLanguageStore.swift */,
 				010101010101010100001015 /* SlideMetalCanvasView.swift */,
 				010101010101010100001017 /* ContentView.swift */,
 				010101010101010100009034 /* CaptureOverlayView.swift */,
@@ -248,6 +254,7 @@
 				01010101010101010000100A /* SlideLoader.swift */,
 				01010101010101010000100C /* SlideModels.swift */,
 				010101010101010100009031 /* SlideCapture.swift */,
+				010101010101010100009037 /* OpenLoupeLocalization.swift */,
 				01010101010101010000100E /* TIFFPyramidReader.swift */,
 				010101010101010100001010 /* TileCache.swift */,
 			);
@@ -261,6 +268,7 @@
 				010101010101010100009011 /* OpenLoupeDesign.swift */,
 				010101010101010100001014 /* SlideDocumentController.swift */,
 				010101010101010100009033 /* SlideCaptureController.swift */,
+				010101010101010100009039 /* AppLanguageStore.swift */,
 				010101010101010100001016 /* SlideMetalCanvasView.swift */,
 				010101010101010100001018 /* ContentView.swift */,
 				010101010101010100009035 /* CaptureOverlayView.swift */,

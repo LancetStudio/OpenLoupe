@@ -111,14 +111,17 @@ struct InspectorSidebarView: View {
                 VStack(spacing: 8) {
                     infoRow("Format", meta.format.rawValue)
                     infoRow("Mode", meta.colorMode == .fluorescenceMultiChannel
-                        ? String(format: NSLocalizedString("Fluorescence (%lld ch)", comment: ""), Int64(meta.channels.count))
-                        : String(localized: "Brightfield RGB"))
+                        ? AppLanguageStore.shared.format("Fluorescence (%lld ch)", Int64(meta.channels.count))
+                        : AppLanguageStore.shared.string("Brightfield RGB"))
                     infoRow("Dimensions", "\(meta.baseWidth.formatted()) × \(meta.baseHeight.formatted()) px")
                     if let pw = meta.physicalWidthMillimeters, let ph = meta.physicalHeightMillimeters {
                         infoRow("Physical Size", String(format: "%.2f × %.2f mm", pw, ph))
                     }
-                    if let obj = meta.objectiveMagnification {
-                        infoRow("Objective", "\(Int(obj))×")
+                    if let obj = meta.objectiveMagnification, obj.isFinite, obj > 0, obj <= 10_000 {
+                        let magText = abs(obj - obj.rounded()) < 0.05
+                            ? "\(Int(obj.rounded()))×"
+                            : String(format: "%.2g×", obj)
+                        infoRow("Objective", magText)
                     }
                     if let mpp = meta.micronsPerPixelX {
                         infoRow("Resolution", String(format: "%.4f µm/px", mpp))
@@ -415,10 +418,12 @@ private struct ChannelControlCard: View {
                         .help("Click to rename channel")
                     }
 
-                    if let em = channelMeta?.emissionWavelengthNm {
-                        Text(String(
-                            format: NSLocalizedString("Em %lld nm · %lld-bit", comment: ""),
-                            Int64(em.rounded()),
+                    if let em = channelMeta?.emissionWavelengthNm,
+                       em.isFinite, em > 0, em <= 100_000,
+                       let roundedEm = Int64(exactly: em.rounded()) {
+                        Text(AppLanguageStore.shared.format(
+                            "Em %lld nm · %lld-bit",
+                            roundedEm,
                             Int64(channelMeta?.bitDepth ?? 8)
                         ))
                         .font(.caption)

@@ -136,13 +136,15 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         }
 
         private let urls: [URL]
+        private let allowedDirectoryPath: String
         private let maxOpenFiles: Int
         private let lock = NSLock()
         private var openFiles: [Int: OpenEntry] = [:]
         private var tick: UInt64 = 0
 
-        init(urls: [URL], maxOpenFiles: Int = 24) {
+        init(urls: [URL], allowedDirectoryURL: URL, maxOpenFiles: Int = 24) {
             self.urls = urls
+            self.allowedDirectoryPath = allowedDirectoryURL.resolvingSymlinksInPath().standardizedFileURL.path
             self.maxOpenFiles = max(4, maxOpenFiles)
         }
 
@@ -170,6 +172,11 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             } else {
                 let targetURL = urls[fileNumber]
                 lock.unlock()
+                let resolvedTargetPath = targetURL.resolvingSymlinksInPath().standardizedFileURL.path
+                let dirPrefix = allowedDirectoryPath.hasSuffix("/") ? allowedDirectoryPath : (allowedDirectoryPath + "/")
+                guard resolvedTargetPath.hasPrefix(dirPrefix) else {
+                    throw SlideError.ioFailure("MRXS data file '\(targetURL.lastPathComponent)' escapes companion directory")
+                }
                 let opened = try RandomAccessFile(url: targetURL)
                 lock.lock()
                 if var existing = openFiles[fileNumber] {
@@ -372,7 +379,7 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             }
             resolvedDataURLs.append(fileURL)
         }
-        self.dataFilePool = DataFilePool(urls: resolvedDataURLs, maxOpenFiles: 24)
+        self.dataFilePool = DataFilePool(urls: resolvedDataURLs, allowedDirectoryURL: resolvedDataDir, maxOpenFiles: 24)
 
         // Determine fluorescence vs brightfield mode and map FilterLevels -> planeGroup indices.
         // Real 3DHISTECH brightfield slides also include a 3-entry "Default" filter hierarchy,
@@ -1046,23 +1053,37 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
 
         let slideVersion = general["SLIDE_VERSION"] ?? general["CURRENT_SLIDE_VERSION"] ?? ""
         let slideType = general["SLIDE_TYPE"] ?? ""
-        let objectiveMag = Double(general["OBJECTIVE_MAGNIFICATION"] ?? "")
-        let bitDepth = Int(general["VIMSLIDE_SLIDE_BITDEPTH"] ?? "") ?? 8
+        let parsedObjMag = Double(general["OBJECTIVE_MAGNIFICATION"] ?? "")
+        let objectiveMag: Double? = {
+            guard let v = parsedObjMag, v.isFinite, v > 0, v <= 10_000 else { return nil }
+            return v
+        }()
+        let bitDepth = max(8, min(16, Int(general["VIMSLIDE_SLIDE_BITDEPTH"] ?? "") ?? 8))
         let cameraDivisions = max(
             1,
-            Int(general["CAMERAIMAGEDIVISIONSPERSIDE"] ?? general["CAMERA_IMAGE_DIVISIONS_PER_SIDE"] ?? "") ?? 1
+            min(64, Int(general["CAMERAIMAGEDIVISIONSPERSIDE"] ?? general["CAMERA_IMAGE_DIVISIONS_PER_SIDE"] ?? "") ?? 1)
         )
-        let indexFileName = hier["INDEXFILE"] ?? "Index.dat"
+        let indexFileName = (hier["INDEXFILE"] ?? "Index.dat").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.isSafeSingleFilename(indexFileName) else {
+            throw SlideError.corruptMetadata("Invalid HIERARCHICAL.INDEXFILE '\(indexFileName)'")
+        }
 
         // Parse HIER_* layers dynamically
         let hierCount = Int(hier["HIER_COUNT"] ?? "") ?? 0
+        guard hierCount >= 0, hierCount <= 64 else {
+            throw SlideError.corruptMetadata("Invalid HIER_COUNT \(hierCount)")
+        }
         var hierLayers: [MRXSHierLayer] = []
+        hierLayers.reserveCapacity(hierCount)
         var zoomHierIndex = 0
         var filterHierIndex: Int? = nil
 
         for i in 0..<hierCount {
             let name = hier["HIER_\(i)_NAME"] ?? ""
             let count = Int(hier["HIER_\(i)_COUNT"] ?? "") ?? 0
+            guard count >= 0, count <= 4096 else {
+                throw SlideError.corruptMetadata("Invalid HIER_\(i)_COUNT \(count)")
+            }
             var vals: [String] = []
             vals.reserveCapacity(count)
             for j in 0..<count {
@@ -1079,28 +1100,41 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
 
         // Parse NONHIER_* layers
         let nonHierCount = Int(hier["NONHIER_COUNT"] ?? "") ?? 0
+        guard nonHierCount >= 0, nonHierCount <= 256 else {
+            throw SlideError.corruptMetadata("Invalid NONHIER_COUNT \(nonHierCount)")
+        }
         var nonHierLayers: [MRXSNonHierLayer] = []
+        nonHierLayers.reserveCapacity(nonHierCount)
         for i in 0..<nonHierCount {
             let name = hier["NONHIER_\(i)_NAME"] ?? ""
             let count = Int(hier["NONHIER_\(i)_COUNT"] ?? "") ?? 0
+            guard count >= 0, count <= 4096 else {
+                throw SlideError.corruptMetadata("Invalid NONHIER_\(i)_COUNT \(count)")
+            }
             var vals: [String] = []
+            vals.reserveCapacity(count)
             for j in 0..<count {
                 vals.append(hier["NONHIER_\(i)_VAL_\(j)"] ?? "")
             }
             nonHierLayers.append(MRXSNonHierLayer(index: i, name: name, values: vals))
         }
 
-        // Parse DATAFILE list
+        // Parse DATAFILE list strictly preserving original file indices (missing FILE_i rejects the slide rather than shifting indices)
         let fileCount = Int(datafile["FILE_COUNT"] ?? "") ?? 0
+        guard fileCount > 0, fileCount <= 65_536 else {
+            throw SlideError.corruptMetadata("Invalid DATAFILE.FILE_COUNT \(fileCount)")
+        }
         var dataFileNames: [String] = []
         dataFileNames.reserveCapacity(fileCount)
         for i in 0..<fileCount {
-            if let fn = datafile["FILE_\(i)"], !fn.isEmpty {
-                dataFileNames.append(fn)
+            guard let rawFn = datafile["FILE_\(i)"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawFn.isEmpty else {
+                throw SlideError.corruptMetadata("Missing DATAFILE entry FILE_\(i)")
             }
-        }
-        guard !dataFileNames.isEmpty else {
-            throw SlideError.corruptMetadata("DATAFILE section lists no data files")
+            guard Self.isSafeSingleFilename(rawFn) else {
+                throw SlideError.corruptMetadata("Invalid DATAFILE entry FILE_\(i) '\(rawFn)'")
+            }
+            dataFileNames.append(rawFn)
         }
 
         // Parse zoom levels
@@ -1182,7 +1216,11 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         if !slideType.isEmpty { props["Slide Type"] = slideType }
         props["Tile Grid"] = "\(tileCountX) × \(tileCountY)"
         props["Data Files"] = "\(dataFileNames.count)"
-        if let mag = objectiveMag { props["Objective"] = "\(Int(mag))×" }
+        if let mag = objectiveMag {
+            props["Objective"] = abs(mag - mag.rounded()) < 0.05
+                ? "\(Int(mag.rounded()))×"
+                : String(format: "%.2g×", mag)
+        }
 
         return MRXSIniData(
             slideID: slideID,
@@ -1968,16 +2006,42 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         return map
     }
 
+    private static func isSafeSingleFilename(_ name: String) -> Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed != ".",
+              trimmed != "..",
+              !trimmed.contains("/"),
+              !trimmed.contains("\\"),
+              !trimmed.contains("\0") else {
+            return false
+        }
+        return true
+    }
+
+    private static func isInsideDirectory(_ fileURL: URL, directory: URL) -> Bool {
+        let basePath = directory.resolvingSymlinksInPath().standardizedFileURL.path
+        let targetPath = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let prefix = basePath.hasSuffix("/") ? basePath : (basePath + "/")
+        return targetPath.hasPrefix(prefix)
+    }
+
     private static func findFileCaseInsensitive(named targetName: String, in directory: URL) -> URL? {
-        let direct = directory.appendingPathComponent(targetName)
-        if FileManager.default.fileExists(atPath: direct.path) {
+        guard isSafeSingleFilename(targetName) else { return nil }
+        let direct = directory.appendingPathComponent(targetName, isDirectory: false)
+        if FileManager.default.fileExists(atPath: direct.path),
+           isInsideDirectory(direct, directory: directory) {
             return direct
         }
         let targetLower = targetName.lowercased()
         guard let items = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else {
             return nil
         }
-        return items.first { $0.lastPathComponent.lowercased() == targetLower }
+        guard let match = items.first(where: { $0.lastPathComponent.lowercased() == targetLower }),
+              isInsideDirectory(match, directory: directory) else {
+            return nil
+        }
+        return match
     }
 
     private static func padOrCropGray8(_ src: Data, srcW: Int, srcH: Int, dstW: Int, dstH: Int, fill: UInt8) -> Data {

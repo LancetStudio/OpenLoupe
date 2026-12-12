@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 
 public enum SlideCaptureMode: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -487,8 +488,15 @@ public enum SlideCaptureGeometry {
 
     // MARK: - Dimension Parsing, Formatting & Sequential File Naming
 
-    /// Parses user-typed dimensions (supporting Chinese IME full-width numerals, punctuation, and unit suffixes).
-    public static func parseDimensionInput(_ rawInput: String, unit: FixedCaptureUnit) -> Double? {
+    /// Parses user-typed dimensions (supporting Chinese IME full-width numerals, decimal points,
+    /// standard thousands commas such as `1,024`, and unit suffixes matching `unit`).
+    /// Rejects mismatched unit suffixes (e.g. `500px` in `µm` mode) and ambiguous comma strings,
+    /// and validates bounds in `Double` before any `Int` conversion so huge inputs never trap.
+    public static func parseDimensionInput(
+        _ rawInput: String,
+        unit: FixedCaptureUnit,
+        clamp: Bool = true
+    ) -> Double? {
         var normalized = String()
         normalized.reserveCapacity(rawInput.count)
         for scalar in rawInput.unicodeScalars {
@@ -497,8 +505,10 @@ public enum SlideCaptureGeometry {
                 if let ascii = UnicodeScalar(scalar.value - 0xFF10 + 0x30) {
                     normalized.unicodeScalars.append(ascii)
                 }
-            case 0x3002, 0xFF0E, 0x002C, 0xFF0C: // 。 ． , ，
+            case 0x3002, 0xFF0E: // 。 ．
                 normalized.append(".")
+            case 0xFF0C: // ，
+                normalized.append(",")
             default:
                 normalized.unicodeScalars.append(scalar)
             }
@@ -508,36 +518,99 @@ public enum SlideCaptureGeometry {
         guard !trimmed.isEmpty else { return nil }
 
         let lower = trimmed.lowercased()
-        var factor = 1.0
-        let suffixes: [(String, Double)] = [
-            ("mm", unit == .microns ? 1000.0 : 1.0),
-            ("毫米", unit == .microns ? 1000.0 : 1.0),
-            ("µm", 1.0),
-            ("μm", 1.0),
-            ("um", 1.0),
-            ("微米", 1.0),
+        let pixelSuffixes: [(String, Double)] = [
             ("px", 1.0),
             ("像素", 1.0)
         ]
-        for (suffix, mult) in suffixes where lower.hasSuffix(suffix) {
+        let micronSuffixes: [(String, Double)] = [
+            ("mm", 1000.0),
+            ("毫米", 1000.0),
+            ("µm", 1.0),
+            ("μm", 1.0),
+            ("um", 1.0),
+            ("微米", 1.0)
+        ]
+
+        let allowedSuffixes = (unit == .pixels) ? pixelSuffixes : micronSuffixes
+        let forbiddenSuffixes = (unit == .pixels) ? micronSuffixes : pixelSuffixes
+
+        // Reject unit suffixes that explicitly contradict the active unit mode.
+        for (suffix, _) in forbiddenSuffixes where lower.hasSuffix(suffix) {
+            return nil
+        }
+
+        var factor = 1.0
+        for (suffix, mult) in allowedSuffixes where lower.hasSuffix(suffix) {
             trimmed = String(trimmed.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
             factor = mult
             break
         }
+        guard !trimmed.isEmpty else { return nil }
 
-        guard let parsed = Double(trimmed), parsed.isFinite, parsed > 0 else { return nil }
+        // Disambiguate commas: strip only well-formed thousands separators (e.g. `1,024` or `12,500.5`);
+        // reject ambiguous comma strings (e.g. `1,5` or `10,20`) rather than silently misinterpreting them.
+        let numericText: String
+        if trimmed.contains(",") {
+            guard isValidThousandsGroupedNumber(trimmed) else { return nil }
+            numericText = trimmed.replacingOccurrences(of: ",", with: "")
+        } else {
+            numericText = trimmed
+        }
+
+        guard let parsed = Double(numericText), parsed.isFinite, parsed > 0 else { return nil }
         let scaled = parsed * factor
+        guard scaled.isFinite, scaled > 0 else { return nil }
+
         switch unit {
         case .pixels:
-            return Double(clampedPixelDimension(Int(scaled.rounded())))
+            let minD = Double(minPixelDimension)
+            let maxD = Double(maxExportEdge)
+            if clamp {
+                let bounded = min(max(scaled.rounded(), minD), maxD)
+                return Double(clampedPixelDimension(Int(bounded)))
+            } else {
+                guard scaled >= minD - 0.5, scaled <= maxD + 0.5 else { return nil }
+                let rounded = scaled.rounded()
+                guard rounded >= minD, rounded <= maxD else { return nil }
+                return rounded
+            }
         case .microns:
-            return clampedMicronDimension(scaled)
+            if clamp {
+                return clampedMicronDimension(scaled)
+            } else {
+                guard scaled >= minMicronDimension, scaled <= maxMicronDimension else { return nil }
+                return scaled
+            }
         }
+    }
+
+    private static func isValidThousandsGroupedNumber(_ text: String) -> Bool {
+        let parts = text.split(separator: ".", maxSplits: 2, omittingEmptySubsequences: false)
+        guard parts.count <= 2 else { return false }
+        let intPart = parts[0]
+        if parts.count == 2 {
+            let fracPart = parts[1]
+            guard !fracPart.isEmpty, fracPart.allSatisfy(\.isASCII), fracPart.allSatisfy(\.isNumber) else {
+                return false
+            }
+        }
+        let groups = intPart.split(separator: ",", omittingEmptySubsequences: false)
+        guard groups.count >= 2 else { return false }
+        guard let first = groups.first, (1...3).contains(first.count),
+              first.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+            return false
+        }
+        for group in groups.dropFirst() {
+            guard group.count == 3, group.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+                return false
+            }
+        }
+        return true
     }
 
     public static func formatMicrons(_ value: Double) -> String {
         guard value.isFinite, value > 0 else { return "0" }
-        if abs(value - value.rounded()) < 0.05 {
+        if value <= Double(Int.max / 2), abs(value - value.rounded()) < 0.05 {
             return "\(Int(value.rounded()))"
         }
         return String(format: "%.1f", value)
@@ -550,7 +623,7 @@ public enum SlideCaptureGeometry {
         return trimmed.isEmpty ? "Slide" : trimmed
     }
 
-    /// Generates a guaranteed non-colliding sequential file URL inside `directoryURL`, e.g. `Slide_1024x1024px_001.png`.
+    /// Generates a non-colliding sequential file URL inside `directoryURL`, e.g. `Slide_1024x1024px_001.png`.
     public static func nextSequentialFileURL(
         in directoryURL: URL,
         stem: String,
@@ -558,6 +631,74 @@ public enum SlideCaptureGeometry {
         fileExtension: String,
         fileManager: FileManager = .default
     ) -> URL {
+        let (prefix, lowerExt, startIndex) = sequentialFilenameSeed(
+            in: directoryURL,
+            stem: stem,
+            descriptor: descriptor,
+            fileExtension: fileExtension,
+            fileManager: fileManager
+        )
+        var nextIndex = startIndex
+        while true {
+            let filename = String(format: "%@%03d.%@", prefix, nextIndex, lowerExt)
+            let candidate = directoryURL.appendingPathComponent(filename, isDirectory: false)
+            if !fileManager.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+            nextIndex += 1
+        }
+    }
+
+    /// Atomically reserves a unique sequential file URL inside `directoryURL` using POSIX `O_CREAT | O_EXCL`,
+    /// guaranteeing two concurrent windows saving to the same folder can never pick or overwrite the same filename.
+    public static func reserveUniqueSequentialFileURL(
+        in directoryURL: URL,
+        stem: String,
+        descriptor: String,
+        fileExtension: String,
+        fileManager: FileManager = .default
+    ) throws -> URL {
+        let (prefix, lowerExt, startIndex) = sequentialFilenameSeed(
+            in: directoryURL,
+            stem: stem,
+            descriptor: descriptor,
+            fileExtension: fileExtension,
+            fileManager: fileManager
+        )
+        var nextIndex = startIndex
+        for _ in 0..<100_000 {
+            let filename = String(format: "%@%03d.%@", prefix, nextIndex, lowerExt)
+            let candidate = directoryURL.appendingPathComponent(filename, isDirectory: false)
+            let fd = candidate.withUnsafeFileSystemRepresentation { cPath -> Int32 in
+                guard let cPath else { return -1 }
+                return Darwin.open(cPath, O_CREAT | O_EXCL | O_WRONLY, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH)
+            }
+            if fd >= 0 {
+                Darwin.close(fd)
+                return candidate
+            }
+            let err = errno
+            if err == EEXIST {
+                nextIndex += 1
+                continue
+            }
+            let message = String(cString: strerror(err))
+            throw SlideError.ioFailure(
+                OpenLoupeLocalization.format("Cannot create export destination '%@'.", "\(filename) (\(message))")
+            )
+        }
+        throw SlideError.ioFailure(
+            OpenLoupeLocalization.format("Cannot create export destination '%@'.", directoryURL.lastPathComponent)
+        )
+    }
+
+    private static func sequentialFilenameSeed(
+        in directoryURL: URL,
+        stem: String,
+        descriptor: String,
+        fileExtension: String,
+        fileManager: FileManager
+    ) -> (prefix: String, lowerExt: String, startIndex: Int) {
         let safeStem = sanitizeFilenameStem(stem)
         let safeDescriptor = descriptor.isEmpty ? "" : sanitizeFilenameStem(descriptor)
         let prefix = safeDescriptor.isEmpty ? "\(safeStem)_" : "\(safeStem)_\(safeDescriptor)_"
@@ -576,15 +717,6 @@ public enum SlideCaptureGeometry {
                 }
             }
         }
-
-        var nextIndex = maxExistingIndex + 1
-        while true {
-            let filename = String(format: "%@%03d.%@", prefix, nextIndex, lowerExt)
-            let candidate = directoryURL.appendingPathComponent(filename, isDirectory: false)
-            if !fileManager.fileExists(atPath: candidate.path) {
-                return candidate
-            }
-            nextIndex += 1
-        }
+        return (prefix, lowerExt, maxExistingIndex + 1)
     }
 }
