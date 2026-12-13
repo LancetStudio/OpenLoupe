@@ -43,7 +43,7 @@ struct ContentView: View {
                     .allowsHitTesting(false)
             }
         }
-        .frame(minWidth: 900, minHeight: 600)
+        .frame(minWidth: 480, minHeight: 540)
         .navigationTitle(controller.metadata?.title ?? "")
         .navigationSubtitle(subtitleText)
         .inspector(isPresented: inspectorPresentedBinding) {
@@ -51,6 +51,7 @@ struct ContentView: View {
                 .inspectorColumnWidth(min: 280, ideal: 316, max: 420)
                 .environment(\.locale, AppLanguageStore.shared.effectiveLocale)
         }
+        .frame(minWidth: 900, minHeight: 600)
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleDrop(providers: providers)
         }
@@ -131,8 +132,11 @@ struct ContentView: View {
             }
 
             ToolbarItem(id: "navigator", placement: .primaryAction) {
-                Toggle(isOn: $controller.showMinimap) {
-                    Label("Navigator", systemImage: controller.showMinimap ? "map.fill" : "map")
+                Toggle(isOn: Binding(
+                    get: { controller.isMinimapVisible },
+                    set: { controller.setMinimapVisible($0) }
+                )) {
+                    Label("Navigator", systemImage: controller.isMinimapVisible ? "map.fill" : "map")
                 }
                 .help("Toggle Minimap Navigator (⇧⌘M / M)")
             }
@@ -415,6 +419,16 @@ private struct ViewerHUDOverlay: View {
         abs(controller.physicalPixelsPerLevel0 - 1.0) < 0.025
     }
 
+    private var isCompactBottomHUD: Bool {
+        controller.canvasPointSize.width > 10 && controller.canvasPointSize.width < 680
+    }
+
+    private var shouldStackBottomHUD: Bool {
+        controller.showMinimap
+            && controller.canvasPointSize.width > 10
+            && controller.canvasPointSize.width < 470
+    }
+
     var body: some View {
         VStack {
             // Top-left floating calibrated scale bar (only shown when physical µm/px calibration exists)
@@ -429,24 +443,25 @@ private struct ViewerHUDOverlay: View {
 
             // Bottom floating glass capsule bar + bottom-right minimap card grouped in one GlassEffectContainer
             GlassGroupContainer(spacing: 14) {
-                HStack(alignment: .bottom, spacing: 14) {
-                    bottomControlCapsule
+                if shouldStackBottomHUD {
+                    VStack(alignment: .trailing, spacing: 10) {
+                        if controller.showMinimap, let meta = controller.metadata {
+                            minimapView(meta: meta)
+                        }
+                        HStack {
+                            bottomControlCapsule(compact: true)
+                            Spacer(minLength: 0)
+                        }
+                    }
+                } else {
+                    HStack(alignment: .bottom, spacing: 14) {
+                        bottomControlCapsule(compact: isCompactBottomHUD)
 
-                    Spacer()
+                        Spacer(minLength: 8)
 
-                    if controller.showMinimap, let meta = controller.metadata {
-                        MinimapNavigatorView(
-                            overviewImage: controller.overviewImage,
-                            slideWidth: meta.baseWidth,
-                            slideHeight: meta.baseHeight,
-                            visibleRect: controller.viewport.visibleLevel0Rect(viewSize: controller.canvasPointSize),
-                            onJump: { normPt in
-                                controller.jumpToNormalizedPoint(normPt)
-                            },
-                            onPanByPoints: { delta in
-                                controller.pan(deltaViewPoints: delta)
-                            }
-                        )
+                        if controller.showMinimap, let meta = controller.metadata {
+                            minimapView(meta: meta)
+                        }
                     }
                 }
             }
@@ -457,11 +472,26 @@ private struct ViewerHUDOverlay: View {
         }
     }
 
-    private var bottomControlCapsule: some View {
+    private func minimapView(meta: SlideMetadata) -> some View {
+        MinimapNavigatorView(
+            overviewImage: controller.overviewImage,
+            slideWidth: meta.baseWidth,
+            slideHeight: meta.baseHeight,
+            visibleRect: controller.viewport.visibleLevel0Rect(viewSize: controller.canvasPointSize),
+            onJump: { normPt in
+                controller.jumpToNormalizedPoint(normPt)
+            },
+            onPanByPoints: { delta in
+                controller.pan(deltaViewPoints: delta)
+            }
+        )
+    }
+
+    private func bottomControlCapsule(compact: Bool) -> some View {
         HStack(spacing: 4) {
             Button {
                 cancelMagnificationEdit()
-                controller.zoom(by: 0.65)
+                controller.zoomOut()
             } label: {
                 Image(systemName: "minus")
                     .font(.system(size: 13, weight: .medium))
@@ -474,34 +504,36 @@ private struct ViewerHUDOverlay: View {
 
             Button {
                 cancelMagnificationEdit()
-                controller.zoom(by: 1.54)
+                controller.zoomIn()
             } label: {
                 Image(systemName: "plus")
                     .font(.system(size: 13, weight: .medium))
             }
             .buttonStyle(InteractiveIconButtonStyle(minWidth: 28, minHeight: 28))
             .accessibilityLabel("Zoom In")
-            .help("Zoom In (⌘+)")
+            .help("Zoom In (⌘=)")
 
-            Divider()
-                .frame(height: 16)
-                .padding(.horizontal, 2)
+            if !compact {
+                Divider()
+                    .frame(height: 16)
+                    .padding(.horizontal, 2)
 
-            ForEach(SlideDocumentController.defaultMagnificationPresets, id: \.self) { preset in
-                let active = isPresetActive(preset)
-                Button {
-                    cancelMagnificationEdit()
-                    controller.zoomToMagnification(preset)
-                } label: {
-                    Text("\(Int(preset))×")
-                        .font(.footnote.monospacedDigit().weight(active ? .semibold : .medium))
-                        .foregroundStyle(active ? OpenLoupeDesign.primaryTint : Color.primary)
-                        .padding(.horizontal, 7)
+                ForEach(SlideDocumentController.defaultMagnificationPresets, id: \.self) { preset in
+                    let active = isPresetActive(preset)
+                    Button {
+                        cancelMagnificationEdit()
+                        controller.zoomToMagnification(preset)
+                    } label: {
+                        Text("\(Int(preset))×")
+                            .font(.footnote.monospacedDigit().weight(active ? .semibold : .medium))
+                            .foregroundStyle(active ? OpenLoupeDesign.primaryTint : Color.primary)
+                            .padding(.horizontal, 7)
+                    }
+                    .buttonStyle(InteractiveIconButtonStyle(minWidth: 30, minHeight: 28, isActive: active))
+                    .accessibilityLabel(AppLanguageStore.shared.format("Zoom to %lld×", Int64(preset)))
+                    .accessibilityAddTraits(active ? .isSelected : [])
+                    .help(AppLanguageStore.shared.format("Zoom to %lld×", Int64(preset)))
                 }
-                .buttonStyle(InteractiveIconButtonStyle(minWidth: 30, minHeight: 28, isActive: active))
-                .accessibilityLabel(AppLanguageStore.shared.format("Zoom to %lld×", Int64(preset)))
-                .accessibilityAddTraits(active ? .isSelected : [])
-                .help(AppLanguageStore.shared.format("Zoom to %lld×", Int64(preset)))
             }
 
             Divider()

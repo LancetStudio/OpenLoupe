@@ -96,7 +96,7 @@ struct CaptureCanvasOverlayView: View {
             freeRegionHandles(rect: visualRect)
         }
 
-        if let spec = capture.resolvedTargetSpec() {
+        if let spec = capture.resolvedTargetSpec(requireValidDrafts: false) {
             dimensionBadge(spec: spec, boxRect: visualRect, canvasSize: canvasSize, isFixed: isFixed)
         }
     }
@@ -270,8 +270,18 @@ struct CaptureFloatingControlsLayer: View {
                             if let toast = capture.toast {
                                 CaptureToastCard(
                                     toast: toast,
-                                    onReveal: { url in capture.revealFileInFinder(url) },
-                                    onCopyFile: { url in capture.copySavedFileToClipboard(url) },
+                                    onReveal: { url in
+                                        capture.revealFileInFinder(
+                                            url,
+                                            folderScopeBookmarkData: toast.folderScopeBookmarkData
+                                        )
+                                    },
+                                    onCopyFile: { url in
+                                        capture.copySavedFileToClipboard(
+                                            url,
+                                            folderScopeBookmarkData: toast.folderScopeBookmarkData
+                                        )
+                                    },
                                     onDismiss: { capture.dismissToast() },
                                     onHoverChanged: { hovered in capture.setToastHovered(hovered) }
                                 )
@@ -308,8 +318,6 @@ struct CaptureFloatingControlsLayer: View {
 private struct CaptureControlCard: View {
     var controller: SlideDocumentController
 
-    @State private var widthDraft: String = ""
-    @State private var heightDraft: String = ""
     @FocusState private var focusedField: DimensionField?
 
     private enum DimensionField: Hashable {
@@ -322,7 +330,10 @@ private struct CaptureControlCard: View {
     private var modeBinding: Binding<SlideCaptureMode> {
         Binding(
             get: { capture.mode },
-            set: { capture.mode = $0 }
+            set: {
+                focusedField = nil
+                capture.mode = $0
+            }
         )
     }
 
@@ -337,9 +348,24 @@ private struct CaptureControlCard: View {
         Binding(
             get: { capture.effectiveFixedUnit },
             set: { newValue in
-                commitDimensionInputs()
+                focusedField = nil
+                _ = capture.commitAllFixedDimensionDrafts()
                 capture.fixedUnit = newValue
             }
+        )
+    }
+
+    private var widthDraftBinding: Binding<String> {
+        Binding(
+            get: { capture.fixedWidthDraft },
+            set: { capture.updateFixedDimensionDraft($0, isWidth: true) }
+        )
+    }
+
+    private var heightDraftBinding: Binding<String> {
+        Binding(
+            get: { capture.fixedHeightDraft },
+            set: { capture.updateFixedDimensionDraft($0, isWidth: false) }
         )
     }
 
@@ -413,7 +439,9 @@ private struct CaptureControlCard: View {
             // Row 4: Action buttons (Copy, Save As, Capture)
             HStack(spacing: 8) {
                 Button {
-                    commitDimensionInputs()
+                    guard capture.hasValidFixedDimensionDrafts else { return }
+                    focusedField = nil
+                    _ = capture.commitAllFixedDimensionDrafts()
                     capture.captureToClipboard()
                 } label: {
                     Label("Copy", systemImage: "doc.on.doc")
@@ -424,7 +452,9 @@ private struct CaptureControlCard: View {
                 .help("Copy Screenshot to Clipboard (⇧⌘C)")
 
                 Button {
-                    commitDimensionInputs()
+                    guard capture.hasValidFixedDimensionDrafts else { return }
+                    focusedField = nil
+                    _ = capture.commitAllFixedDimensionDrafts()
                     capture.captureSaveAs()
                 } label: {
                     Image(systemName: "square.and.arrow.down")
@@ -435,7 +465,9 @@ private struct CaptureControlCard: View {
                 .help("Save Screenshot As… (⇧⌘S)")
 
                 Button {
-                    commitDimensionInputs()
+                    guard capture.hasValidFixedDimensionDrafts else { return }
+                    focusedField = nil
+                    _ = capture.commitAllFixedDimensionDrafts()
                     capture.captureNow()
                 } label: {
                     Label(
@@ -453,46 +485,20 @@ private struct CaptureControlCard: View {
         .frame(width: 416)
         .floatingGlassCard(cornerRadius: 18)
         .onAppear {
-            syncDimensionDraftsFromController()
-        }
-        .onChange(of: capture.fixedUnit) { _, _ in
-            syncDimensionDraftsFromController()
-        }
-        .onChange(of: capture.effectiveFixedUnit) { _, _ in
-            syncDimensionDraftsFromController()
-        }
-        .onChange(of: capture.mode) { _, _ in
-            syncDimensionDraftsFromController()
+            capture.syncFixedDimensionDrafts()
         }
         .onChange(of: controller.slideGeneration) { _, _ in
             focusedField = nil
-            syncDimensionDraftsFromController()
-        }
-        .onChange(of: capture.fixedWidthPx) { _, _ in
-            if focusedField != .width { syncDimensionDraftsFromController() }
-        }
-        .onChange(of: capture.fixedHeightPx) { _, _ in
-            if focusedField != .height { syncDimensionDraftsFromController() }
-        }
-        .onChange(of: capture.fixedWidthMicrons) { _, _ in
-            if focusedField != .width { syncDimensionDraftsFromController() }
-        }
-        .onChange(of: capture.fixedHeightMicrons) { _, _ in
-            if focusedField != .height { syncDimensionDraftsFromController() }
-        }
-        .onChange(of: widthDraft) { _, newValue in
-            if focusedField == .width {
-                capture.applyLiveTypedDimension(newValue, isWidth: true)
-            }
-        }
-        .onChange(of: heightDraft) { _, newValue in
-            if focusedField == .height {
-                capture.applyLiveTypedDimension(newValue, isWidth: false)
-            }
         }
         .onChange(of: focusedField) { oldField, newField in
-            if oldField != nil && newField == nil {
-                commitDimensionInputs()
+            if let oldField, oldField != newField {
+                _ = capture.commitFixedDimensionDraft(
+                    isWidth: oldField == .width,
+                    clearSnapshotIfAllValid: newField == nil
+                )
+            }
+            if newField != nil {
+                capture.beginEditingFixedDimension()
             }
         }
     }
@@ -618,56 +624,27 @@ private struct CaptureControlCard: View {
 
         case .fixedSize:
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
-                    dimensionInputBox(
-                        label: "W",
-                        accessibilityName: AppLanguageStore.shared.format("Capture Width (%@)", unitLabel),
-                        text: $widthDraft,
-                        field: .width
-                    )
-
-                    Button {
-                        commitDimensionInputs()
-                        capture.swapFixedDimensions()
-                    } label: {
-                        Image(systemName: "arrow.left.arrow.right")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) {
+                        fixedDimensionInputsGroup(compactWidth: true)
+                        fixedDimensionControlsGroup
                     }
-                    .buttonStyle(InteractiveIconButtonStyle(minWidth: 26, minHeight: 26, showsRestingFill: true))
-                    .accessibilityLabel("Swap Width and Height")
-                    .help("Swap Width and Height")
 
-                    dimensionInputBox(
-                        label: "H",
-                        accessibilityName: AppLanguageStore.shared.format("Capture Height (%@)", unitLabel),
-                        text: $heightDraft,
-                        field: .height
-                    )
-
-                    Picker("Fixed Size Unit", selection: unitBinding) {
-                        Text("px").tag(FixedCaptureUnit.pixels)
-                        Text("µm").tag(FixedCaptureUnit.microns)
+                    VStack(alignment: .leading, spacing: 6) {
+                        fixedDimensionInputsGroup(compactWidth: false)
+                        HStack(spacing: 6) {
+                            fixedDimensionControlsGroup
+                            Spacer(minLength: 0)
+                        }
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .controlSize(.small)
-                    .frame(width: 72)
-                    .disabled(!capture.canUseMicrons)
-                    .help(capture.canUseMicrons ? "Switch Between Fixed Pixel Viewfinder (px) and Real Tissue Size (µm)" : "Slide Lacks µm/px Calibration")
+                }
 
-                    presetsMenu
-
-                    Button {
-                        capture.recenterActiveBox()
-                    } label: {
-                        Image(systemName: "scope")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(InteractiveIconButtonStyle(minWidth: 26, minHeight: 26, showsRestingFill: true))
-                    .accessibilityLabel("Center Capture Frame in View")
-                    .help("Center Capture Frame in View")
+                if let err = capture.fixedDimensionErrorMessage,
+                   capture.showWidthDraftError || capture.showHeightDraftError {
+                    Text(err)
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 // Secondary info strip for fixed mode (µm output resolution picker or live physical/px readout)
@@ -711,6 +688,68 @@ private struct CaptureControlCard: View {
         }
     }
 
+    private func fixedDimensionInputsGroup(compactWidth: Bool) -> some View {
+        HStack(spacing: 6) {
+            dimensionInputBox(
+                label: "W",
+                accessibilityName: AppLanguageStore.shared.format("Capture Width (%@)", unitLabel),
+                text: widthDraftBinding,
+                field: .width,
+                hasError: capture.showWidthDraftError,
+                compactWidth: compactWidth
+            )
+
+            Button {
+                focusedField = nil
+                capture.swapFixedDimensions()
+            } label: {
+                Image(systemName: "arrow.left.arrow.right")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(InteractiveIconButtonStyle(minWidth: 26, minHeight: 26, showsRestingFill: true))
+            .accessibilityLabel("Swap Width and Height")
+            .help("Swap Width and Height")
+
+            dimensionInputBox(
+                label: "H",
+                accessibilityName: AppLanguageStore.shared.format("Capture Height (%@)", unitLabel),
+                text: heightDraftBinding,
+                field: .height,
+                hasError: capture.showHeightDraftError,
+                compactWidth: compactWidth
+            )
+        }
+    }
+
+    private var fixedDimensionControlsGroup: some View {
+        HStack(spacing: 6) {
+            Picker("Fixed Size Unit", selection: unitBinding) {
+                Text("px").tag(FixedCaptureUnit.pixels)
+                Text("µm").tag(FixedCaptureUnit.microns)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+            .frame(width: 72)
+            .disabled(!capture.canUseMicrons)
+            .help(capture.canUseMicrons ? "Switch Between Fixed Pixel Viewfinder (px) and Real Tissue Size (µm)" : "Slide Lacks µm/px Calibration")
+
+            presetsMenu
+
+            Button {
+                capture.recenterActiveBox()
+            } label: {
+                Image(systemName: "scope")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(InteractiveIconButtonStyle(minWidth: 26, minHeight: 26, showsRestingFill: true))
+            .accessibilityLabel("Center Capture Frame in View")
+            .help("Center Capture Frame in View")
+        }
+    }
+
     private var unitLabel: String {
         capture.effectiveFixedUnit == .microns ? "µm" : "px"
     }
@@ -719,27 +758,31 @@ private struct CaptureControlCard: View {
         label: LocalizedStringKey,
         accessibilityName: String,
         text: Binding<String>,
-        field: DimensionField
+        field: DimensionField,
+        hasError: Bool,
+        compactWidth: Bool
     ) -> some View {
         HStack(spacing: 4) {
             Text(label)
                 .font(.caption2.weight(.semibold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(hasError ? .red : .secondary)
+                .fixedSize()
                 .accessibilityHidden(true)
             TextField("", text: text)
                 .textFieldStyle(.plain)
                 .labelsHidden()
                 .font(.caption.monospacedDigit().weight(.medium))
                 .multilineTextAlignment(.trailing)
-                .frame(width: 52)
+                .frame(minWidth: compactWidth ? 52 : 64, maxWidth: .infinity)
                 .focused($focusedField, equals: field)
                 .accessibilityLabel(accessibilityName)
                 .onSubmit {
-                    commitDimensionInputs()
-                    focusedField = nil
+                    if capture.commitFixedDimensionDraft(isWidth: field == .width, clearSnapshotIfAllValid: true) {
+                        focusedField = nil
+                    }
                 }
                 .onExitCommand {
-                    syncDimensionDraftsFromController()
+                    capture.cancelFixedDimensionEditing()
                     focusedField = nil
                 }
         }
@@ -747,13 +790,15 @@ private struct CaptureControlCard: View {
         .frame(height: 26)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.primary.opacity(0.07))
+                .fill(hasError ? Color.red.opacity(0.08) : Color.primary.opacity(0.07))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(
-                    focusedField == field ? OpenLoupeDesign.primaryTint.opacity(0.85) : Color.primary.opacity(0.14),
-                    lineWidth: focusedField == field ? 1.25 : 0.5
+                    hasError
+                        ? Color.red.opacity(0.85)
+                        : (focusedField == field ? OpenLoupeDesign.primaryTint.opacity(0.85) : Color.primary.opacity(0.14)),
+                    lineWidth: (hasError || focusedField == field) ? 1.25 : 0.5
                 )
         )
     }
@@ -887,22 +932,6 @@ private struct CaptureControlCard: View {
         .padding(.horizontal, 8)
         .frame(height: 26)
         .background(Capsule().fill(Color.primary.opacity(0.07)))
-    }
-
-    private func syncDimensionDraftsFromController() {
-        switch capture.effectiveFixedUnit {
-        case .pixels:
-            widthDraft = "\(capture.fixedWidthPx)"
-            heightDraft = "\(capture.fixedHeightPx)"
-        case .microns:
-            widthDraft = SlideCaptureGeometry.formatMicrons(capture.fixedWidthMicrons)
-            heightDraft = SlideCaptureGeometry.formatMicrons(capture.fixedHeightMicrons)
-        }
-    }
-
-    private func commitDimensionInputs() {
-        _ = capture.applyFixedDimensions(widthText: widthDraft, heightText: heightDraft)
-        syncDimensionDraftsFromController()
     }
 
     private func outputSummaryText(_ spec: CaptureTargetSpec) -> String {

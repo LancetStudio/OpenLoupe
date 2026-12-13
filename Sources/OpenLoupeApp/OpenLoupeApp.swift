@@ -68,6 +68,7 @@ private struct SlideWindowRootView: View {
 private struct OpenLoupeSettingsView: View {
     private var languageStore = AppLanguageStore.shared
     private var capturePrefs = SharedCapturePreferences.shared
+    @State private var folderErrorMessage: String?
 
     private var languageBinding: Binding<AppLanguage> {
         Binding(
@@ -134,9 +135,25 @@ private struct OpenLoupeSettingsView: View {
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                             Button("Choose…") {
-                                _ = SlideCaptureController.chooseDefaultSaveFolder()
+                                switch SlideCaptureController.selectAndPersistSaveFolder() {
+                                case .selected:
+                                    folderErrorMessage = nil
+                                case .cancelled:
+                                    break
+                                case .notWritable(let folderName):
+                                    folderErrorMessage = "\(languageStore.string("Folder is Not Writable")): \(folderName)"
+                                case .bookmarkFailed(let message):
+                                    folderErrorMessage = "\(languageStore.string("Unable to Save Folder Permission")): \(message)"
+                                }
                             }
                         }
+                    }
+
+                    if let folderErrorMessage {
+                        Text(folderErrorMessage)
+                            .font(OpenLoupeDesign.rowDetailFont)
+                            .foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             } header: {
@@ -270,13 +287,13 @@ private struct SlideMenuCommands: Commands {
         // MARK: System View Menu (Merged cleanly into macOS View menu — no duplicate View menu)
         CommandGroup(before: .toolbar) {
             Button(t("Zoom In")) {
-                controller?.zoom(by: 1.5)
+                controller?.zoomIn()
             }
             .keyboardShortcut("=", modifiers: [.command])
             .disabled(controller?.metadata == nil)
 
             Button(t("Zoom Out")) {
-                controller?.zoom(by: 0.667)
+                controller?.zoomOut()
             }
             .keyboardShortcut("-", modifiers: [.command])
             .disabled(controller?.metadata == nil)
@@ -311,8 +328,8 @@ private struct SlideMenuCommands: Commands {
             .keyboardShortcut("i", modifiers: [.command, .option])
             .disabled(controller?.metadata == nil)
 
-            Button(t((controller?.showMinimap ?? true) ? "Hide Minimap" : "Show Minimap")) {
-                controller?.showMinimap.toggle()
+            Button(t((controller?.isMinimapVisible ?? false) ? "Hide Minimap" : "Show Minimap")) {
+                controller?.toggleMinimap()
             }
             .keyboardShortcut("m", modifiers: [.command, .shift])
             .disabled(controller?.metadata == nil)
@@ -349,17 +366,17 @@ private struct SlideMenuCommands: Commands {
                 controller?.applyAutoContrast()
             }
             .keyboardShortcut("a", modifiers: [.command, .option])
-            .disabled(!isFluorescenceSlide || (controller?.isComputingAutoContrast ?? false))
+            .disabled(!isFluorescenceSlide || (controller?.isLoading ?? false) || (controller?.isComputingAutoContrast ?? false))
 
             Button(t("Show All Channels")) {
                 controller?.showAllChannels()
             }
-            .disabled(!isFluorescenceSlide)
+            .disabled(!isFluorescenceSlide || (controller?.isLoading ?? false))
 
             Button(t("Reset Channels")) {
                 controller?.resetAllChannels()
             }
-            .disabled(!isFluorescenceSlide)
+            .disabled(!isFluorescenceSlide || (controller?.isLoading ?? false))
 
             Divider()
 

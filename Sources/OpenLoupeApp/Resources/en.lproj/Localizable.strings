@@ -40,7 +40,7 @@
 "Export Snapshot… (⌘E)" = "Export Snapshot… (⌘E)";
 "Toggle Inspector (⌥⌘I)" = "Toggle Inspector (⌥⌘I)";
 "Zoom Out (⌘-)" = "Zoom Out (⌘-)";
-"Zoom In (⌘+)" = "Zoom In (⌘+)";
+"Zoom In (⌘=)" = "Zoom In (⌘=)";
 "Click to Enter Custom Magnification" = "Click to Enter Custom Magnification";
 "Custom Magnification" = "Custom Magnification";
 "Apply Magnification" = "Apply Magnification";
@@ -51,7 +51,7 @@
 "Pan Right" = "Pan Right";
 "Pan Up" = "Pan Up";
 "Pan Down" = "Pan Down";
-"%@ slide canvas, %@" = "%@ slide canvas, %@";
+"%@ slide canvas" = "%@ slide canvas";
 
 /* Welcome & Alerts */
 "Drop a whole-slide image or MRXS folder here to inspect" = "Drop a whole-slide image or MRXS folder here to inspect";
@@ -107,7 +107,11 @@
 "Restore Default Channel Name" = "Restore Default Channel Name";
 "Custom Color" = "Custom Color";
 "Solo Channel (Click Again to Restore)" = "Solo Channel (Click Again to Restore)";
+"Solo Channel" = "Solo Channel";
 "Solo Channel %@" = "Solo Channel %@";
+"Change Channel Color" = "Change Channel Color";
+"Adjust Channel Contrast" = "Adjust Channel Contrast";
+"Adjust Channel Gamma" = "Adjust Channel Gamma";
 "Min" = "Min";
 "Max" = "Max";
 "γ" = "γ";
@@ -277,3 +281,5 @@
 "Failed to write image to clipboard." = "Failed to write image to clipboard.";
 "Selection Exceeds Zoom Limit" = "Selection Exceeds Zoom Limit";
 "Could not fit the entire selection inside the fixed pixel viewfinder; kept your freehand region." = "Could not fit the entire selection inside the fixed pixel viewfinder; kept your freehand region.";
+"Enter a valid positive number." = "Enter a valid positive number.";
+"Selection is no longer valid for this slide." = "Selection is no longer valid for this slide.";

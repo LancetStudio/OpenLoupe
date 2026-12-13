@@ -25,12 +25,20 @@ public struct CaptureToast: Equatable, Identifiable {
     public let title: String
     public let subtitle: String
     public let savedFileURL: URL?
+    public let folderScopeBookmarkData: Data?
     public let previewImage: CGImage?
     public let isError: Bool
 
     public static func == (lhs: CaptureToast, rhs: CaptureToast) -> Bool {
         lhs.id == rhs.id
     }
+}
+
+public enum SaveFolderSelectionResult: Sendable {
+    case selected(URL)
+    case cancelled
+    case notWritable(String)
+    case bookmarkFailed(String)
 }
 
 private struct PersistedCapturePreferences: Codable {
@@ -57,34 +65,101 @@ final class SharedCapturePreferences {
 
     @ObservationIgnored private static let preferencesDefaultsKey = "OpenLoupe.CapturePreferences.v1"
     @ObservationIgnored private var isLoading = false
+    @ObservationIgnored private var lastPersistedFolderPath: String?
 
-    var mode: SlideCaptureMode = .freeRegion { didSet { persistIfNeeded() } }
-    var fixedUnit: FixedCaptureUnit = .pixels { didSet { persistIfNeeded() } }
-    var fixedWidthPx: Int = 1024 { didSet { persistIfNeeded() } }
-    var fixedHeightPx: Int = 1024 { didSet { persistIfNeeded() } }
-    var fixedWidthMicrons: Double = 500.0 { didSet { persistIfNeeded() } }
-    var fixedHeightMicrons: Double = 500.0 { didSet { persistIfNeeded() } }
+    /// Default templates persisted for newly opened windows (not live-bound across already-open windows).
+    @ObservationIgnored var defaultMode: SlideCaptureMode = .freeRegion
+    @ObservationIgnored var defaultFixedUnit: FixedCaptureUnit = .pixels
+    @ObservationIgnored var defaultFixedWidthPx: Int = 1024
+    @ObservationIgnored var defaultFixedHeightPx: Int = 1024
+    @ObservationIgnored var defaultFixedWidthMicrons: Double = 500.0
+    @ObservationIgnored var defaultFixedHeightMicrons: Double = 500.0
+    @ObservationIgnored var defaultViewportScaleMultiplier: Double = 2.0
+    @ObservationIgnored var defaultRegionResolution: RegionResolutionPreset = .screen2x
+    @ObservationIgnored var defaultMicronsResolution: MicronsResolutionPreset = .native1to1
+
+    /// App-wide settings edited in Settings (`⌘,`) and live-synced across windows.
     var format: CaptureFileFormat = .png { didSet { persistIfNeeded() } }
     var includeScaleBar: Bool = true { didSet { persistIfNeeded() } }
-    var viewportScaleMultiplier: Double = 2.0 { didSet { persistIfNeeded() } }
-    var regionResolution: RegionResolutionPreset = .screen2x { didSet { persistIfNeeded() } }
-    var micronsResolution: MicronsResolutionPreset = .native1to1 { didSet { persistIfNeeded() } }
     var alwaysAskSaveLocation: Bool = false { didSet { persistIfNeeded() } }
     var saveFolderName: String? { didSet { persistIfNeeded() } }
+    /// Incremented only when the user selects a genuinely different save folder (not on stale bookmark refresh).
+    var saveFolderVersion: UInt64 = 0
     @ObservationIgnored var saveFolderBookmarkData: Data?
 
     private init() {
         load()
     }
 
-    func updateBookmark(data: Data?, folderName: String?, alwaysAsk: Bool? = nil) {
+    func updateDefaultMode(_ value: SlideCaptureMode) {
+        defaultMode = value
+        persistIfNeeded()
+    }
+
+    func updateDefaultFixedUnit(_ value: FixedCaptureUnit) {
+        defaultFixedUnit = value
+        persistIfNeeded()
+    }
+
+    func updateDefaultPixelDimensions(width: Int, height: Int) {
+        defaultFixedWidthPx = SlideCaptureGeometry.clampedPixelDimension(width)
+        defaultFixedHeightPx = SlideCaptureGeometry.clampedPixelDimension(height)
+        persistIfNeeded()
+    }
+
+    func updateDefaultMicronDimensions(width: Double, height: Double) {
+        defaultFixedWidthMicrons = SlideCaptureGeometry.clampedMicronDimension(width)
+        defaultFixedHeightMicrons = SlideCaptureGeometry.clampedMicronDimension(height)
+        persistIfNeeded()
+    }
+
+    func updateDefaultViewportScaleMultiplier(_ value: Double) {
+        defaultViewportScaleMultiplier = value
+        persistIfNeeded()
+    }
+
+    func updateDefaultRegionResolution(_ value: RegionResolutionPreset) {
+        defaultRegionResolution = value
+        persistIfNeeded()
+    }
+
+    func updateDefaultMicronsResolution(_ value: MicronsResolutionPreset) {
+        defaultMicronsResolution = value
+        persistIfNeeded()
+    }
+
+    func updateBookmark(
+        data: Data?,
+        folderName: String?,
+        folderPath: String? = nil,
+        alwaysAsk: Bool? = nil,
+        isUserFolderSelection: Bool = false
+    ) {
+        let normalizedPath = folderPath.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+        let didChangeFolder: Bool
+        if isUserFolderSelection {
+            if let normalizedPath, let previousPath = lastPersistedFolderPath {
+                didChangeFolder = (normalizedPath != previousPath)
+            } else {
+                didChangeFolder = (folderName != saveFolderName) || (saveFolderBookmarkData == nil)
+            }
+        } else {
+            didChangeFolder = false
+        }
+
         isLoading = true
         saveFolderBookmarkData = data
         saveFolderName = folderName
+        if let normalizedPath {
+            lastPersistedFolderPath = normalizedPath
+        }
         if let alwaysAsk {
             alwaysAskSaveLocation = alwaysAsk
         }
         isLoading = false
+        if didChangeFolder {
+            saveFolderVersion &+= 1
+        }
         persist()
     }
 
@@ -95,20 +170,31 @@ final class SharedCapturePreferences {
               let prefs = try? JSONDecoder().decode(PersistedCapturePreferences.self, from: data) else {
             return
         }
-        mode = prefs.mode
-        fixedUnit = prefs.fixedUnit
-        fixedWidthPx = SlideCaptureGeometry.clampedPixelDimension(prefs.fixedWidthPx)
-        fixedHeightPx = SlideCaptureGeometry.clampedPixelDimension(prefs.fixedHeightPx)
-        fixedWidthMicrons = SlideCaptureGeometry.clampedMicronDimension(prefs.fixedWidthMicrons)
-        fixedHeightMicrons = SlideCaptureGeometry.clampedMicronDimension(prefs.fixedHeightMicrons)
+        defaultMode = prefs.mode
+        defaultFixedUnit = prefs.fixedUnit
+        defaultFixedWidthPx = SlideCaptureGeometry.clampedPixelDimension(prefs.fixedWidthPx)
+        defaultFixedHeightPx = SlideCaptureGeometry.clampedPixelDimension(prefs.fixedHeightPx)
+        defaultFixedWidthMicrons = SlideCaptureGeometry.clampedMicronDimension(prefs.fixedWidthMicrons)
+        defaultFixedHeightMicrons = SlideCaptureGeometry.clampedMicronDimension(prefs.fixedHeightMicrons)
         format = prefs.format
         includeScaleBar = prefs.includeScaleBar
-        viewportScaleMultiplier = prefs.viewportScaleMultiplier
-        regionResolution = prefs.regionResolution
-        micronsResolution = prefs.micronsResolution
+        defaultViewportScaleMultiplier = prefs.viewportScaleMultiplier
+        defaultRegionResolution = prefs.regionResolution
+        defaultMicronsResolution = prefs.micronsResolution
         saveFolderBookmarkData = prefs.saveFolderBookmarkData
         saveFolderName = prefs.saveFolderName
         alwaysAskSaveLocation = prefs.alwaysAskSaveLocation
+        if let bm = prefs.saveFolderBookmarkData {
+            var stale = false
+            if let resolved = try? URL(
+                resolvingBookmarkData: bm,
+                options: [.withSecurityScope],
+                relativeTo: nil,
+                bookmarkDataIsStale: &stale
+            ) {
+                lastPersistedFolderPath = resolved.standardizedFileURL.path
+            }
+        }
     }
 
     private func persistIfNeeded() {
@@ -118,17 +204,17 @@ final class SharedCapturePreferences {
 
     func persist() {
         let prefs = PersistedCapturePreferences(
-            mode: mode,
-            fixedUnit: fixedUnit,
-            fixedWidthPx: fixedWidthPx,
-            fixedHeightPx: fixedHeightPx,
-            fixedWidthMicrons: fixedWidthMicrons,
-            fixedHeightMicrons: fixedHeightMicrons,
+            mode: defaultMode,
+            fixedUnit: defaultFixedUnit,
+            fixedWidthPx: defaultFixedWidthPx,
+            fixedHeightPx: defaultFixedHeightPx,
+            fixedWidthMicrons: defaultFixedWidthMicrons,
+            fixedHeightMicrons: defaultFixedHeightMicrons,
             format: format,
             includeScaleBar: includeScaleBar,
-            viewportScaleMultiplier: viewportScaleMultiplier,
-            regionResolution: regionResolution,
-            micronsResolution: micronsResolution,
+            viewportScaleMultiplier: defaultViewportScaleMultiplier,
+            regionResolution: defaultRegionResolution,
+            micronsResolution: defaultMicronsResolution,
             saveFolderBookmarkData: saveFolderBookmarkData,
             saveFolderName: saveFolderName,
             alwaysAskSaveLocation: alwaysAskSaveLocation
@@ -147,41 +233,86 @@ public final class SlideCaptureController {
     @ObservationIgnored private var toastDismissTask: Task<Void, Never>?
     @ObservationIgnored private var isToastHovered: Bool = false
     @ObservationIgnored private var activeCaptureTask: Task<Void, Never>?
+    @ObservationIgnored private var activeCaptureRequestID: UInt64 = 0
     @ObservationIgnored private var activeClipboardFileTask: Task<Void, Never>?
+    @ObservationIgnored private var activeClipboardFileRequestID: UInt64 = 0
+    @ObservationIgnored private var preEditFixedSnapshot: (
+        widthPx: Int,
+        heightPx: Int,
+        widthMicrons: Double,
+        heightMicrons: Double,
+        unit: FixedCaptureUnit
+    )?
 
     /// Whether the interactive Capture Control Bar & canvas selection overlay are open.
     public var isOverlayActive = false
+
+    /// Per-window capture session state (seeded from `SharedCapturePreferences` on init; never cross-mutates other open windows).
     public var mode: SlideCaptureMode {
-        get { sharedPrefs.mode }
-        set {
-            let oldValue = sharedPrefs.mode
-            sharedPrefs.mode = newValue
+        didSet {
+            guard mode != oldValue else { return }
+            sharedPrefs.updateDefaultMode(mode)
             handleModeChanged(from: oldValue)
+            syncFixedDimensionDrafts()
         }
     }
     public var fixedUnit: FixedCaptureUnit {
-        get { sharedPrefs.fixedUnit }
-        set {
-            sharedPrefs.fixedUnit = newValue
+        didSet {
+            guard fixedUnit != oldValue else { return }
+            sharedPrefs.updateDefaultFixedUnit(fixedUnit)
             handleFixedUnitChanged()
+            syncFixedDimensionDrafts()
         }
     }
     public var fixedWidthPx: Int {
-        get { sharedPrefs.fixedWidthPx }
-        set { sharedPrefs.fixedWidthPx = SlideCaptureGeometry.clampedPixelDimension(newValue) }
+        didSet {
+            let clamped = SlideCaptureGeometry.clampedPixelDimension(fixedWidthPx)
+            if fixedWidthPx != clamped {
+                fixedWidthPx = clamped
+            }
+        }
     }
     public var fixedHeightPx: Int {
-        get { sharedPrefs.fixedHeightPx }
-        set { sharedPrefs.fixedHeightPx = SlideCaptureGeometry.clampedPixelDimension(newValue) }
+        didSet {
+            let clamped = SlideCaptureGeometry.clampedPixelDimension(fixedHeightPx)
+            if fixedHeightPx != clamped {
+                fixedHeightPx = clamped
+            }
+        }
     }
     public var fixedWidthMicrons: Double {
-        get { sharedPrefs.fixedWidthMicrons }
-        set { sharedPrefs.fixedWidthMicrons = SlideCaptureGeometry.clampedMicronDimension(newValue) }
+        didSet {
+            let clamped = SlideCaptureGeometry.clampedMicronDimension(fixedWidthMicrons)
+            if abs(fixedWidthMicrons - clamped) > 1e-9 {
+                fixedWidthMicrons = clamped
+            }
+        }
     }
     public var fixedHeightMicrons: Double {
-        get { sharedPrefs.fixedHeightMicrons }
-        set { sharedPrefs.fixedHeightMicrons = SlideCaptureGeometry.clampedMicronDimension(newValue) }
+        didSet {
+            let clamped = SlideCaptureGeometry.clampedMicronDimension(fixedHeightMicrons)
+            if abs(fixedHeightMicrons - clamped) > 1e-9 {
+                fixedHeightMicrons = clamped
+            }
+        }
     }
+    public var viewportScaleMultiplier: Double {
+        didSet {
+            sharedPrefs.updateDefaultViewportScaleMultiplier(viewportScaleMultiplier)
+        }
+    }
+    public var regionResolution: RegionResolutionPreset {
+        didSet {
+            sharedPrefs.updateDefaultRegionResolution(regionResolution)
+        }
+    }
+    public var micronsResolution: MicronsResolutionPreset {
+        didSet {
+            sharedPrefs.updateDefaultMicronsResolution(micronsResolution)
+        }
+    }
+
+    /// App-wide Settings-synced capture preferences.
     public var format: CaptureFileFormat {
         get { sharedPrefs.format }
         set { sharedPrefs.format = newValue }
@@ -190,53 +321,69 @@ public final class SlideCaptureController {
         get { sharedPrefs.includeScaleBar }
         set { sharedPrefs.includeScaleBar = newValue }
     }
-    public var viewportScaleMultiplier: Double {
-        get { sharedPrefs.viewportScaleMultiplier }
-        set { sharedPrefs.viewportScaleMultiplier = newValue }
-    }
-    public var regionResolution: RegionResolutionPreset {
-        get { sharedPrefs.regionResolution }
-        set { sharedPrefs.regionResolution = newValue }
-    }
-    public var micronsResolution: MicronsResolutionPreset {
-        get { sharedPrefs.micronsResolution }
-        set { sharedPrefs.micronsResolution = newValue }
-    }
     public var alwaysAskSaveLocation: Bool {
         get { sharedPrefs.alwaysAskSaveLocation }
         set { sharedPrefs.alwaysAskSaveLocation = newValue }
     }
 
     public var saveFolderName: String? { sharedPrefs.saveFolderName }
-    public private(set) var savedCountThisSession: Int = 0
+    private var rawSavedCountThisSession: Int = 0
+    private var savedCountFolderVersion: UInt64 = 0
+    public var savedCountThisSession: Int {
+        savedCountFolderVersion == sharedPrefs.saveFolderVersion ? rawSavedCountThisSession : 0
+    }
     public private(set) var isCapturing: Bool = false
     public private(set) var shutterFlashTick: UInt64 = 0
     public private(set) var lastFlashViewRect: CGRect?
     public private(set) var toast: CaptureToast?
 
+    /// Shared fixed-size dimension drafts & validation state so all capture entry points enforce the same validity rules.
+    public var fixedWidthDraft: String = ""
+    public var fixedHeightDraft: String = ""
+    public var showWidthDraftError: Bool = false
+    public var showHeightDraftError: Bool = false
+    public var fixedDimensionErrorMessage: String?
+
     /// Level-0 slide rect for `.freeRegion` mode (nil until the user draws a region).
     public var freeRegionRectL0: CGRect?
-    /// Offset from canvas center in view points for `.fixedSize` + `.pixels` viewfinder mode.
+    /// Offset from canvas center in view points for `.fixedSize` + `.pixels` viewfinder mode (preserved across slides for consistent side-by-side capture).
     public var fixedPixelCenterOffset: CGSize = .zero
     /// Center in Level-0 slide pixels for `.fixedSize` + `.microns` tissue-locked mode.
     public var fixedMicronsCenterL0: CGPoint?
     /// True while the user is actively dragging/resizing a capture box (renders alignment guides).
     public var isDraggingSelection: Bool = false
 
-    public init() {}
+    public init() {
+        let prefs = SharedCapturePreferences.shared
+        self.mode = prefs.defaultMode
+        self.fixedUnit = prefs.defaultFixedUnit
+        self.fixedWidthPx = prefs.defaultFixedWidthPx
+        self.fixedHeightPx = prefs.defaultFixedHeightPx
+        self.fixedWidthMicrons = prefs.defaultFixedWidthMicrons
+        self.fixedHeightMicrons = prefs.defaultFixedHeightMicrons
+        self.viewportScaleMultiplier = prefs.defaultViewportScaleMultiplier
+        self.regionResolution = prefs.defaultRegionResolution
+        self.micronsResolution = prefs.defaultMicronsResolution
+        self.savedCountFolderVersion = prefs.saveFolderVersion
+        syncFixedDimensionDrafts()
+    }
 
     public func attach(to document: SlideDocumentController) {
         self.document = document
+        syncFixedDimensionDrafts()
     }
 
     // MARK: - Slide Lifecycle Hooks
 
     public func handleSlideOpened() {
-        // Only clear per-slide selection state here; fixed µm center is initialized once the new slide's
-        // viewport has been auto-fitted to its own bounds (see `handleSlideViewportAutoFitted()`).
+        // Keep `fixedPixelCenterOffset` intact across slide switches for consistent side-by-side capture.
+        // Clear per-slide selection state, stale toasts, and any transient input validation errors.
         freeRegionRectL0 = nil
         fixedMicronsCenterL0 = nil
         isDraggingSelection = false
+        preEditFixedSnapshot = nil
+        dismissToast()
+        syncFixedDimensionDrafts()
     }
 
     public func handleSlideViewportAutoFitted() {
@@ -246,8 +393,10 @@ public final class SlideCaptureController {
     }
 
     public func handleSlideClosed() {
+        activeCaptureRequestID &+= 1
         activeCaptureTask?.cancel()
         activeCaptureTask = nil
+        activeClipboardFileRequestID &+= 1
         activeClipboardFileTask?.cancel()
         activeClipboardFileTask = nil
         isCapturing = false
@@ -255,6 +404,8 @@ public final class SlideCaptureController {
         fixedMicronsCenterL0 = nil
         isDraggingSelection = false
         isOverlayActive = false
+        preEditFixedSnapshot = nil
+        syncFixedDimensionDrafts()
         dismissToast()
     }
 
@@ -266,8 +417,7 @@ public final class SlideCaptureController {
             if let preferredMode, preferredMode != mode {
                 mode = preferredMode
             } else {
-                isOverlayActive = false
-                isDraggingSelection = false
+                closeOverlay()
             }
         } else {
             if let preferredMode {
@@ -276,6 +426,7 @@ public final class SlideCaptureController {
             if mode == .fixedSize && effectiveFixedUnit == .microns {
                 ensureMicronsCenterInitialized()
             }
+            syncFixedDimensionDrafts()
             isOverlayActive = true
         }
     }
@@ -283,6 +434,8 @@ public final class SlideCaptureController {
     public func closeOverlay() {
         isOverlayActive = false
         isDraggingSelection = false
+        preEditFixedSnapshot = nil
+        syncFixedDimensionDrafts()
     }
 
     private func handleModeChanged(from oldValue: SlideCaptureMode) {
@@ -323,11 +476,21 @@ public final class SlideCaptureController {
         }
     }
 
+    public func isFixedDimensionDraftValid(isWidth: Bool) -> Bool {
+        let raw = isWidth ? fixedWidthDraft : fixedHeightDraft
+        return SlideCaptureGeometry.parseDimensionInput(raw, unit: effectiveFixedUnit, clamp: false) != nil
+    }
+
+    public var hasValidFixedDimensionDrafts: Bool {
+        guard isOverlayActive, mode == .fixedSize else { return true }
+        return isFixedDimensionDraftValid(isWidth: true) && isFixedDimensionDraftValid(isWidth: false)
+    }
+
     public var canCaptureCurrentSelection: Bool {
         guard document?.metadata != nil, !isCapturing else { return false }
         if !isOverlayActive || mode == .viewport { return true }
         if mode == .freeRegion { return freeRegionRectL0 != nil }
-        return true
+        return hasValidFixedDimensionDrafts
     }
 
     private var effectiveCanvasSize: CGSize {
@@ -402,12 +565,15 @@ public final class SlideCaptureController {
         return !rect.intersects(canvasRect)
     }
 
-    public func resolvedTargetSpec(forceViewport: Bool = false) -> CaptureTargetSpec? {
+    public func resolvedTargetSpec(forceViewport: Bool = false, requireValidDrafts: Bool = true) -> CaptureTargetSpec? {
         guard let doc = document, let meta = doc.metadata else { return nil }
         let canvas = effectiveCanvasSize
         let visL0 = doc.viewport.visibleLevel0Rect(viewSize: canvas)
 
         let effectiveMode: SlideCaptureMode = (forceViewport || !isOverlayActive) ? .viewport : mode
+        if effectiveMode == .fixedSize && requireValidDrafts && !hasValidFixedDimensionDrafts {
+            return nil
+        }
 
         switch effectiveMode {
         case .viewport:
@@ -498,10 +664,48 @@ public final class SlideCaptureController {
         return (Double(rectL0.width) * mppX, Double(rectL0.height) * mppY)
     }
 
-    // MARK: - Dimension Editing, Presets & Canvas Box Helpers
+    // MARK: - Dimension Editing, Validation, Presets & Canvas Box Helpers
 
-    /// Applies a single live-typed width or height only if already within valid bounds (prevents jarring clamping mid-typing).
-    public func applyLiveTypedDimension(_ rawText: String, isWidth: Bool) {
+    public func syncFixedDimensionDrafts() {
+        switch effectiveFixedUnit {
+        case .pixels:
+            fixedWidthDraft = "\(fixedWidthPx)"
+            fixedHeightDraft = "\(fixedHeightPx)"
+        case .microns:
+            fixedWidthDraft = SlideCaptureGeometry.formatMicrons(fixedWidthMicrons)
+            fixedHeightDraft = SlideCaptureGeometry.formatMicrons(fixedHeightMicrons)
+        }
+        showWidthDraftError = false
+        showHeightDraftError = false
+        fixedDimensionErrorMessage = nil
+    }
+
+    public func beginEditingFixedDimension() {
+        if preEditFixedSnapshot == nil {
+            preEditFixedSnapshot = (
+                widthPx: fixedWidthPx,
+                heightPx: fixedHeightPx,
+                widthMicrons: fixedWidthMicrons,
+                heightMicrons: fixedHeightMicrons,
+                unit: effectiveFixedUnit
+            )
+        }
+    }
+
+    /// Updates a live draft without immediately flashing an error border while the user is mid-typing.
+    /// When the draft is already in valid range, updates the canvas box preview live.
+    public func updateFixedDimensionDraft(_ rawText: String, isWidth: Bool) {
+        if isWidth {
+            if fixedWidthDraft != rawText { fixedWidthDraft = rawText }
+            showWidthDraftError = false
+        } else {
+            if fixedHeightDraft != rawText { fixedHeightDraft = rawText }
+            showHeightDraftError = false
+        }
+        if !showWidthDraftError && !showHeightDraftError {
+            fixedDimensionErrorMessage = nil
+        }
+
         let unit = effectiveFixedUnit
         guard let parsed = SlideCaptureGeometry.parseDimensionInput(rawText, unit: unit, clamp: false) else {
             return
@@ -527,57 +731,136 @@ public final class SlideCaptureController {
         }
     }
 
+    /// Commits one fixed dimension field on blur or Return: clamps valid out-of-range numbers and displays
+    /// the clamped result explicitly, or marks the field invalid without overwriting the active value.
     @discardableResult
-    public func applyFixedDimensions(widthText: String, heightText: String) -> Bool {
+    public func commitFixedDimensionDraft(isWidth: Bool, clearSnapshotIfAllValid: Bool = false) -> Bool {
         let unit = effectiveFixedUnit
-        var updated = false
-        if let parsedW = SlideCaptureGeometry.parseDimensionInput(widthText, unit: unit, clamp: true) {
-            switch unit {
-            case .pixels:
-                fixedWidthPx = SlideCaptureGeometry.clampedPixelDimension(Int(parsedW.rounded()))
-            case .microns:
-                fixedWidthMicrons = SlideCaptureGeometry.clampedMicronDimension(parsedW)
+        let rawText = isWidth ? fixedWidthDraft : fixedHeightDraft
+        guard let parsed = SlideCaptureGeometry.parseDimensionInput(rawText, unit: unit, clamp: true) else {
+            if isWidth {
+                showWidthDraftError = true
+            } else {
+                showHeightDraftError = true
             }
-            updated = true
+            fixedDimensionErrorMessage = OpenLoupeLocalization.string("Enter a valid positive number.")
+            NSSound.beep()
+            return false
         }
-        if let parsedH = SlideCaptureGeometry.parseDimensionInput(heightText, unit: unit, clamp: true) {
-            switch unit {
-            case .pixels:
-                fixedHeightPx = SlideCaptureGeometry.clampedPixelDimension(Int(parsedH.rounded()))
-            case .microns:
-                fixedHeightMicrons = SlideCaptureGeometry.clampedMicronDimension(parsedH)
+
+        switch unit {
+        case .pixels:
+            let clamped = SlideCaptureGeometry.clampedPixelDimension(Int(parsed.rounded()))
+            if isWidth {
+                fixedWidthPx = clamped
+                fixedWidthDraft = "\(clamped)"
+                showWidthDraftError = false
+            } else {
+                fixedHeightPx = clamped
+                fixedHeightDraft = "\(clamped)"
+                showHeightDraftError = false
             }
-            updated = true
+            if let layout = fixedPixelLayout() {
+                fixedPixelCenterOffset = layout.clampedCenterOffset
+            }
+            if isFixedDimensionDraftValid(isWidth: true) && isFixedDimensionDraftValid(isWidth: false) {
+                sharedPrefs.updateDefaultPixelDimensions(width: fixedWidthPx, height: fixedHeightPx)
+            }
+        case .microns:
+            let clamped = SlideCaptureGeometry.clampedMicronDimension(parsed)
+            if isWidth {
+                fixedWidthMicrons = clamped
+                fixedWidthDraft = SlideCaptureGeometry.formatMicrons(clamped)
+                showWidthDraftError = false
+            } else {
+                fixedHeightMicrons = clamped
+                fixedHeightDraft = SlideCaptureGeometry.formatMicrons(clamped)
+                showHeightDraftError = false
+            }
+            if isFixedDimensionDraftValid(isWidth: true) && isFixedDimensionDraftValid(isWidth: false) {
+                sharedPrefs.updateDefaultMicronDimensions(width: fixedWidthMicrons, height: fixedHeightMicrons)
+            }
         }
-        if updated && unit == .pixels, let layout = fixedPixelLayout() {
-            fixedPixelCenterOffset = layout.clampedCenterOffset
+
+        if !showWidthDraftError && !showHeightDraftError {
+            fixedDimensionErrorMessage = nil
+            if clearSnapshotIfAllValid {
+                preEditFixedSnapshot = nil
+            }
         }
-        return updated
+        return true
+    }
+
+    @discardableResult
+    public func commitAllFixedDimensionDrafts() -> Bool {
+        let okW = commitFixedDimensionDraft(isWidth: true, clearSnapshotIfAllValid: false)
+        let okH = commitFixedDimensionDraft(isWidth: false, clearSnapshotIfAllValid: false)
+        if okW && okH {
+            preEditFixedSnapshot = nil
+        }
+        return okW && okH
+    }
+
+    /// True Escape cancellation: restores the pre-edit dimensions even if live preview already mutated the box.
+    public func cancelFixedDimensionEditing() {
+        if let snap = preEditFixedSnapshot {
+            fixedWidthPx = snap.widthPx
+            fixedHeightPx = snap.heightPx
+            fixedWidthMicrons = snap.widthMicrons
+            fixedHeightMicrons = snap.heightMicrons
+            if effectiveFixedUnit == .pixels, let layout = fixedPixelLayout() {
+                fixedPixelCenterOffset = layout.clampedCenterOffset
+            }
+            preEditFixedSnapshot = nil
+        }
+        syncFixedDimensionDrafts()
+    }
+
+    private func flagInvalidFixedDraftsIfNeeded(forceViewport: Bool) -> Bool {
+        guard !forceViewport, isOverlayActive, mode == .fixedSize else { return true }
+        let validW = isFixedDimensionDraftValid(isWidth: true)
+        let validH = isFixedDimensionDraftValid(isWidth: false)
+        guard validW && validH else {
+            showWidthDraftError = !validW
+            showHeightDraftError = !validH
+            fixedDimensionErrorMessage = OpenLoupeLocalization.string("Enter a valid positive number.")
+            NSSound.beep()
+            return false
+        }
+        return true
     }
 
     public func applyPixelPreset(width: Int, height: Int) {
+        preEditFixedSnapshot = nil
         fixedUnit = .pixels
         fixedWidthPx = SlideCaptureGeometry.clampedPixelDimension(width)
         fixedHeightPx = SlideCaptureGeometry.clampedPixelDimension(height)
+        sharedPrefs.updateDefaultPixelDimensions(width: fixedWidthPx, height: fixedHeightPx)
         if let layout = fixedPixelLayout() {
             fixedPixelCenterOffset = layout.clampedCenterOffset
         }
+        syncFixedDimensionDrafts()
     }
 
     public func applyMicronPreset(width: Double, height: Double) {
         guard canUseMicrons else { return }
+        preEditFixedSnapshot = nil
         fixedUnit = .microns
         fixedWidthMicrons = SlideCaptureGeometry.clampedMicronDimension(width)
         fixedHeightMicrons = SlideCaptureGeometry.clampedMicronDimension(height)
+        sharedPrefs.updateDefaultMicronDimensions(width: fixedWidthMicrons, height: fixedHeightMicrons)
         ensureMicronsCenterInitialized()
+        syncFixedDimensionDrafts()
     }
 
     public func swapFixedDimensions() {
+        guard commitAllFixedDimensionDrafts() else { return }
         switch effectiveFixedUnit {
         case .pixels:
             let oldW = fixedWidthPx
             fixedWidthPx = fixedHeightPx
             fixedHeightPx = oldW
+            sharedPrefs.updateDefaultPixelDimensions(width: fixedWidthPx, height: fixedHeightPx)
             if let layout = fixedPixelLayout() {
                 fixedPixelCenterOffset = layout.clampedCenterOffset
             }
@@ -585,7 +868,9 @@ public final class SlideCaptureController {
             let oldW = fixedWidthMicrons
             fixedWidthMicrons = fixedHeightMicrons
             fixedHeightMicrons = oldW
+            sharedPrefs.updateDefaultMicronDimensions(width: fixedWidthMicrons, height: fixedHeightMicrons)
         }
+        syncFixedDimensionDrafts()
     }
 
     public func clearFreeRegion() {
@@ -606,10 +891,13 @@ public final class SlideCaptureController {
             let mppY = meta.micronsPerPixelY ?? mppX
             let wUm = (Double(rectL0.width) * mppX * 10.0).rounded() / 10.0
             let hUm = (Double(rectL0.height) * mppY * 10.0).rounded() / 10.0
+            preEditFixedSnapshot = nil
             fixedWidthMicrons = SlideCaptureGeometry.clampedMicronDimension(wUm)
             fixedHeightMicrons = SlideCaptureGeometry.clampedMicronDimension(hUm)
+            sharedPrefs.updateDefaultMicronDimensions(width: fixedWidthMicrons, height: fixedHeightMicrons)
             fixedMicronsCenterL0 = CGPoint(x: rectL0.midX, y: rectL0.midY)
             mode = .fixedSize
+            syncFixedDimensionDrafts()
             return
         }
 
@@ -655,17 +943,23 @@ public final class SlideCaptureController {
                 )
                 return
             }
+            preEditFixedSnapshot = nil
             fixedUnit = .pixels
             fixedWidthPx = wPx
             fixedHeightPx = hPx
+            sharedPrefs.updateDefaultPixelDimensions(width: fixedWidthPx, height: fixedHeightPx)
             fixedPixelCenterOffset = .zero
             mode = .fixedSize
+            syncFixedDimensionDrafts()
         } else {
+            preEditFixedSnapshot = nil
             fixedUnit = .pixels
             fixedWidthPx = wPx
             fixedHeightPx = hPx
+            sharedPrefs.updateDefaultPixelDimensions(width: fixedWidthPx, height: fixedHeightPx)
             fixedPixelCenterOffset = previewLayout.clampedCenterOffset
             mode = .fixedSize
+            syncFixedDimensionDrafts()
         }
     }
 
@@ -728,7 +1022,7 @@ public final class SlideCaptureController {
     // MARK: - Save Folder Bookmark Management (macOS App Sandbox Safe)
 
     @discardableResult
-    static func chooseDefaultSaveFolder() -> URL? {
+    static func selectAndPersistSaveFolder() -> SaveFolderSelectionResult {
         let panel = NSOpenPanel()
         panel.title = OpenLoupeLocalization.string("Choose Screenshot Folder")
         panel.message = OpenLoupeLocalization.string("Select a folder where OpenLoupe will automatically save consecutive screenshots with sequential filenames.")
@@ -738,66 +1032,16 @@ public final class SlideCaptureController {
         panel.canCreateDirectories = true
         panel.allowsMultipleSelection = false
 
-        if let bm = SharedCapturePreferences.shared.saveFolderBookmarkData {
-            var stale = false
-            if let existing = try? URL(
-                resolvingBookmarkData: bm,
-                options: [.withSecurityScope],
-                relativeTo: nil,
-                bookmarkDataIsStale: &stale
-            ) {
-                panel.directoryURL = existing
-            }
-        }
-
-        guard panel.runModal() == .OK, let folderURL = panel.url else {
-            return nil
-        }
-
-        guard FileManager.default.isWritableFile(atPath: folderURL.path),
-              let bookmark = try? folderURL.bookmarkData(
-                options: [.withSecurityScope],
-                includingResourceValuesForKeys: nil,
-                relativeTo: nil
-              ) else {
-            return nil
-        }
-        SharedCapturePreferences.shared.updateBookmark(
-            data: bookmark,
-            folderName: folderURL.lastPathComponent,
-            alwaysAsk: false
-        )
-        return folderURL
-    }
-
-    @discardableResult
-    public func chooseSaveFolder() -> URL? {
-        let panel = NSOpenPanel()
-        panel.title = OpenLoupeLocalization.string("Choose Screenshot Folder")
-        panel.message = OpenLoupeLocalization.string("Select a folder where OpenLoupe will automatically save consecutive screenshots with sequential filenames.")
-        panel.prompt = OpenLoupeLocalization.string("Use Folder")
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.canCreateDirectories = true
-        panel.allowsMultipleSelection = false
-
-        if let existing = resolveSaveFolderURL()?.url {
+        if let existing = resolveBookmarkURL(SharedCapturePreferences.shared.saveFolderBookmarkData)?.url {
             panel.directoryURL = existing
         }
 
         guard panel.runModal() == .OK, let folderURL = panel.url else {
-            return nil
+            return .cancelled
         }
 
         guard FileManager.default.isWritableFile(atPath: folderURL.path) else {
-            showToast(
-                title: OpenLoupeLocalization.string("Folder is Not Writable"),
-                subtitle: folderURL.lastPathComponent,
-                savedFileURL: nil,
-                previewImage: nil,
-                isError: true
-            )
-            return nil
+            return .notWritable(folderURL.lastPathComponent)
         }
 
         do {
@@ -806,13 +1050,41 @@ public final class SlideCaptureController {
                 includingResourceValuesForKeys: nil,
                 relativeTo: nil
             )
-            sharedPrefs.updateBookmark(data: bookmark, folderName: folderURL.lastPathComponent, alwaysAsk: false)
-            savedCountThisSession = 0
-            return folderURL
+            SharedCapturePreferences.shared.updateBookmark(
+                data: bookmark,
+                folderName: folderURL.lastPathComponent,
+                folderPath: folderURL.path,
+                alwaysAsk: false,
+                isUserFolderSelection: true
+            )
+            return .selected(folderURL)
         } catch {
+            return .bookmarkFailed(error.localizedDescription)
+        }
+    }
+
+    @discardableResult
+    public func chooseSaveFolder() -> URL? {
+        switch Self.selectAndPersistSaveFolder() {
+        case .selected(let folderURL):
+            rawSavedCountThisSession = 0
+            savedCountFolderVersion = sharedPrefs.saveFolderVersion
+            return folderURL
+        case .cancelled:
+            return nil
+        case .notWritable(let folderName):
+            showToast(
+                title: OpenLoupeLocalization.string("Folder is Not Writable"),
+                subtitle: folderName,
+                savedFileURL: nil,
+                previewImage: nil,
+                isError: true
+            )
+            return nil
+        case .bookmarkFailed(let message):
             showToast(
                 title: OpenLoupeLocalization.string("Unable to Save Folder Permission"),
-                subtitle: error.localizedDescription,
+                subtitle: message,
                 savedFileURL: nil,
                 previewImage: nil,
                 isError: true
@@ -831,8 +1103,10 @@ public final class SlideCaptureController {
         NSWorkspace.shared.open(resolved.url)
     }
 
-    public func revealFileInFinder(_ url: URL) {
-        if let resolved = resolveSaveFolderURL() {
+    public func revealFileInFinder(_ url: URL, folderScopeBookmarkData: Data? = nil) {
+        let resolvedFolder = folderScopeBookmarkData.flatMap { Self.resolveBookmarkURL($0) }
+            ?? resolveSaveFolderURL()
+        if let resolved = resolvedFolder {
             let token = SecurityScopedToken(url: resolved.url)
             NSWorkspace.shared.activateFileViewerSelecting([url])
             token.release()
@@ -841,8 +1115,8 @@ public final class SlideCaptureController {
         }
     }
 
-    private func resolveSaveFolderURL() -> (url: URL, isStale: Bool)? {
-        guard let bm = sharedPrefs.saveFolderBookmarkData else { return nil }
+    private static func resolveBookmarkURL(_ bookmarkData: Data?) -> (url: URL, isStale: Bool)? {
+        guard let bm = bookmarkData else { return nil }
         var isStale = false
         guard let url = try? URL(
             resolvingBookmarkData: bm,
@@ -852,20 +1126,37 @@ public final class SlideCaptureController {
         ) else {
             return nil
         }
-        if isStale {
-            let token = SecurityScopedToken(url: url)
-            if let refreshed = try? url.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil) {
-                sharedPrefs.updateBookmark(data: refreshed, folderName: url.lastPathComponent)
+        return (url, isStale)
+    }
+
+    private func resolveSaveFolderURL() -> (url: URL, isStale: Bool)? {
+        guard let resolved = Self.resolveBookmarkURL(sharedPrefs.saveFolderBookmarkData) else {
+            return nil
+        }
+        if resolved.isStale {
+            let token = SecurityScopedToken(url: resolved.url)
+            if let refreshed = try? resolved.url.bookmarkData(
+                options: [.withSecurityScope],
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            ) {
+                sharedPrefs.updateBookmark(
+                    data: refreshed,
+                    folderName: resolved.url.lastPathComponent,
+                    folderPath: resolved.url.path,
+                    isUserFolderSelection: false
+                )
             }
             token.release()
         }
-        return (url, isStale)
+        return resolved
     }
 
     // MARK: - Capture Actions (Auto-Save, Save As, Clipboard)
 
     public func captureNow(forceViewport: Bool = false) {
         guard !isCapturing,
+              flagInvalidFixedDraftsIfNeeded(forceViewport: forceViewport),
               let doc = document,
               let reader = doc.reader,
               let meta = doc.metadata,
@@ -898,10 +1189,14 @@ public final class SlideCaptureController {
         let settings = doc.channelSettings
         let asTIFF = format.isTIFF
         let ext = format.fileExtension
-        let drawBar = includeScaleBar && (meta.micronsPerPixelX ?? 0) > 0
+        let drawBar = includeScaleBar && canUseMicrons
         let slideTitle = meta.title
         let gen = doc.slideGeneration
+        let folderVersionAtStart = sharedPrefs.saveFolderVersion
+        let folderBookmarkSnapshot = sharedPrefs.saveFolderBookmarkData
 
+        activeCaptureRequestID &+= 1
+        let requestID = activeCaptureRequestID
         isCapturing = true
         activeCaptureTask?.cancel()
         activeCaptureTask = Task {
@@ -917,26 +1212,37 @@ public final class SlideCaptureController {
                     asTIFF: asTIFF
                 )
 
+                guard requestID == self.activeCaptureRequestID else { return }
                 self.isCapturing = false
                 self.activeCaptureTask = nil
                 guard !Task.isCancelled else { return }
-                self.savedCountThisSession += 1
-                if gen == self.document?.slideGeneration {
-                    self.triggerShutterFlash(viewRect: spec.viewRectForFlash)
+                if folderVersionAtStart == self.sharedPrefs.saveFolderVersion {
+                    if self.savedCountFolderVersion != folderVersionAtStart {
+                        self.rawSavedCountThisSession = 0
+                        self.savedCountFolderVersion = folderVersionAtStart
+                    }
+                    self.rawSavedCountThisSession += 1
                 }
+                guard gen == self.document?.slideGeneration else { return }
+                self.triggerShutterFlash(viewRect: spec.viewRectForFlash)
                 self.showToast(
                     title: OpenLoupeLocalization.format("Saved %@", result.url.lastPathComponent),
                     subtitle: self.formatSpecSummary(spec),
                     savedFileURL: result.url,
+                    folderScopeBookmarkData: folderBookmarkSnapshot,
                     previewImage: result.thumb,
                     isError: false
                 )
             } catch is CancellationError {
-                self.isCapturing = false
-                self.activeCaptureTask = nil
+                if requestID == self.activeCaptureRequestID {
+                    self.isCapturing = false
+                    self.activeCaptureTask = nil
+                }
             } catch {
+                guard requestID == self.activeCaptureRequestID else { return }
                 self.isCapturing = false
                 self.activeCaptureTask = nil
+                guard gen == self.document?.slideGeneration else { return }
                 self.showToast(
                     title: OpenLoupeLocalization.string("Screenshot Failed"),
                     subtitle: error.localizedDescription,
@@ -950,6 +1256,7 @@ public final class SlideCaptureController {
 
     public func captureSaveAs(forceViewport: Bool = false) {
         guard !isCapturing,
+              flagInvalidFixedDraftsIfNeeded(forceViewport: forceViewport),
               let doc = document,
               let reader = doc.reader,
               let meta = doc.metadata,
@@ -965,6 +1272,7 @@ public final class SlideCaptureController {
         spec: CaptureTargetSpec,
         doc: SlideDocumentController
     ) {
+        let initialGen = doc.slideGeneration
         let panel = NSSavePanel()
         panel.allowedContentTypes = [format.isTIFF ? .tiff : .png]
         let safeStem = SlideCaptureGeometry.sanitizeFilenameStem(meta.title)
@@ -973,12 +1281,15 @@ public final class SlideCaptureController {
             panel.directoryURL = resolved.url
         }
         guard panel.runModal() == .OK, let destURL = panel.url else { return }
+        guard doc.slideGeneration == initialGen, doc.metadata != nil else { return }
 
         let settings = doc.channelSettings
         let asTIFF = format.isTIFF
-        let drawBar = includeScaleBar && (meta.micronsPerPixelX ?? 0) > 0
+        let drawBar = includeScaleBar && canUseMicrons
         let gen = doc.slideGeneration
 
+        activeCaptureRequestID &+= 1
+        let requestID = activeCaptureRequestID
         isCapturing = true
         activeCaptureTask?.cancel()
         activeCaptureTask = Task {
@@ -992,25 +1303,29 @@ public final class SlideCaptureController {
                     asTIFF: asTIFF
                 )
 
+                guard requestID == self.activeCaptureRequestID else { return }
                 self.isCapturing = false
                 self.activeCaptureTask = nil
-                guard !Task.isCancelled else { return }
-                if gen == self.document?.slideGeneration {
-                    self.triggerShutterFlash(viewRect: spec.viewRectForFlash)
-                }
+                guard !Task.isCancelled, gen == self.document?.slideGeneration else { return }
+                self.triggerShutterFlash(viewRect: spec.viewRectForFlash)
                 self.showToast(
                     title: OpenLoupeLocalization.format("Saved %@", destURL.lastPathComponent),
                     subtitle: self.formatSpecSummary(spec),
                     savedFileURL: destURL,
+                    folderScopeBookmarkData: nil,
                     previewImage: thumb,
                     isError: false
                 )
             } catch is CancellationError {
-                self.isCapturing = false
-                self.activeCaptureTask = nil
+                if requestID == self.activeCaptureRequestID {
+                    self.isCapturing = false
+                    self.activeCaptureTask = nil
+                }
             } catch {
+                guard requestID == self.activeCaptureRequestID else { return }
                 self.isCapturing = false
                 self.activeCaptureTask = nil
+                guard gen == self.document?.slideGeneration else { return }
                 self.showToast(
                     title: OpenLoupeLocalization.string("Screenshot Failed"),
                     subtitle: error.localizedDescription,
@@ -1024,18 +1339,21 @@ public final class SlideCaptureController {
 
     public func captureToClipboard(forceViewport: Bool = false) {
         guard !isCapturing,
+              flagInvalidFixedDraftsIfNeeded(forceViewport: forceViewport),
               let doc = document,
               let reader = doc.reader,
-              let meta = doc.metadata,
+              doc.metadata != nil,
               let spec = resolvedTargetSpec(forceViewport: forceViewport) else {
             return
         }
 
         let settings = doc.channelSettings
-        let drawBar = includeScaleBar && (meta.micronsPerPixelX ?? 0) > 0
+        let drawBar = includeScaleBar && canUseMicrons
         let gen = doc.slideGeneration
         let initialPasteboardChangeCount = NSPasteboard.general.changeCount
 
+        activeCaptureRequestID &+= 1
+        let requestID = activeCaptureRequestID
         isCapturing = true
         activeCaptureTask?.cancel()
         activeCaptureTask = Task {
@@ -1047,6 +1365,7 @@ public final class SlideCaptureController {
                     drawBar: drawBar
                 )
 
+                guard requestID == self.activeCaptureRequestID else { return }
                 self.isCapturing = false
                 self.activeCaptureTask = nil
                 guard !Task.isCancelled, gen == self.document?.slideGeneration else { return }
@@ -1071,11 +1390,15 @@ public final class SlideCaptureController {
                     isError: false
                 )
             } catch is CancellationError {
-                self.isCapturing = false
-                self.activeCaptureTask = nil
+                if requestID == self.activeCaptureRequestID {
+                    self.isCapturing = false
+                    self.activeCaptureTask = nil
+                }
             } catch {
+                guard requestID == self.activeCaptureRequestID else { return }
                 self.isCapturing = false
                 self.activeCaptureTask = nil
+                guard gen == self.document?.slideGeneration else { return }
                 self.showToast(
                     title: OpenLoupeLocalization.string("Copy Failed"),
                     subtitle: error.localizedDescription,
@@ -1087,9 +1410,12 @@ public final class SlideCaptureController {
         }
     }
 
-    public func copySavedFileToClipboard(_ fileURL: URL) {
-        let folderScopeURL = resolveSaveFolderURL()?.url
+    public func copySavedFileToClipboard(_ fileURL: URL, folderScopeBookmarkData: Data? = nil) {
+        let folderScopeURL = (folderScopeBookmarkData.flatMap { Self.resolveBookmarkURL($0) } ?? resolveSaveFolderURL())?.url
         let initialPasteboardChangeCount = NSPasteboard.general.changeCount
+        let gen = document?.slideGeneration
+        activeClipboardFileRequestID &+= 1
+        let requestID = activeClipboardFileRequestID
         activeClipboardFileTask?.cancel()
         activeClipboardFileTask = Task {
             do {
@@ -1098,8 +1424,9 @@ public final class SlideCaptureController {
                     folderScopeURL: folderScopeURL
                 )
 
+                guard requestID == self.activeClipboardFileRequestID else { return }
                 self.activeClipboardFileTask = nil
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, gen == self.document?.slideGeneration else { return }
 
                 let pb = NSPasteboard.general
                 guard pb.changeCount == initialPasteboardChangeCount else { return }
@@ -1119,9 +1446,13 @@ public final class SlideCaptureController {
                     isError: false
                 )
             } catch is CancellationError {
-                self.activeClipboardFileTask = nil
+                if requestID == self.activeClipboardFileRequestID {
+                    self.activeClipboardFileTask = nil
+                }
             } catch {
+                guard requestID == self.activeClipboardFileRequestID else { return }
                 self.activeClipboardFileTask = nil
+                guard gen == self.document?.slideGeneration else { return }
                 self.showToast(
                     title: OpenLoupeLocalization.string("Copy Failed"),
                     subtitle: error.localizedDescription,
@@ -1282,16 +1613,19 @@ public final class SlideCaptureController {
         title: String,
         subtitle: String,
         savedFileURL: URL?,
+        folderScopeBookmarkData: Data? = nil,
         previewImage: CGImage?,
         isError: Bool
     ) {
+        let preserveHover = (toast != nil) && isToastHovered
         toastDismissTask?.cancel()
         toastDismissTask = nil
-        isToastHovered = false
+        isToastHovered = preserveHover
         let next = CaptureToast(
             title: title,
             subtitle: subtitle,
             savedFileURL: savedFileURL,
+            folderScopeBookmarkData: folderScopeBookmarkData,
             previewImage: previewImage,
             isError: isError
         )
@@ -1307,8 +1641,8 @@ public final class SlideCaptureController {
             ]
         )
 
-        // Error toasts stay visible until explicitly dismissed so users have time to read and act.
-        guard !isError else { return }
+        // Error toasts stay visible until explicitly dismissed; hovered toasts pause auto-dismiss until unhovered.
+        guard !isError, !isToastHovered else { return }
         scheduleToastAutoDismiss(for: next.id, delaySeconds: 4.5)
     }
 
@@ -1330,6 +1664,7 @@ public final class SlideCaptureController {
             guard !Task.isCancelled, !self.isToastHovered else { return }
             if self.toast?.id == toastID {
                 self.toast = nil
+                self.isToastHovered = false
             }
         }
     }

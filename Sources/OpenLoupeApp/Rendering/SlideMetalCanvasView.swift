@@ -130,6 +130,8 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
 
     private var dragInteraction: DragInteraction?
     private var pointerTrackingArea: NSTrackingArea?
+    private var accessibilityNotifyTask: Task<Void, Never>?
+    private var lastAnnouncedAccessibilityValue: String?
 
     init(frame frameRect: CGRect, device: MTLDevice?, controller: SlideDocumentController) {
         self.controller = controller
@@ -239,6 +241,9 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
 
     private func clearGPUCache() {
         dragInteraction = nil
+        accessibilityNotifyTask?.cancel()
+        accessibilityNotifyTask = nil
+        lastAnnouncedAccessibilityValue = nil
         for entry in activeTasks.values { entry.task.cancel() }
         activeTasks.removeAll()
         inFlightKeys.removeAll()
@@ -263,8 +268,50 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
 
     override func accessibilityLabel() -> String? {
         guard let meta = controller.metadata else { return nil }
+        return AppLanguageStore.shared.format("%@ slide canvas", meta.title)
+    }
+
+    override func accessibilityValue() -> Any? {
+        currentAccessibilityValueString()
+    }
+
+    private func currentAccessibilityValueString() -> String? {
+        guard let meta = controller.metadata else { return nil }
         let mag = SlideMagnification.formatMagnification(controller.currentDisplayMagnification)
-        return AppLanguageStore.shared.format("%@ slide canvas, %@", meta.title, mag)
+        let cx = min(max(Int((controller.viewport.centerX / Double(max(1, meta.baseWidth)) * 100.0).rounded()), 0), 100)
+        let cy = min(max(Int((controller.viewport.centerY / Double(max(1, meta.baseHeight)) * 100.0).rounded()), 0), 100)
+        return "\(mag), \(cx)%, \(cy)%"
+    }
+
+    private func scheduleAccessibilityValueChanged() {
+        accessibilityNotifyTask?.cancel()
+        accessibilityNotifyTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(260))
+            guard let self, !Task.isCancelled, self.window != nil,
+                  let nextValue = self.currentAccessibilityValueString(),
+                  nextValue != self.lastAnnouncedAccessibilityValue else {
+                return
+            }
+            self.lastAnnouncedAccessibilityValue = nextValue
+            NSAccessibility.post(element: self, notification: .valueChanged)
+        }
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard controller.metadata != nil,
+              window?.firstResponder === self else {
+            return super.performKeyEquivalent(with: event)
+        }
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let hasCommand = flags.contains(.command)
+        let hasDisallowed = !flags.intersection([.option, .control]).isEmpty
+        if hasCommand && !hasDisallowed && event.charactersIgnoringModifiers == "+" {
+            controller.zoomIn()
+            needsDisplay = true
+            scheduleAccessibilityValueChanged()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
     }
 
     override func viewDidMoveToWindow() {
@@ -355,6 +402,12 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
     }
 
     override func keyDown(with event: NSEvent) {
+        let disallowedModifiers: NSEvent.ModifierFlags = [.command, .control, .option]
+        guard event.modifierFlags.intersection(disallowedModifiers).isEmpty else {
+            super.keyDown(with: event)
+            return
+        }
+
         if controller.metadata != nil && controller.capture.isOverlayActive {
             switch event.keyCode {
             case 53: // Escape
@@ -398,31 +451,33 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
             case 123: // Left arrow: pan view left (content moves right)
                 controller.pan(deltaViewPoints: CGSize(width: step, height: 0))
                 needsDisplay = true
+                scheduleAccessibilityValueChanged()
                 return
             case 124: // Right arrow: pan view right (content moves left)
                 controller.pan(deltaViewPoints: CGSize(width: -step, height: 0))
                 needsDisplay = true
+                scheduleAccessibilityValueChanged()
                 return
             case 125: // Down arrow: pan view down (content moves up)
                 controller.pan(deltaViewPoints: CGSize(width: 0, height: -step))
                 needsDisplay = true
+                scheduleAccessibilityValueChanged()
                 return
             case 126: // Up arrow: pan view up (content moves down)
                 controller.pan(deltaViewPoints: CGSize(width: 0, height: step))
                 needsDisplay = true
+                scheduleAccessibilityValueChanged()
                 return
             default:
                 break
             }
         }
 
-        let disallowedModifiers: NSEvent.ModifierFlags = [.command, .control, .option]
         if controller.metadata != nil,
-           event.modifierFlags.intersection(disallowedModifiers).isEmpty,
            let chars = event.charactersIgnoringModifiers?.lowercased() {
             switch chars {
             case "m":
-                controller.showMinimap.toggle()
+                controller.toggleMinimap()
                 return
             case "h":
                 controller.showHUD.toggle()
@@ -450,6 +505,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
             if let boxRect = controller.capture.activeSelectionViewRect {
                 let resizable = (controller.capture.mode == .freeRegion)
                 if let handle = SlideCaptureGeometry.hitTestHandle(pointInView: topLeftPt, boxInView: boxRect, resizable: resizable) {
+                    controller.cancelAutoFit()
                     if handle == .inside {
                         dragInteraction = .moveCaptureBox(lastTopLeftPoint: topLeftPt)
                         controller.capture.isDraggingSelection = true
@@ -461,6 +517,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                         return
                     }
                 } else if controller.capture.mode == .freeRegion && event.modifierFlags.contains(.option) {
+                    controller.cancelAutoFit()
                     let startL0 = SlideCaptureGeometry.viewPointToLevel0(
                         topLeftPt,
                         visibleLevel0Rect: visL0,
@@ -473,6 +530,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                     return
                 }
             } else if controller.capture.mode == .freeRegion {
+                controller.cancelAutoFit()
                 let startL0 = SlideCaptureGeometry.viewPointToLevel0(
                     topLeftPt,
                     visibleLevel0Rect: visL0,
@@ -490,6 +548,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
             let factor = event.modifierFlags.contains(.shift) ? 0.5 : 2.0
             controller.zoom(by: factor, anchorInView: topLeftPt)
             needsDisplay = true
+            scheduleAccessibilityValueChanged()
             return
         }
         dragInteraction = .panSlide(lastViewPoint: pt)
@@ -556,6 +615,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
     }
 
     override func mouseUp(with event: NSEvent) {
+        let wasPanning = if case .panSlide = dragInteraction { true } else { false }
         if case .drawFreeRegion = dragInteraction {
             if let viewRect = controller.capture.activeSelectionViewRect,
                (viewRect.width < 6 || viewRect.height < 6) {
@@ -565,6 +625,9 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         dragInteraction = nil
         controller.capture.isDraggingSelection = false
         updateHoverCursor(for: event)
+        if wasPanning {
+            scheduleAccessibilityValueChanged()
+        }
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -580,6 +643,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         let topLeftPt = CGPoint(x: pt.x, y: bounds.height - pt.y)
         controller.zoom(by: factor, anchorInView: topLeftPt)
         needsDisplay = true
+        scheduleAccessibilityValueChanged()
     }
 
     override func magnify(with event: NSEvent) {
@@ -588,6 +652,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         let factor = max(0.2, 1.0 + Double(event.magnification))
         controller.zoom(by: factor, anchorInView: topLeftPt)
         needsDisplay = true
+        scheduleAccessibilityValueChanged()
     }
 
     // MARK: - MTKViewDelegate

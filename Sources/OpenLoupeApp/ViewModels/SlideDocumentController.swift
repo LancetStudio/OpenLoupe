@@ -134,10 +134,60 @@ public final class SlideDocumentController {
     @ObservationIgnored private var overviewTask: Task<Void, Never>?
     @ObservationIgnored private var associatedImagesTask: Task<Void, Never>?
     @ObservationIgnored private var autoContrastTask: Task<Void, Never>?
+    @ObservationIgnored private var activeAutoContrastRequestID: UInt64 = 0
     @ObservationIgnored private var soloBackupVisibility: [Int: Bool]?
-    @ObservationIgnored private var pendingAutoFit = false
+    @ObservationIgnored private var awaitingInitialAutoFit = false
+    @ObservationIgnored private var autoFitSettleGeneration: UInt64?
+    @ObservationIgnored private var autoFitSettleID: UInt64 = 0
+    @ObservationIgnored private var autoFitSettleTask: Task<Void, Never>?
     @ObservationIgnored private var canvasRenderHook: (() -> Void)?
+    @ObservationIgnored private var pendingCoalescedUndo: PendingCoalescedChannelUndo?
+    @ObservationIgnored private var activeSliderDrag: ActiveChannelSliderDrag?
     private static let customChannelNamesDefaultsKey = "OpenLoupe.CustomChannelNames.v1"
+
+    private enum ActiveChannelSliderDrag {
+        case levels(channelID: Int, initialMin: Float, initialMax: Float, generation: UInt64)
+        case gamma(channelID: Int, initialGamma: Float, generation: UInt64)
+    }
+
+    private struct ChannelLevelDelta: Equatable {
+        let id: Int
+        let minLevel: Float
+        let maxLevel: Float
+    }
+
+    private struct ChannelDisplayValues: Equatable {
+        let color: SIMD3<Float>
+        let isVisible: Bool
+        let minLevel: Float
+        let maxLevel: Float
+        let gamma: Float
+    }
+
+    private struct ChannelVisibilityState: Equatable {
+        let visibilityByID: [Int: Bool]
+        let soloedChannelID: Int?
+        let soloBackupVisibility: [Int: Bool]?
+    }
+
+    private struct ChannelResetDisplaySnapshot: Equatable {
+        let valuesByID: [Int: ChannelDisplayValues]
+        let soloedChannelID: Int?
+        let soloBackupVisibility: [Int: Bool]?
+    }
+
+    private enum PendingCoalescedChannelUndo {
+        case color(channelID: Int, initialColor: SIMD3<Float>, generation: UInt64, task: Task<Void, Never>)
+        case levels(channelID: Int, initialMin: Float, initialMax: Float, generation: UInt64, task: Task<Void, Never>)
+        case gamma(channelID: Int, initialGamma: Float, generation: UInt64, task: Task<Void, Never>)
+
+        var task: Task<Void, Never> {
+            switch self {
+            case .color(_, _, _, let t), .levels(_, _, _, _, let t), .gamma(_, _, _, let t):
+                return t
+            }
+        }
+    }
 
     public init() {
         capture.attach(to: self)
@@ -147,12 +197,60 @@ public final class SlideDocumentController {
         self.canvasRenderHook = hook
     }
 
+    public var isMinimapVisible: Bool {
+        showHUD && showMinimap
+    }
+
+    public func toggleMinimap() {
+        if !showHUD {
+            showHUD = true
+            showMinimap = true
+        } else {
+            showMinimap.toggle()
+        }
+    }
+
+    public func setMinimapVisible(_ visible: Bool) {
+        if visible {
+            showHUD = true
+            showMinimap = true
+        } else {
+            showMinimap = false
+        }
+    }
+
+    public func cancelAutoFit() {
+        awaitingInitialAutoFit = false
+        autoFitSettleGeneration = nil
+        autoFitSettleID &+= 1
+        autoFitSettleTask?.cancel()
+        autoFitSettleTask = nil
+    }
+
+    private func startAutoFitSettleWindow(for generation: UInt64) {
+        autoFitSettleGeneration = generation
+        autoFitSettleID &+= 1
+        let token = autoFitSettleID
+        autoFitSettleTask?.cancel()
+        autoFitSettleTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard let self, !Task.isCancelled, self.autoFitSettleID == token else { return }
+            self.autoFitSettleGeneration = nil
+            self.autoFitSettleTask = nil
+        }
+    }
+
     public func updateCanvasSize(_ newSize: CGSize) {
         guard newSize.width > 10 && newSize.height > 10 && newSize != canvasPointSize else { return }
         canvasPointSize = newSize
-        if pendingAutoFit && metadata != nil {
-            pendingAutoFit = false
-            fitToWindow()
+        guard metadata != nil else { return }
+        if awaitingInitialAutoFit {
+            awaitingInitialAutoFit = false
+            fitToWindow(cancelPendingAutoFit: false)
+            capture.handleSlideViewportAutoFitted()
+            startAutoFitSettleWindow(for: slideGeneration)
+        } else if autoFitSettleGeneration == slideGeneration {
+            fitToWindow(cancelPendingAutoFit: false)
             capture.handleSlideViewportAutoFitted()
         }
     }
@@ -191,14 +289,9 @@ public final class SlideDocumentController {
 
     public func openSlide(at url: URL, companionDirectoryURL: URL? = nil) {
         openTask?.cancel()
-        overviewTask?.cancel()
-        associatedImagesTask?.cancel()
-        autoContrastTask?.cancel()
-        isComputingAutoContrast = false
+        cancelActiveAutoContrast()
         errorMessage = nil
         isLoading = true
-        soloBackupVisibility = nil
-        soloedChannelID = nil
 
         let targetURL = url
         let companionURL = companionDirectoryURL
@@ -210,6 +303,12 @@ public final class SlideDocumentController {
                 }.value
 
                 guard !Task.isCancelled else { return }
+                self.overviewTask?.cancel()
+                self.associatedImagesTask?.cancel()
+                self.cancelActiveAutoContrast()
+                self.discardPendingCoalescedUndo()
+                self.undoManager?.removeAllActions(withTarget: self)
+
                 let oldCache = self.tileCache
                 self.tileCache = TileCache(maxBytes: 512 * 1024 * 1024)
                 Task { await oldCache.removeAll() }
@@ -226,21 +325,25 @@ public final class SlideDocumentController {
                 self.reader = openedReader
                 self.metadata = openedReader.metadata
                 self.channelSettings = nextSettings
+                self.soloBackupVisibility = nil
+                self.soloedChannelID = nil
                 self.overviewImage = nil
                 self.associatedImages = [:]
                 self.slideGeneration &+= 1
                 self.inspectorTab = nextShowInspector ? .channels : .info
                 self.showInspector = nextShowInspector
                 self.isLoading = false
-                self.pendingAutoFit = true
+                self.cancelAutoFit()
                 self.capture.handleSlideOpened()
 
                 if self.canvasPointSize.width > 10 && self.canvasPointSize.height > 10 {
-                    self.fitToWindow()
+                    self.fitToWindow(cancelPendingAutoFit: false)
                     self.capture.handleSlideViewportAutoFitted()
-                    if !inspectorWillResizeCanvas {
-                        self.pendingAutoFit = false
+                    if inspectorWillResizeCanvas {
+                        self.startAutoFitSettleWindow(for: self.slideGeneration)
                     }
+                } else {
+                    self.awaitingInitialAutoFit = true
                 }
 
                 self.recordRecentSlide(
@@ -292,9 +395,11 @@ public final class SlideDocumentController {
         openTask?.cancel()
         overviewTask?.cancel()
         associatedImagesTask?.cancel()
-        autoContrastTask?.cancel()
-        isComputingAutoContrast = false
-        pendingAutoFit = false
+        cancelActiveAutoContrast()
+        discardPendingCoalescedUndo()
+        undoManager?.removeAllActions(withTarget: self)
+        isLoading = false
+        cancelAutoFit()
         showExportSheet = false
         capture.handleSlideClosed()
         canvasPointSize = .zero
@@ -339,6 +444,16 @@ public final class SlideDocumentController {
     // MARK: - Viewport Controls
 
     public static let defaultMagnificationPresets: [Double] = SlideMagnification.defaultPresets
+    public static let zoomInStepFactor: Double = 1.5
+    public static let zoomOutStepFactor: Double = 1.0 / 1.5
+
+    public func zoomIn() {
+        zoom(by: Self.zoomInStepFactor)
+    }
+
+    public func zoomOut() {
+        zoom(by: Self.zoomOutStepFactor)
+    }
 
     private var scaleBounds: (min: Double, max: Double) {
         guard let meta = metadata else { return (0.002, 25.0) }
@@ -349,8 +464,11 @@ public final class SlideDocumentController {
         return (minScale, maxScale)
     }
 
-    public func fitToWindow() {
+    public func fitToWindow(cancelPendingAutoFit: Bool = true) {
         guard let meta = metadata else { return }
+        if cancelPendingAutoFit {
+            cancelAutoFit()
+        }
         let viewW = max(200.0, Double(canvasPointSize.width))
         let viewH = max(200.0, Double(canvasPointSize.height))
         let padFactor = 0.94
@@ -372,7 +490,7 @@ public final class SlideDocumentController {
             return false
         }
         let newScale = min(max(proposedScale, bounds.min), bounds.max)
-        pendingAutoFit = false
+        cancelAutoFit()
         viewport.centerX = Double(centerL0.x)
         viewport.centerY = Double(centerL0.y)
         viewport.scale = newScale
@@ -385,7 +503,7 @@ public final class SlideDocumentController {
 
     public func setScale(_ proposedScale: Double, anchorInView: CGPoint? = nil) {
         guard metadata != nil, proposedScale.isFinite, proposedScale > 0 else { return }
-        pendingAutoFit = false
+        cancelAutoFit()
         let oldScale = viewport.scale
         let bounds = scaleBounds
         let newScale = min(max(proposedScale, bounds.min), bounds.max)
@@ -440,7 +558,7 @@ public final class SlideDocumentController {
 
     public func pan(deltaViewPoints: CGSize) {
         guard metadata != nil else { return }
-        pendingAutoFit = false
+        cancelAutoFit()
         let s = max(viewport.scale, 1e-6)
         viewport.centerX -= Double(deltaViewPoints.width) / s
         viewport.centerY -= Double(deltaViewPoints.height) / s
@@ -450,7 +568,7 @@ public final class SlideDocumentController {
 
     public func jumpToNormalizedPoint(_ norm: CGPoint) {
         guard let meta = metadata else { return }
-        pendingAutoFit = false
+        cancelAutoFit()
         viewport.centerX = Double(min(max(norm.x, 0), 1)) * Double(meta.baseWidth)
         viewport.centerY = Double(min(max(norm.y, 0), 1)) * Double(meta.baseHeight)
         clampViewportCenter()
@@ -487,78 +605,497 @@ public final class SlideDocumentController {
         return SlideCompositor.niceScaleBar(micronsPerPixel: screenMPP, targetPixels: 130.0)
     }
 
-    // MARK: - Fluorescence Channel Controls
+    // MARK: - Fluorescence Channel Controls & Synchronous Undo/Redo
 
     public func isChannelSoloed(id: Int) -> Bool {
         soloedChannelID == id
     }
 
-    private func applyChannelSettingsSnapshot(_ snapshot: [ChannelDisplaySetting], actionName: String) {
-        let previous = channelSettings
-        let gen = slideGeneration
-        channelSettings = snapshot
-        soloBackupVisibility = nil
-        soloedChannelID = nil
-        requestRender()
-        refreshOverviewForCurrentChannels()
+    private func cancelActiveAutoContrast() {
+        activeAutoContrastRequestID &+= 1
+        autoContrastTask?.cancel()
+        autoContrastTask = nil
+        isComputingAutoContrast = false
+    }
 
+    private func discardPendingCoalescedUndo() {
+        pendingCoalescedUndo?.task.cancel()
+        pendingCoalescedUndo = nil
+        activeSliderDrag = nil
+    }
+
+    public func flushPendingChannelEdits() {
+        flushPendingCoalescedUndo()
+    }
+
+    private func flushPendingCoalescedUndo() {
+        if let drag = activeSliderDrag {
+            activeSliderDrag = nil
+            switch drag {
+            case .levels(let channelID, let initialMin, let initialMax, let gen):
+                if gen == slideGeneration,
+                   let ch = channelSettings.first(where: { $0.id == channelID }),
+                   abs(ch.minLevel - initialMin) > 1e-6 || abs(ch.maxLevel - initialMax) > 1e-6 {
+                    let previous = [ChannelLevelDelta(id: channelID, minLevel: initialMin, maxLevel: initialMax)]
+                    registerChannelLevelsUndo(
+                        previousLevels: previous,
+                        actionName: OpenLoupeLocalization.string("Adjust Channel Contrast"),
+                        generation: gen
+                    )
+                }
+            case .gamma(let channelID, let initialGamma, let gen):
+                if gen == slideGeneration,
+                   let ch = channelSettings.first(where: { $0.id == channelID }),
+                   abs(ch.gamma - initialGamma) > 1e-6 {
+                    registerChannelGammaUndo(id: channelID, previousGamma: initialGamma, generation: gen)
+                }
+            }
+        }
+        guard let pending = pendingCoalescedUndo else { return }
+        pendingCoalescedUndo = nil
+        pending.task.cancel()
+        switch pending {
+        case .color(let channelID, let initialColor, let gen, _):
+            guard gen == slideGeneration,
+                  let current = channelSettings.first(where: { $0.id == channelID })?.color,
+                  !colorsApproximatelyEqual(current, initialColor) else { return }
+            registerChannelColorUndo(id: channelID, previousColor: initialColor, generation: gen)
+        case .levels(let channelID, let initialMin, let initialMax, let gen, _):
+            guard gen == slideGeneration,
+                  let ch = channelSettings.first(where: { $0.id == channelID }),
+                  abs(ch.minLevel - initialMin) > 1e-6 || abs(ch.maxLevel - initialMax) > 1e-6 else { return }
+            let previous = [ChannelLevelDelta(id: channelID, minLevel: initialMin, maxLevel: initialMax)]
+            registerChannelLevelsUndo(
+                previousLevels: previous,
+                actionName: OpenLoupeLocalization.string("Adjust Channel Contrast"),
+                generation: gen
+            )
+        case .gamma(let channelID, let initialGamma, let gen, _):
+            guard gen == slideGeneration,
+                  let ch = channelSettings.first(where: { $0.id == channelID }),
+                  abs(ch.gamma - initialGamma) > 1e-6 else { return }
+            registerChannelGammaUndo(id: channelID, previousGamma: initialGamma, generation: gen)
+        }
+    }
+
+    private func colorsApproximatelyEqual(_ a: SIMD3<Float>, _ b: SIMD3<Float>) -> Bool {
+        abs(a.x - b.x) < 1e-4 && abs(a.y - b.y) < 1e-4 && abs(a.z - b.z) < 1e-4
+    }
+
+    private func currentVisibilityState() -> ChannelVisibilityState {
+        var map: [Int: Bool] = [:]
+        map.reserveCapacity(channelSettings.count)
+        for ch in channelSettings {
+            map[ch.id] = ch.isVisible
+        }
+        return ChannelVisibilityState(
+            visibilityByID: map,
+            soloedChannelID: soloedChannelID,
+            soloBackupVisibility: soloBackupVisibility
+        )
+    }
+
+    private func currentResetDisplaySnapshot() -> ChannelResetDisplaySnapshot {
+        var map: [Int: ChannelDisplayValues] = [:]
+        map.reserveCapacity(channelSettings.count)
+        for ch in channelSettings {
+            map[ch.id] = ChannelDisplayValues(
+                color: ch.color,
+                isVisible: ch.isVisible,
+                minLevel: ch.minLevel,
+                maxLevel: ch.maxLevel,
+                gamma: ch.gamma
+            )
+        }
+        return ChannelResetDisplaySnapshot(
+            valuesByID: map,
+            soloedChannelID: soloedChannelID,
+            soloBackupVisibility: soloBackupVisibility
+        )
+    }
+
+    private func registerSynchronousUndo(
+        generation: UInt64,
+        actionName: String,
+        perform: @escaping @MainActor (SlideDocumentController) -> Void
+    ) {
         undoManager?.registerUndo(withTarget: self) { target in
-            Task { @MainActor in
-                guard target.slideGeneration == gen else { return }
-                target.applyChannelSettingsSnapshot(previous, actionName: actionName)
+            MainActor.assumeIsolated {
+                guard target.slideGeneration == generation else { return }
+                perform(target)
             }
         }
         undoManager?.setActionName(actionName)
     }
 
-    public func toggleChannelVisibility(id: Int) {
-        guard let idx = channelSettings.firstIndex(where: { $0.id == id }) else { return }
-        soloBackupVisibility = nil
-        soloedChannelID = nil
-        channelSettings[idx].isVisible.toggle()
+    private func applyChannelLevelsDelta(_ targetLevels: [ChannelLevelDelta], actionName: String) {
+        flushPendingCoalescedUndo()
+        cancelActiveAutoContrast()
+        let gen = slideGeneration
+        var previousLevels: [ChannelLevelDelta] = []
+        previousLevels.reserveCapacity(targetLevels.count)
+
+        for entry in targetLevels {
+            guard let idx = channelSettings.firstIndex(where: { $0.id == entry.id }) else { continue }
+            let oldMin = channelSettings[idx].minLevel
+            let oldMax = channelSettings[idx].maxLevel
+            if abs(oldMin - entry.minLevel) > 1e-6 || abs(oldMax - entry.maxLevel) > 1e-6 {
+                previousLevels.append(ChannelLevelDelta(id: entry.id, minLevel: oldMin, maxLevel: oldMax))
+                channelSettings[idx].minLevel = entry.minLevel
+                channelSettings[idx].maxLevel = entry.maxLevel
+            }
+        }
+        guard !previousLevels.isEmpty else { return }
+
         requestRender()
         refreshOverviewForCurrentChannels()
+        registerChannelLevelsUndo(previousLevels: previousLevels, actionName: actionName, generation: gen)
+    }
+
+    private func registerChannelLevelsUndo(
+        previousLevels: [ChannelLevelDelta],
+        actionName: String,
+        generation: UInt64
+    ) {
+        registerSynchronousUndo(generation: generation, actionName: actionName) { target in
+            target.applyChannelLevelsDelta(previousLevels, actionName: actionName)
+        }
+    }
+
+    private func applyChannelGamma(id: Int, gamma: Float, actionName: String) {
+        flushPendingCoalescedUndo()
+        guard let idx = channelSettings.firstIndex(where: { $0.id == id }) else { return }
+        let oldGamma = channelSettings[idx].gamma
+        guard abs(oldGamma - gamma) > 1e-6 else { return }
+        let gen = slideGeneration
+        channelSettings[idx].gamma = gamma
+        requestRender()
+        refreshOverviewForCurrentChannels()
+        registerChannelGammaUndo(id: id, previousGamma: oldGamma, generation: gen)
+    }
+
+    private func registerChannelGammaUndo(id: Int, previousGamma: Float, generation: UInt64) {
+        let actionName = OpenLoupeLocalization.string("Adjust Channel Gamma")
+        registerSynchronousUndo(generation: generation, actionName: actionName) { target in
+            target.applyChannelGamma(id: id, gamma: previousGamma, actionName: actionName)
+        }
+    }
+
+    private func applyChannelColor(id: Int, color: SIMD3<Float>) {
+        flushPendingCoalescedUndo()
+        guard let idx = channelSettings.firstIndex(where: { $0.id == id }) else { return }
+        let oldColor = channelSettings[idx].color
+        guard !colorsApproximatelyEqual(oldColor, color) else { return }
+        let gen = slideGeneration
+        channelSettings[idx].color = color
+        requestRender()
+        refreshOverviewForCurrentChannels()
+        registerChannelColorUndo(id: id, previousColor: oldColor, generation: gen)
+    }
+
+    private func registerChannelColorUndo(id: Int, previousColor: SIMD3<Float>, generation: UInt64) {
+        let actionName = OpenLoupeLocalization.string("Change Channel Color")
+        registerSynchronousUndo(generation: generation, actionName: actionName) { target in
+            target.applyChannelColor(id: id, color: previousColor)
+        }
+    }
+
+    private func applyVisibilityState(_ targetState: ChannelVisibilityState, actionName: String) {
+        flushPendingCoalescedUndo()
+        let previousState = currentVisibilityState()
+        guard previousState != targetState else { return }
+        let gen = slideGeneration
+
+        for i in channelSettings.indices {
+            if let visible = targetState.visibilityByID[channelSettings[i].id] {
+                channelSettings[i].isVisible = visible
+            }
+        }
+        soloedChannelID = targetState.soloedChannelID
+        soloBackupVisibility = targetState.soloBackupVisibility
+        requestRender()
+        refreshOverviewForCurrentChannels()
+
+        registerSynchronousUndo(generation: gen, actionName: actionName) { target in
+            target.applyVisibilityState(previousState, actionName: actionName)
+        }
+    }
+
+    private func applyResetDisplaySnapshot(_ targetSnapshot: ChannelResetDisplaySnapshot, actionName: String) {
+        flushPendingCoalescedUndo()
+        cancelActiveAutoContrast()
+        let previousSnapshot = currentResetDisplaySnapshot()
+        guard previousSnapshot != targetSnapshot else { return }
+        let gen = slideGeneration
+
+        for i in channelSettings.indices {
+            guard let target = targetSnapshot.valuesByID[channelSettings[i].id] else { continue }
+            channelSettings[i].color = target.color
+            channelSettings[i].isVisible = target.isVisible
+            channelSettings[i].minLevel = target.minLevel
+            channelSettings[i].maxLevel = target.maxLevel
+            channelSettings[i].gamma = target.gamma
+        }
+        soloedChannelID = targetSnapshot.soloedChannelID
+        soloBackupVisibility = targetSnapshot.soloBackupVisibility
+        requestRender()
+        refreshOverviewForCurrentChannels()
+
+        registerSynchronousUndo(generation: gen, actionName: actionName) { target in
+            target.applyResetDisplaySnapshot(previousSnapshot, actionName: actionName)
+        }
+    }
+
+    public func setChannelColor(id: Int, color: SIMD3<Float>) {
+        guard !isLoading else { return }
+        applyChannelColor(id: id, color: color)
+    }
+
+    public func setChannelColorLive(id: Int, color: SIMD3<Float>) {
+        guard !isLoading, let idx = channelSettings.firstIndex(where: { $0.id == id }) else { return }
+        let currentColor = channelSettings[idx].color
+        guard !colorsApproximatelyEqual(currentColor, color) else { return }
+
+        let gen = slideGeneration
+        let initialColor: SIMD3<Float>
+        if case .color(let existingID, let existingInitial, let existingGen, let existingTask) = pendingCoalescedUndo,
+           existingID == id, existingGen == gen {
+            existingTask.cancel()
+            initialColor = existingInitial
+        } else {
+            flushPendingCoalescedUndo()
+            initialColor = currentColor
+        }
+
+        channelSettings[idx].color = color
+        requestRender()
+        refreshOverviewForCurrentChannels()
+
+        let task = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard let self, !Task.isCancelled else { return }
+            self.flushPendingCoalescedUndo()
+        }
+        pendingCoalescedUndo = .color(channelID: id, initialColor: initialColor, generation: gen, task: task)
+    }
+
+    public func beginChannelLevelDrag(id: Int) {
+        guard !isLoading, let ch = channelSettings.first(where: { $0.id == id }) else { return }
+        cancelActiveAutoContrast()
+        let gen = slideGeneration
+        if case .levels(let existingID, let prevMin, let prevMax, let existingGen, let existingTask) = pendingCoalescedUndo,
+           existingID == id, existingGen == gen {
+            // Track-click delivered `binding.set` right before `onEditingChanged(true)`: promote cleanly into one drag.
+            existingTask.cancel()
+            pendingCoalescedUndo = nil
+            activeSliderDrag = .levels(channelID: id, initialMin: prevMin, initialMax: prevMax, generation: gen)
+            return
+        }
+        flushPendingCoalescedUndo()
+        activeSliderDrag = .levels(channelID: id, initialMin: ch.minLevel, initialMax: ch.maxLevel, generation: gen)
+    }
+
+    public func updateChannelLevelsLive(id: Int, minLevel: Float? = nil, maxLevel: Float? = nil) {
+        guard !isLoading, let idx = channelSettings.firstIndex(where: { $0.id == id }) else { return }
+        let oldMin = channelSettings[idx].minLevel
+        let oldMax = channelSettings[idx].maxLevel
+        let nextMin = minLevel ?? oldMin
+        let nextMax = maxLevel ?? oldMax
+        guard abs(nextMin - oldMin) > 1e-6 || abs(nextMax - oldMax) > 1e-6 else { return }
+
+        cancelActiveAutoContrast()
+        let gen = slideGeneration
+
+        if case .levels(let dragID, _, _, let dragGen) = activeSliderDrag,
+           dragID == id, dragGen == gen {
+            channelSettings[idx].minLevel = nextMin
+            channelSettings[idx].maxLevel = nextMax
+            requestRender()
+            refreshOverviewForCurrentChannels()
+            return
+        }
+
+        let initialMin: Float
+        let initialMax: Float
+        if case .levels(let existingID, let prevMin, let prevMax, let existingGen, let existingTask) = pendingCoalescedUndo,
+           existingID == id, existingGen == gen {
+            existingTask.cancel()
+            initialMin = prevMin
+            initialMax = prevMax
+        } else {
+            flushPendingCoalescedUndo()
+            initialMin = oldMin
+            initialMax = oldMax
+        }
+        channelSettings[idx].minLevel = nextMin
+        channelSettings[idx].maxLevel = nextMax
+        requestRender()
+        refreshOverviewForCurrentChannels()
+
+        let task = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard let self, !Task.isCancelled else { return }
+            self.flushPendingCoalescedUndo()
+        }
+        pendingCoalescedUndo = .levels(channelID: id, initialMin: initialMin, initialMax: initialMax, generation: gen, task: task)
+    }
+
+    public func endChannelLevelDrag(id: Int) {
+        guard case .levels(let dragID, let initialMin, let initialMax, let dragGen) = activeSliderDrag,
+              dragID == id else { return }
+        activeSliderDrag = nil
+        guard dragGen == slideGeneration,
+              let ch = channelSettings.first(where: { $0.id == id }),
+              abs(ch.minLevel - initialMin) > 1e-6 || abs(ch.maxLevel - initialMax) > 1e-6 else { return }
+        let previous = [ChannelLevelDelta(id: id, minLevel: initialMin, maxLevel: initialMax)]
+        registerChannelLevelsUndo(
+            previousLevels: previous,
+            actionName: OpenLoupeLocalization.string("Adjust Channel Contrast"),
+            generation: dragGen
+        )
+    }
+
+    public func beginChannelGammaDrag(id: Int) {
+        guard !isLoading, let ch = channelSettings.first(where: { $0.id == id }) else { return }
+        let gen = slideGeneration
+        if case .gamma(let existingID, let prevGamma, let existingGen, let existingTask) = pendingCoalescedUndo,
+           existingID == id, existingGen == gen {
+            existingTask.cancel()
+            pendingCoalescedUndo = nil
+            activeSliderDrag = .gamma(channelID: id, initialGamma: prevGamma, generation: gen)
+            return
+        }
+        flushPendingCoalescedUndo()
+        activeSliderDrag = .gamma(channelID: id, initialGamma: ch.gamma, generation: gen)
+    }
+
+    public func updateChannelGammaLive(id: Int, gamma: Float) {
+        guard !isLoading, let idx = channelSettings.firstIndex(where: { $0.id == id }) else { return }
+        let oldGamma = channelSettings[idx].gamma
+        guard abs(gamma - oldGamma) > 1e-6 else { return }
+        let gen = slideGeneration
+
+        if case .gamma(let dragID, _, let dragGen) = activeSliderDrag,
+           dragID == id, dragGen == gen {
+            channelSettings[idx].gamma = gamma
+            requestRender()
+            refreshOverviewForCurrentChannels()
+            return
+        }
+
+        let initialGamma: Float
+        if case .gamma(let existingID, let prevGamma, let existingGen, let existingTask) = pendingCoalescedUndo,
+           existingID == id, existingGen == gen {
+            existingTask.cancel()
+            initialGamma = prevGamma
+        } else {
+            flushPendingCoalescedUndo()
+            initialGamma = oldGamma
+        }
+        channelSettings[idx].gamma = gamma
+        requestRender()
+        refreshOverviewForCurrentChannels()
+
+        let task = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard let self, !Task.isCancelled else { return }
+            self.flushPendingCoalescedUndo()
+        }
+        pendingCoalescedUndo = .gamma(channelID: id, initialGamma: initialGamma, generation: gen, task: task)
+    }
+
+    public func endChannelGammaDrag(id: Int) {
+        guard case .gamma(let dragID, let initialGamma, let dragGen) = activeSliderDrag,
+              dragID == id else { return }
+        activeSliderDrag = nil
+        guard dragGen == slideGeneration,
+              let ch = channelSettings.first(where: { $0.id == id }),
+              abs(ch.gamma - initialGamma) > 1e-6 else { return }
+        registerChannelGammaUndo(id: id, previousGamma: initialGamma, generation: dragGen)
+    }
+
+    public func toggleChannelVisibility(id: Int) {
+        guard !isLoading, let idx = channelSettings.firstIndex(where: { $0.id == id }) else { return }
+        var nextMap = currentVisibilityState().visibilityByID
+        nextMap[id] = !channelSettings[idx].isVisible
+        let nextState = ChannelVisibilityState(
+            visibilityByID: nextMap,
+            soloedChannelID: nil,
+            soloBackupVisibility: nil
+        )
+        applyVisibilityState(nextState, actionName: OpenLoupeLocalization.string("Toggle Channel Visibility"))
     }
 
     public func soloChannel(id: Int) {
+        guard !isLoading else { return }
         let visibleIDs = channelSettings.filter(\.isVisible).map(\.id)
+        let nextState: ChannelVisibilityState
         if visibleIDs == [id], let backup = soloBackupVisibility {
-            // Un-solo: restore previous visibility
-            for i in channelSettings.indices {
-                channelSettings[i].isVisible = backup[channelSettings[i].id] ?? true
+            var restored: [Int: Bool] = [:]
+            for ch in channelSettings {
+                restored[ch.id] = backup[ch.id] ?? true
             }
-            soloBackupVisibility = nil
-            soloedChannelID = nil
+            nextState = ChannelVisibilityState(
+                visibilityByID: restored,
+                soloedChannelID: nil,
+                soloBackupVisibility: nil
+            )
         } else {
-            if soloBackupVisibility == nil {
+            let backup: [Int: Bool]
+            if let existing = soloBackupVisibility {
+                backup = existing
+            } else {
                 var snapshot: [Int: Bool] = [:]
                 for ch in channelSettings { snapshot[ch.id] = ch.isVisible }
-                soloBackupVisibility = snapshot
+                backup = snapshot
             }
-            for i in channelSettings.indices {
-                channelSettings[i].isVisible = (channelSettings[i].id == id)
+            var soloMap: [Int: Bool] = [:]
+            for ch in channelSettings {
+                soloMap[ch.id] = (ch.id == id)
             }
-            soloedChannelID = id
+            nextState = ChannelVisibilityState(
+                visibilityByID: soloMap,
+                soloedChannelID: id,
+                soloBackupVisibility: backup
+            )
         }
-        requestRender()
-        refreshOverviewForCurrentChannels()
+        applyVisibilityState(nextState, actionName: OpenLoupeLocalization.string("Solo Channel"))
     }
 
     public func showAllChannels() {
-        soloBackupVisibility = nil
-        soloedChannelID = nil
-        for i in channelSettings.indices {
-            channelSettings[i].isVisible = true
+        guard !isLoading else { return }
+        var allOn: [Int: Bool] = [:]
+        for ch in channelSettings {
+            allOn[ch.id] = true
         }
-        requestRender()
-        refreshOverviewForCurrentChannels()
+        let nextState = ChannelVisibilityState(
+            visibilityByID: allOn,
+            soloedChannelID: nil,
+            soloBackupVisibility: nil
+        )
+        applyVisibilityState(nextState, actionName: OpenLoupeLocalization.string("Show All Channels"))
     }
 
     public func resetAllChannels() {
-        guard let meta = metadata else { return }
-        var defaults = ChannelDisplaySetting.defaultSettings(for: meta.channels)
-        applySavedCustomChannelNames(to: &defaults, slideKey: meta.sourceURL.standardizedFileURL.path)
-        applyChannelSettingsSnapshot(defaults, actionName: OpenLoupeLocalization.string("Reset Channels"))
+        guard !isLoading, let meta = metadata else { return }
+        let defaults = ChannelDisplaySetting.defaultSettings(for: meta.channels)
+        var valuesByID: [Int: ChannelDisplayValues] = [:]
+        valuesByID.reserveCapacity(defaults.count)
+        for ch in defaults {
+            valuesByID[ch.id] = ChannelDisplayValues(
+                color: ch.color,
+                isVisible: ch.isVisible,
+                minLevel: ch.minLevel,
+                maxLevel: ch.maxLevel,
+                gamma: ch.gamma
+            )
+        }
+        let targetSnapshot = ChannelResetDisplaySnapshot(
+            valuesByID: valuesByID,
+            soloedChannelID: nil,
+            soloBackupVisibility: nil
+        )
+        applyResetDisplaySnapshot(targetSnapshot, actionName: OpenLoupeLocalization.string("Reset Channels"))
     }
 
     public func renameChannel(id: Int, newName: String) {
@@ -622,8 +1159,10 @@ public final class SlideDocumentController {
     }
 
     public func applyAutoContrast() {
-        guard let reader, !isComputingAutoContrast else { return }
-        autoContrastTask?.cancel()
+        guard let reader, !isLoading, !isComputingAutoContrast else { return }
+        flushPendingCoalescedUndo()
+        cancelActiveAutoContrast()
+        let requestID = activeAutoContrastRequestID
         isComputingAutoContrast = true
         let current = channelSettings
         let initialLevelsByID = Dictionary(
@@ -635,8 +1174,9 @@ public final class SlideDocumentController {
             : nil
         autoContrastTask = Task {
             defer {
-                if gen == self.slideGeneration {
+                if requestID == self.activeAutoContrastRequestID {
                     self.isComputingAutoContrast = false
+                    self.autoContrastTask = nil
                 }
             }
             do {
@@ -647,30 +1187,36 @@ public final class SlideDocumentController {
                         visibleRectInLevel0: visibleRect
                     )
                 }.value
-                guard !Task.isCancelled, gen == self.slideGeneration else { return }
+                guard !Task.isCancelled,
+                      gen == self.slideGeneration,
+                      requestID == self.activeAutoContrastRequestID else { return }
                 let computedByID = Dictionary(uniqueKeysWithValues: auto.map { ($0.id, $0) })
-                var merged = self.channelSettings
-                for idx in merged.indices {
-                    let chID = merged[idx].id
-                    guard let computed = computedByID[chID],
-                          let initial = initialLevelsByID[chID] else { continue }
-                    // Preserve any user edits made while auto-contrast was running (visibility, color, gamma,
-                    // custom channel name, or manual min/max slider adjustments).
-                    let unchangedMin = abs(merged[idx].minLevel - initial.min) < 1e-6
-                    let unchangedMax = abs(merged[idx].maxLevel - initial.max) < 1e-6
+                var deltas: [ChannelLevelDelta] = []
+                deltas.reserveCapacity(self.channelSettings.count)
+                for ch in self.channelSettings {
+                    guard let computed = computedByID[ch.id],
+                          let initial = initialLevelsByID[ch.id] else { continue }
+                    // Preserve any manual min/max edits made while auto-contrast was running.
+                    let unchangedMin = abs(ch.minLevel - initial.min) < 1e-6
+                    let unchangedMax = abs(ch.maxLevel - initial.max) < 1e-6
                     if unchangedMin && unchangedMax {
-                        merged[idx].minLevel = computed.minLevel
-                        merged[idx].maxLevel = computed.maxLevel
+                        deltas.append(ChannelLevelDelta(
+                            id: ch.id,
+                            minLevel: computed.minLevel,
+                            maxLevel: computed.maxLevel
+                        ))
                     }
                 }
-                self.applyChannelSettingsSnapshot(
-                    merged,
+                self.applyChannelLevelsDelta(
+                    deltas,
                     actionName: OpenLoupeLocalization.string("Auto Contrast")
                 )
             } catch is CancellationError {
-                // Cancelled cleanly when switching slides
+                // Cancelled cleanly when switching slides or superseded by reset/edit
             } catch {
-                guard !Task.isCancelled, gen == self.slideGeneration else { return }
+                guard !Task.isCancelled,
+                      gen == self.slideGeneration,
+                      requestID == self.activeAutoContrastRequestID else { return }
                 self.capture.showToast(
                     title: OpenLoupeLocalization.string("Auto Contrast Failed"),
                     subtitle: error.localizedDescription,

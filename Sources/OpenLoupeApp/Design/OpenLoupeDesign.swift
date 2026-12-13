@@ -270,21 +270,24 @@ struct InteractiveIconButtonStyle: ButtonStyle {
         @Environment(\.colorSchemeContrast) private var contrast
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+        private var effectiveHovered: Bool { isEnabled && isHovered }
+        private var effectivePressed: Bool { isEnabled && configuration.isPressed }
+
         private var fillStyle: Color {
             if isActive {
-                if configuration.isPressed { return OpenLoupeDesign.primaryTint.opacity(0.28) }
-                if isHovered { return OpenLoupeDesign.primaryTint.opacity(0.22) }
+                if effectivePressed { return OpenLoupeDesign.primaryTint.opacity(0.28) }
+                if effectiveHovered { return OpenLoupeDesign.primaryTint.opacity(0.22) }
                 return OpenLoupeDesign.primaryTint.opacity(0.16)
             }
-            if configuration.isPressed { return Color.primary.opacity(0.16) }
-            if isHovered { return Color.primary.opacity(0.10) }
+            if effectivePressed { return Color.primary.opacity(0.16) }
+            if effectiveHovered { return Color.primary.opacity(0.10) }
             if showsRestingFill { return Color.primary.opacity(0.06) }
             return .clear
         }
 
         private var borderOpacity: Double {
             if isActive { return contrast == .increased ? 0.85 : 0.40 }
-            if contrast == .increased && (isHovered || showsRestingFill) { return 0.35 }
+            if contrast == .increased && (effectiveHovered || showsRestingFill) { return 0.35 }
             return 0
         }
 
@@ -300,9 +303,9 @@ struct InteractiveIconButtonStyle: ButtonStyle {
                 )
                 .contentShape(Capsule())
                 .opacity(isEnabled ? 1.0 : 0.45)
-                .scaleEffect((!reduceMotion && configuration.isPressed) ? 0.96 : 1.0)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: configuration.isPressed)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isHovered)
+                .scaleEffect((!reduceMotion && effectivePressed) ? 0.96 : 1.0)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: effectivePressed)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: effectiveHovered)
                 .onHover { hovering in
                     isHovered = hovering
                 }
@@ -337,9 +340,12 @@ struct InteractiveRowButtonStyle: ButtonStyle {
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         }
 
+        private var effectiveHovered: Bool { isEnabled && isHovered }
+        private var effectivePressed: Bool { isEnabled && configuration.isPressed }
+
         private var backgroundOpacity: Double {
-            if configuration.isPressed { return 0.13 }
-            if isHovered { return 0.085 }
+            if effectivePressed { return 0.13 }
+            if effectiveHovered { return 0.085 }
             return showsRestingFill ? 0.04 : 0.0
         }
 
@@ -348,14 +354,14 @@ struct InteractiveRowButtonStyle: ButtonStyle {
                 .background(shape.fill(Color.primary.opacity(backgroundOpacity)))
                 .overlay(
                     shape.strokeBorder(
-                        Color.primary.opacity(contrast == .increased ? (isHovered ? 0.40 : 0.20) : (isHovered ? 0.10 : 0.0)),
+                        Color.primary.opacity(contrast == .increased ? (effectiveHovered ? 0.40 : 0.20) : (effectiveHovered ? 0.10 : 0.0)),
                         lineWidth: contrast == .increased ? 1.0 : 0.5
                     )
                 )
                 .contentShape(shape)
                 .opacity(isEnabled ? 1.0 : 0.45)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: isHovered)
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: configuration.isPressed)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: effectiveHovered)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: effectivePressed)
                 .onHover { hovering in
                     isHovered = hovering
                 }

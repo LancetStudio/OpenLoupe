@@ -11,6 +11,8 @@ struct ExportSnapshotSheet: View {
     @State private var exportFormat: ExportFormat = .png
     @State private var includeScaleBar: Bool = true
     @State private var exportScope: ExportScope = .viewport
+    @State private var capturedRegionSpec: CaptureTargetSpec?
+    @State private var capturedSlideGeneration: UInt64?
     @State private var isExporting = false
     @State private var exportError: String?
     @State private var exportTask: Task<Void, Never>?
@@ -27,18 +29,29 @@ struct ExportSnapshotSheet: View {
         var id: String { rawValue }
     }
 
-    private var activeRegionSpec: CaptureTargetSpec? {
+    private var canUseMicrons: Bool {
+        controller.capture.canUseMicrons
+    }
+
+    private var scaleBarToggleBinding: Binding<Bool> {
+        Binding(
+            get: { canUseMicrons && includeScaleBar },
+            set: { includeScaleBar = $0 }
+        )
+    }
+
+    private func snapshotCurrentRegionSpec() -> CaptureTargetSpec? {
         guard controller.capture.isOverlayActive, controller.capture.mode != .viewport else { return nil }
-        return controller.capture.resolvedTargetSpec(forceViewport: false)
+        return controller.capture.resolvedTargetSpec(forceViewport: false, requireValidDrafts: true)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: OpenLoupeDesign.sectionSpacing) {
-            Text(exportScope == .selectedRegion && activeRegionSpec != nil ? "Export Selected Region" : "Export Current View")
+            Text(exportScope == .selectedRegion && capturedRegionSpec != nil ? "Export Selected Region" : "Export Current View")
                 .font(OpenLoupeDesign.workspaceTitleFont)
 
             VStack(alignment: .leading, spacing: 14) {
-                if activeRegionSpec != nil {
+                if capturedRegionSpec != nil {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Capture Scope")
                             .font(OpenLoupeDesign.rowDetailFont)
@@ -52,7 +65,7 @@ struct ExportSnapshotSheet: View {
                     }
                 }
 
-                if exportScope == .selectedRegion, let spec = activeRegionSpec {
+                if exportScope == .selectedRegion, let spec = capturedRegionSpec {
                     HStack {
                         Text("Output Dimensions")
                             .font(OpenLoupeDesign.rowDetailFont)
@@ -92,11 +105,11 @@ struct ExportSnapshotSheet: View {
                     Text("Include Calibrated Scale Bar")
                         .font(OpenLoupeDesign.rowTitleFont)
                     Spacer()
-                    Toggle("Include Calibrated Scale Bar", isOn: $includeScaleBar)
+                    Toggle("Include Calibrated Scale Bar", isOn: scaleBarToggleBinding)
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .tint(OpenLoupeDesign.enabledSwitchTint)
-                        .disabled(controller.metadata?.micronsPerPixelX == nil)
+                        .disabled(!canUseMicrons)
                 }
             }
             .workspaceSectionCard()
@@ -136,7 +149,17 @@ struct ExportSnapshotSheet: View {
         .frame(width: 440)
         .background(.background)
         .onAppear {
-            exportScope = activeRegionSpec != nil ? .selectedRegion : .viewport
+            capturedSlideGeneration = controller.slideGeneration
+            capturedRegionSpec = snapshotCurrentRegionSpec()
+            exportScope = capturedRegionSpec != nil ? .selectedRegion : .viewport
+        }
+        .onChange(of: controller.slideGeneration) { _, newGeneration in
+            if let captured = capturedSlideGeneration, newGeneration != captured {
+                exportTask?.cancel()
+                exportTask = nil
+                isExporting = false
+                dismiss()
+            }
         }
         .onDisappear {
             exportTask?.cancel()
@@ -158,12 +181,22 @@ struct ExportSnapshotSheet: View {
     }
 
     private func performExport() {
-        guard let reader = controller.reader, let meta = controller.metadata else { return }
+        guard let capturedGen = capturedSlideGeneration,
+              capturedGen == controller.slideGeneration,
+              let reader = controller.reader,
+              let meta = controller.metadata else {
+            exportError = AppLanguageStore.shared.string("Selection is no longer valid for this slide.")
+            return
+        }
 
         let rectL0: CGRect
         let finalSize: CGSize
         let suffix: String
-        if exportScope == .selectedRegion, let spec = activeRegionSpec {
+        if exportScope == .selectedRegion {
+            guard let spec = capturedRegionSpec else {
+                exportError = AppLanguageStore.shared.string("Selection is no longer valid for this slide.")
+                return
+            }
             rectL0 = spec.level0Rect
             finalSize = CGSize(width: spec.outputWidth, height: spec.outputHeight)
             suffix = spec.descriptor
@@ -184,9 +217,14 @@ struct ExportSnapshotSheet: View {
         panel.nameFieldStringValue = "\(safeStem)_\(suffix).\(ext)"
         guard panel.runModal() == .OK, let destURL = panel.url else { return }
 
+        guard controller.slideGeneration == capturedGen, controller.reader != nil else {
+            exportError = AppLanguageStore.shared.string("Selection is no longer valid for this slide.")
+            return
+        }
+
         let settings = controller.channelSettings
         let asTIFF = (exportFormat == .tiff)
-        let drawBar = includeScaleBar && (meta.micronsPerPixelX ?? 0) > 0
+        let drawBar = includeScaleBar && canUseMicrons
 
         isExporting = true
         exportError = nil

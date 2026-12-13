@@ -5,21 +5,19 @@ import simd
 
 struct InspectorSidebarView: View {
     @Bindable var controller: SlideDocumentController
+    private var languageStore = AppLanguageStore.shared
 
     var body: some View {
         VStack(spacing: 0) {
             VStack(spacing: 10) {
-                Picker("Inspector Section", selection: $controller.inspectorTab) {
-                    Text("Channels")
-                        .frame(maxWidth: .infinity)
-                        .tag(SlideDocumentController.InspectorTab.channels)
-                    Text("Slide Info")
-                        .frame(maxWidth: .infinity)
-                        .tag(SlideDocumentController.InspectorTab.info)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
+                InspectorSectionSegmentedControl(
+                    selection: $controller.inspectorTab,
+                    channelsTitle: languageStore.string("Channels"),
+                    infoTitle: languageStore.string("Slide Info"),
+                    accessibilityLabel: languageStore.string("Inspector Section")
+                )
                 .frame(maxWidth: .infinity)
+                .fixedSize(horizontal: false, vertical: true)
 
                 if controller.inspectorTab == .channels,
                    controller.metadata?.colorMode == .fluorescenceMultiChannel {
@@ -33,7 +31,7 @@ struct InspectorSidebarView: View {
                         .frame(maxWidth: .infinity)
                     }
                     .prominentCapsuleActionButton(controlSize: .regular)
-                    .disabled(controller.isComputingAutoContrast)
+                    .disabled(controller.isLoading || controller.isComputingAutoContrast)
 
                     HStack(spacing: 8) {
                         Button {
@@ -43,6 +41,7 @@ struct InspectorSidebarView: View {
                                 .frame(maxWidth: .infinity)
                         }
                         .softCapsuleActionButton(controlSize: .regular)
+                        .disabled(controller.isLoading)
 
                         Button {
                             controller.resetAllChannels()
@@ -51,16 +50,19 @@ struct InspectorSidebarView: View {
                                 .frame(maxWidth: .infinity)
                         }
                         .softCapsuleActionButton(controlSize: .regular)
+                        .disabled(controller.isLoading)
                     }
                 }
             }
-            .workspaceSectionCard()
             .padding(.horizontal, OpenLoupeDesign.pageContentInset)
-            .padding(.top, OpenLoupeDesign.pageContentInset)
-            .padding(.bottom, OpenLoupeDesign.sectionSpacing)
+            .padding(.top, 12)
+            .padding(.bottom, 12)
+
+            Divider()
+                .opacity(0.6)
 
             ScrollView {
-                VStack(alignment: .leading, spacing: OpenLoupeDesign.sectionSpacing) {
+                VStack(alignment: .leading, spacing: 12) {
                     switch controller.inspectorTab {
                     case .channels:
                         channelsTab
@@ -69,6 +71,7 @@ struct InspectorSidebarView: View {
                     }
                 }
                 .padding(.horizontal, OpenLoupeDesign.pageContentInset)
+                .padding(.top, 12)
                 .padding(.bottom, OpenLoupeDesign.pageContentInset)
             }
         }
@@ -80,18 +83,38 @@ struct InspectorSidebarView: View {
     private var channelsTab: some View {
         if let meta = controller.metadata {
             if meta.colorMode == .fluorescenceMultiChannel {
-                ForEach($controller.channelSettings) { $setting in
-                    let channelMeta = meta.channels.first(where: { $0.id == setting.id })
-                    ChannelControlCard(
-                        setting: $setting,
-                        channelMeta: channelMeta,
-                        isSoloed: controller.isChannelSoloed(id: setting.id),
-                        onToggle: { controller.toggleChannelVisibility(id: setting.id) },
-                        onSolo: { controller.soloChannel(id: setting.id) },
-                        onChange: { controller.notifyChannelParametersChanged() },
-                        onRename: { newName in controller.renameChannel(id: setting.id, newName: newName) }
-                    )
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(controller.channelSettings) { setting in
+                        let channelMeta = meta.channels.first(where: { $0.id == setting.id })
+                        ChannelControlCard(
+                            setting: setting,
+                            channelMeta: channelMeta,
+                            isSoloed: controller.isChannelSoloed(id: setting.id),
+                            onToggle: { controller.toggleChannelVisibility(id: setting.id) },
+                            onSolo: { controller.soloChannel(id: setting.id) },
+                            onSetColor: { rgb in controller.setChannelColor(id: setting.id, color: rgb) },
+                            onSetColorLive: { rgb in controller.setChannelColorLive(id: setting.id, color: rgb) },
+                            onFlushColorEdit: { controller.flushPendingChannelEdits() },
+                            onBeginLevelsDrag: { controller.beginChannelLevelDrag(id: setting.id) },
+                            onUpdateLevels: { minVal, maxVal in
+                                controller.updateChannelLevelsLive(
+                                    id: setting.id,
+                                    minLevel: minVal,
+                                    maxLevel: maxVal
+                                )
+                            },
+                            onEndLevelsDrag: { controller.endChannelLevelDrag(id: setting.id) },
+                            onBeginGammaDrag: { controller.beginChannelGammaDrag(id: setting.id) },
+                            onUpdateGamma: { gamma in
+                                controller.updateChannelGammaLive(id: setting.id, gamma: gamma)
+                            },
+                            onEndGammaDrag: { controller.endChannelGammaDrag(id: setting.id) },
+                            onRename: { newName in controller.renameChannel(id: setting.id, newName: newName) }
+                        )
+                    }
                 }
+                .id(controller.slideGeneration)
+                .disabled(controller.isLoading)
             } else {
                 VStack(alignment: .leading, spacing: 8) {
                     Label("Brightfield RGB Slide", systemImage: "sun.max")
@@ -202,13 +225,82 @@ struct InspectorSidebarView: View {
     }
 }
 
+private struct InspectorSectionSegmentedControl: NSViewRepresentable {
+    @Binding var selection: SlideDocumentController.InspectorTab
+    let channelsTitle: String
+    let infoTitle: String
+    let accessibilityLabel: String
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(selection: $selection)
+    }
+
+    func makeNSView(context: Context) -> NSSegmentedControl {
+        let control = NSSegmentedControl(
+            labels: [channelsTitle, infoTitle],
+            trackingMode: .selectOne,
+            target: context.coordinator,
+            action: #selector(Coordinator.selectionChanged(_:))
+        )
+        control.segmentStyle = .automatic
+        control.segmentDistribution = .fillEqually
+        control.controlSize = .regular
+        control.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        control.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        control.setAccessibilityLabel(accessibilityLabel)
+        control.selectedSegment = selection == .channels ? 0 : 1
+        return control
+    }
+
+    func updateNSView(_ nsView: NSSegmentedControl, context: Context) {
+        context.coordinator.selection = $selection
+        if nsView.label(forSegment: 0) != channelsTitle {
+            nsView.setLabel(channelsTitle, forSegment: 0)
+        }
+        if nsView.label(forSegment: 1) != infoTitle {
+            nsView.setLabel(infoTitle, forSegment: 1)
+        }
+        if nsView.accessibilityLabel() != accessibilityLabel {
+            nsView.setAccessibilityLabel(accessibilityLabel)
+        }
+        let targetIndex = selection == .channels ? 0 : 1
+        if nsView.selectedSegment != targetIndex {
+            nsView.selectedSegment = targetIndex
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var selection: Binding<SlideDocumentController.InspectorTab>
+
+        init(selection: Binding<SlideDocumentController.InspectorTab>) {
+            self.selection = selection
+        }
+
+        @objc func selectionChanged(_ sender: NSSegmentedControl) {
+            let next: SlideDocumentController.InspectorTab = sender.selectedSegment == 0 ? .channels : .info
+            if selection.wrappedValue != next {
+                selection.wrappedValue = next
+            }
+        }
+    }
+}
+
 private struct ChannelControlCard: View {
-    @Binding var setting: ChannelDisplaySetting
+    let setting: ChannelDisplaySetting
     let channelMeta: SlideChannel?
     let isSoloed: Bool
     let onToggle: () -> Void
     let onSolo: () -> Void
-    let onChange: () -> Void
+    let onSetColor: (SIMD3<Float>) -> Void
+    let onSetColorLive: (SIMD3<Float>) -> Void
+    let onFlushColorEdit: () -> Void
+    let onBeginLevelsDrag: () -> Void
+    let onUpdateLevels: (Float?, Float?) -> Void
+    let onEndLevelsDrag: () -> Void
+    let onBeginGammaDrag: () -> Void
+    let onUpdateGamma: (Float) -> Void
+    let onEndGammaDrag: () -> Void
     let onRename: (String) -> Void
 
     @State private var showColorPopover = false
@@ -279,12 +371,11 @@ private struct ChannelControlCard: View {
             set: { newColor in
                 let ns = NSColor(newColor)
                 if let rgb = ns.usingColorSpace(.deviceRGB) ?? ns.usingColorSpace(.sRGB) {
-                    setting.color = SIMD3<Float>(
+                    onSetColorLive(SIMD3<Float>(
                         Float(rgb.redComponent),
                         Float(rgb.greenComponent),
                         Float(rgb.blueComponent)
-                    )
-                    onChange()
+                    ))
                 }
             }
         )
@@ -314,8 +405,7 @@ private struct ChannelControlCard: View {
                         ForEach(Self.presetColors, id: \.0) { label, rgb in
                             let selected = isColorClose(setting.color, rgb)
                             Button {
-                                setting.color = rgb
-                                onChange()
+                                onSetColor(rgb)
                                 showColorPopover = false
                             } label: {
                                 HStack(spacing: 8) {
@@ -351,6 +441,11 @@ private struct ChannelControlCard: View {
                     }
                     .padding(8)
                     .frame(width: 204)
+                }
+                .onChange(of: showColorPopover) { _, isPresented in
+                    if !isPresented {
+                        onFlushColorEdit()
+                    }
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
@@ -492,12 +587,19 @@ private struct ChannelControlCard: View {
                         value: Binding(
                             get: { Double(setting.minLevel) },
                             set: { v in
-                                setting.minLevel = Float(min(v, Double(setting.maxLevel) - 0.002))
-                                onChange()
+                                let clamped = Float(min(v, Double(setting.maxLevel) - 0.002))
+                                onUpdateLevels(clamped, nil)
                             }
                         ),
                         range: 0...0.995,
-                        format: formatPercent(setting.minLevel)
+                        format: formatPercent(setting.minLevel),
+                        onEditingChanged: { editing in
+                            if editing {
+                                onBeginLevelsDrag()
+                            } else {
+                                onEndLevelsDrag()
+                            }
+                        }
                     )
 
                     sliderRow(
@@ -506,12 +608,19 @@ private struct ChannelControlCard: View {
                         value: Binding(
                             get: { Double(setting.maxLevel) },
                             set: { v in
-                                setting.maxLevel = Float(max(v, Double(setting.minLevel) + 0.002))
-                                onChange()
+                                let clamped = Float(max(v, Double(setting.minLevel) + 0.002))
+                                onUpdateLevels(nil, clamped)
                             }
                         ),
                         range: 0.002...1.0,
-                        format: formatPercent(setting.maxLevel)
+                        format: formatPercent(setting.maxLevel),
+                        onEditingChanged: { editing in
+                            if editing {
+                                onBeginLevelsDrag()
+                            } else {
+                                onEndLevelsDrag()
+                            }
+                        }
                     )
 
                     sliderRow(
@@ -520,12 +629,18 @@ private struct ChannelControlCard: View {
                         value: Binding(
                             get: { Double(setting.gamma) },
                             set: { v in
-                                setting.gamma = Float(v)
-                                onChange()
+                                onUpdateGamma(Float(v))
                             }
                         ),
                         range: 0.3...2.5,
-                        format: String(format: "%.2f", setting.gamma)
+                        format: String(format: "%.2f", setting.gamma),
+                        onEditingChanged: { editing in
+                            if editing {
+                                onBeginGammaDrag()
+                            } else {
+                                onEndGammaDrag()
+                            }
+                        }
                     )
                 }
             }
@@ -550,7 +665,8 @@ private struct ChannelControlCard: View {
         accessibilityName: String,
         value: Binding<Double>,
         range: ClosedRange<Double>,
-        format: String
+        format: String,
+        onEditingChanged: @escaping (Bool) -> Void
     ) -> some View {
         HStack(spacing: 8) {
             Text(label)
@@ -559,7 +675,7 @@ private struct ChannelControlCard: View {
                 .frame(width: 30, alignment: .leading)
                 .lineLimit(1)
                 .accessibilityHidden(true)
-            Slider(value: value, in: range)
+            Slider(value: value, in: range, onEditingChanged: onEditingChanged)
                 .labelsHidden()
                 .controlSize(.small)
                 .tint(OpenLoupeDesign.primaryTint)
@@ -567,7 +683,7 @@ private struct ChannelControlCard: View {
                 .accessibilityValue(format)
             Text(format)
                 .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.primary)
                 .frame(width: 40, alignment: .trailing)
                 .accessibilityHidden(true)
         }

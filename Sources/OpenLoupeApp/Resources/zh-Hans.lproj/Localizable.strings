@@ -5,7 +5,7 @@
 "Open Recent" = "打开最近切片";
 "No Recent Slides" = "暂无最近切片";
 "Clear Menu" = "清空菜单";
-"Export Snapshot…" = "导出当前视野快照…";
+"Export Snapshot…" = "导出快照…";
 "Close Slide" = "关闭切片";
 "Close Slide (⇧⌘W)" = "关闭切片 (⇧⌘W)";
 "View" = "显示";
@@ -37,10 +37,10 @@
 "Fit Slide to Window (⌘0)" = "适配窗口大小 (⌘0)";
 "Actual Pixels 1:1 (⌘1)" = "1:1 原始像素 (⌘1)";
 "Toggle Minimap Navigator (⇧⌘M / M)" = "显示或隐藏导航缩略图 (⇧⌘M / M)";
-"Export Snapshot… (⌘E)" = "导出当前视野快照… (⌘E)";
+"Export Snapshot… (⌘E)" = "导出快照… (⌘E)";
 "Toggle Inspector (⌥⌘I)" = "显示或隐藏检查器 (⌥⌘I)";
 "Zoom Out (⌘-)" = "缩小 (⌘-)";
-"Zoom In (⌘+)" = "放大 (⌘+)";
+"Zoom In (⌘=)" = "放大 (⌘=)";
 "Click to Enter Custom Magnification" = "点击手动输入放大倍率";
 "Custom Magnification" = "自定义放大倍率";
 "Apply Magnification" = "应用放大倍率";
@@ -51,7 +51,7 @@
 "Pan Right" = "向右平移";
 "Pan Up" = "向上平移";
 "Pan Down" = "向下平移";
-"%@ slide canvas, %@" = "%@ 切片画布，%@";
+"%@ slide canvas" = "%@ 切片画布";
 
 /* Welcome & Alerts */
 "Drop a whole-slide image or MRXS folder here to inspect" = "将全景病理/荧光切片或 MRXS 数据文件夹拖入此处浏览";
@@ -107,7 +107,11 @@
 "Restore Default Channel Name" = "恢复原始通道名称";
 "Custom Color" = "自定义颜色";
 "Solo Channel (Click Again to Restore)" = "仅查看此通道（再次点击恢复）";
+"Solo Channel" = "独显通道";
 "Solo Channel %@" = "仅查看通道「%@」";
+"Change Channel Color" = "修改通道颜色";
+"Adjust Channel Contrast" = "调整通道对比度";
+"Adjust Channel Gamma" = "调整通道伽马值";
 "Min" = "黑场";
 "Max" = "白场";
 "γ" = "γ";
@@ -277,3 +281,5 @@
 "Failed to write image to clipboard." = "写入剪贴板失败。";
 "Selection Exceeds Zoom Limit" = "选区超出缩放范围";
 "Could not fit the entire selection inside the fixed pixel viewfinder; kept your freehand region." = "当前缩放范围无法让固定像素取景框完整包住原选区，已保留原自由选区。";
+"Enter a valid positive number." = "请输入有效的正数。";
+"Selection is no longer valid for this slide." = "当前选区已失效，请重新框选。";
