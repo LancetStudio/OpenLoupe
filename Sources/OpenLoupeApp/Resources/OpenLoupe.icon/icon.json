@@ -1,57 +1,24 @@
 {
   "fill" : {
-    "automatic-gradient" : "extended-srgb:0.10500,0.23500,0.52000,1.00000"
+    "automatic-gradient" : "extended-srgb:1.00000,1.00000,1.00000,1.00000"
   },
   "groups" : [
     {
       "layers" : [
         {
-          "glass" : true,
-          "image-name" : "loupe-frame.svg",
-          "name" : "Loupe Frame"
+          "glass" : false,
+          "image-name" : "OpenLoupe-Logo-1024.png",
+          "name" : "OpenLoupe-Logo-1024"
         }
       ],
-      "name" : "Optical Frame",
       "shadow" : {
-        "kind" : "neutral",
-        "opacity" : 0.45
+        "kind" : "none",
+        "opacity" : 0.5
       },
-      "specular" : true,
+      "specular" : false,
       "translucency" : {
         "enabled" : false,
-        "value" : 0.0
-      }
-    },
-    {
-      "layers" : [
-        {
-          "glass" : false,
-          "image-name" : "loupe-specimen-magenta.svg",
-          "name" : "Fluorescence Magenta",
-          "opacity" : 0.62
-        },
-        {
-          "glass" : false,
-          "image-name" : "loupe-specimen-cyan.svg",
-          "name" : "Fluorescence Cyan",
-          "opacity" : 0.68
-        },
-        {
-          "glass" : true,
-          "image-name" : "loupe-lens.svg",
-          "name" : "Optical Lens",
-          "opacity" : 0.24
-        }
-      ],
-      "name" : "Specimen Lens",
-      "shadow" : {
-        "kind" : "neutral",
-        "opacity" : 0.20
-      },
-      "specular" : true,
-      "translucency" : {
-        "enabled" : true,
-        "value" : 0.50
+        "value" : 0.5
       }
     }
   ],
