@@ -88,13 +88,16 @@ struct ExportSnapshotSheet: View {
                     .labelsHidden()
                 }
 
-                Toggle(isOn: $includeScaleBar) {
+                HStack {
                     Text("Include Calibrated Scale Bar")
                         .font(OpenLoupeDesign.rowTitleFont)
+                    Spacer()
+                    Toggle("Include Calibrated Scale Bar", isOn: $includeScaleBar)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .tint(OpenLoupeDesign.enabledSwitchTint)
+                        .disabled(controller.metadata?.micronsPerPixelX == nil)
                 }
-                .toggleStyle(.switch)
-                .tint(OpenLoupeDesign.enabledSwitchTint)
-                .disabled(controller.metadata?.micronsPerPixelX == nil)
             }
             .workspaceSectionCard()
 

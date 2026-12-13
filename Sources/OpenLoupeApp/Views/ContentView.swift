@@ -545,6 +545,7 @@ private struct ViewerHUDOverlay: View {
             HStack(spacing: 3) {
                 TextField("Magnification", text: $magnificationDraft, prompt: Text("10"))
                     .textFieldStyle(.plain)
+                    .labelsHidden()
                     .font(.subheadline.monospacedDigit().weight(.medium))
                     .multilineTextAlignment(.trailing)
                     .frame(width: 48)

@@ -10,11 +10,16 @@ struct InspectorSidebarView: View {
         VStack(spacing: 0) {
             VStack(spacing: 10) {
                 Picker("Inspector Section", selection: $controller.inspectorTab) {
-                    Text("Channels").tag(SlideDocumentController.InspectorTab.channels)
-                    Text("Slide Info").tag(SlideDocumentController.InspectorTab.info)
+                    Text("Channels")
+                        .frame(maxWidth: .infinity)
+                        .tag(SlideDocumentController.InspectorTab.channels)
+                    Text("Slide Info")
+                        .frame(maxWidth: .infinity)
+                        .tag(SlideDocumentController.InspectorTab.info)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
+                .frame(maxWidth: .infinity)
 
                 if controller.inspectorTab == .channels,
                    controller.metadata?.colorMode == .fluorescenceMultiChannel {
@@ -353,6 +358,7 @@ private struct ChannelControlCard: View {
                         HStack(spacing: 4) {
                             TextField("Channel Name", text: $nameDraft, prompt: Text(originalName))
                                 .textFieldStyle(.plain)
+                                .labelsHidden()
                                 .font(OpenLoupeDesign.rowTitleFont.weight(.medium))
                                 .focused($isNameFieldFocused)
                                 .accessibilityLabel(AppLanguageStore.shared.format("Channel Name for %@", originalName))
@@ -550,19 +556,19 @@ private struct ChannelControlCard: View {
             Text(label)
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                .frame(minWidth: 36, alignment: .leading)
+                .frame(width: 30, alignment: .leading)
                 .lineLimit(1)
                 .accessibilityHidden(true)
-            Slider(value: value, in: range) {
-                Text(accessibilityName)
-            }
-            .controlSize(.small)
-            .tint(OpenLoupeDesign.primaryTint)
-            .accessibilityValue(format)
+            Slider(value: value, in: range)
+                .labelsHidden()
+                .controlSize(.small)
+                .tint(OpenLoupeDesign.primaryTint)
+                .accessibilityLabel(accessibilityName)
+                .accessibilityValue(format)
             Text(format)
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
-                .frame(minWidth: 42, alignment: .trailing)
+                .frame(width: 40, alignment: .trailing)
                 .accessibilityHidden(true)
         }
     }
