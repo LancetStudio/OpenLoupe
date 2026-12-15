@@ -75,6 +75,8 @@ struct InspectorSidebarView: View {
                 .padding(.bottom, OpenLoupeDesign.pageContentInset)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor), ignoresSafeAreaEdges: .all)
     }
 
     // MARK: - Channels Tab

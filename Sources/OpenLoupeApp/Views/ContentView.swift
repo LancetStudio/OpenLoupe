@@ -49,6 +49,27 @@ struct ContentView: View {
         .inspector(isPresented: inspectorPresentedBinding) {
             InspectorSidebarView(controller: controller)
                 .inspectorColumnWidth(min: 280, ideal: 316, max: 420)
+                .toolbar {
+                    if controller.metadata != nil {
+                        #if compiler(>=6.2)
+                        if #available(macOS 26.0, *) {
+                            ToolbarSpacer(.flexible)
+                        }
+                        #endif
+
+                        ToolbarItem(id: "inspector", placement: .automatic) {
+                            Button {
+                                controller.showInspector.toggle()
+                            } label: {
+                                Label("Inspector", systemImage: "sidebar.right")
+                            }
+                            .accessibilityRepresentation {
+                                Toggle("Inspector", isOn: $controller.showInspector)
+                            }
+                            .help("Toggle Inspector (⌥⌘I)")
+                        }
+                    }
+                }
                 .environment(\.locale, AppLanguageStore.shared.effectiveLocale)
         }
         .frame(minWidth: 900, minHeight: 600)
@@ -112,7 +133,7 @@ struct ContentView: View {
 
             CaptureFloatingControlsLayer(controller: controller)
         }
-        .toolbar(id: "OpenLoupeViewerToolbar") {
+        .toolbar(id: "OpenLoupeViewerToolbar.v2") {
             ToolbarItem(id: "back", placement: .navigation) {
                 Button {
                     controller.closeSlide()
@@ -131,44 +152,62 @@ struct ContentView: View {
                 .help("Open Slide or MRXS Folder (⌘O)")
             }
 
-            ToolbarItem(id: "navigator", placement: .primaryAction) {
-                Toggle(isOn: Binding(
-                    get: { controller.isMinimapVisible },
-                    set: { controller.setMinimapVisible($0) }
-                )) {
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *) {
+                ToolbarSpacer(.flexible)
+            }
+            #endif
+
+            ToolbarItem(id: "navigator", placement: .automatic) {
+                Button {
+                    controller.setMinimapVisible(!controller.isMinimapVisible)
+                } label: {
                     Label("Navigator", systemImage: controller.isMinimapVisible ? "map.fill" : "map")
+                }
+                .accessibilityRepresentation {
+                    Toggle("Navigator", isOn: Binding(
+                        get: { controller.isMinimapVisible },
+                        set: { controller.setMinimapVisible($0) }
+                    ))
                 }
                 .help("Toggle Minimap Navigator (⇧⌘M / M)")
             }
 
-            ToolbarItem(id: "screenshot", placement: .primaryAction) {
-                ToolbarQuickCaptureButton(capture: controller.capture)
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *) {
+                ToolbarSpacer(.fixed)
             }
+            #endif
 
-            ToolbarItem(id: "regionCapture", placement: .primaryAction) {
-                Toggle(isOn: Binding(
-                    get: { controller.capture.isOverlayActive },
-                    set: { _ in controller.capture.toggleOverlay() }
-                )) {
-                    Label("Region Capture", systemImage: "viewfinder")
+            ToolbarItem(id: "regionCapture", placement: .automatic) {
+                Button {
+                    controller.capture.toggleOverlay()
+                } label: {
+                    Label(
+                        "Region Capture",
+                        systemImage: controller.capture.isOverlayActive ? "viewfinder.circle.fill" : "viewfinder"
+                    )
+                }
+                .accessibilityRepresentation {
+                    Toggle("Region Capture", isOn: Binding(
+                        get: { controller.capture.isOverlayActive },
+                        set: { _ in controller.capture.toggleOverlay() }
+                    ))
                 }
                 .help("Region & Fixed-Size Capture (⇧⌘E / C)")
             }
 
-            ToolbarItem(id: "export", placement: .primaryAction) {
+            ToolbarItem(id: "screenshot", placement: .automatic) {
+                ToolbarQuickCaptureButton(capture: controller.capture)
+            }
+
+            ToolbarItem(id: "export", placement: .automatic) {
                 Button {
                     controller.showExportSheet = true
                 } label: {
                     Label("Export…", systemImage: "arrow.down.doc")
                 }
                 .help("Export Snapshot… (⌘E)")
-            }
-
-            ToolbarItem(id: "inspector", placement: .primaryAction) {
-                Toggle(isOn: $controller.showInspector) {
-                    Label("Inspector", systemImage: "sidebar.right")
-                }
-                .help("Toggle Inspector (⌥⌘I)")
             }
         }
     }
@@ -362,7 +401,7 @@ private struct ToolbarQuickCaptureButton: View {
             Label("Screenshot", systemImage: "camera")
         }
         .disabled(!capture.canCaptureCurrentSelection)
-        .help(capture.isOverlayActive ? "Capture Active Selection (⌘S)" : "Capture Current View (⌘S)")
+        .help((capture.isOverlayActive && capture.mode != .viewport) ? "Capture Active Selection (⌘S)" : "Capture Current View (⌘S)")
     }
 }
 
@@ -441,27 +480,25 @@ private struct ViewerHUDOverlay: View {
 
             Spacer()
 
-            // Bottom floating glass capsule bar + bottom-right minimap card grouped in one GlassEffectContainer
-            GlassGroupContainer(spacing: 14) {
-                if shouldStackBottomHUD {
-                    VStack(alignment: .trailing, spacing: 10) {
-                        if controller.showMinimap, let meta = controller.metadata {
-                            minimapView(meta: meta)
-                        }
-                        HStack {
-                            bottomControlCapsule(compact: true)
-                            Spacer(minLength: 0)
-                        }
+            // Bottom floating frosted zoom capsule + bottom-right minimap card
+            if shouldStackBottomHUD {
+                VStack(alignment: .trailing, spacing: 10) {
+                    if controller.showMinimap, let meta = controller.metadata {
+                        minimapView(meta: meta)
                     }
-                } else {
-                    HStack(alignment: .bottom, spacing: 14) {
-                        bottomControlCapsule(compact: isCompactBottomHUD)
+                    HStack {
+                        bottomControlCapsule(compact: true)
+                        Spacer(minLength: 0)
+                    }
+                }
+            } else {
+                HStack(alignment: .bottom, spacing: 14) {
+                    bottomControlCapsule(compact: isCompactBottomHUD)
 
-                        Spacer(minLength: 8)
+                    Spacer(minLength: 8)
 
-                        if controller.showMinimap, let meta = controller.metadata {
-                            minimapView(meta: meta)
-                        }
+                    if controller.showMinimap, let meta = controller.metadata {
+                        minimapView(meta: meta)
                     }
                 }
             }
@@ -568,7 +605,7 @@ private struct ViewerHUDOverlay: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
-        .floatingGlassCapsule(interactive: true)
+        .floatingGlassCapsule()
     }
 
     @ViewBuilder
@@ -660,7 +697,7 @@ private struct TopSlideScaleHUD: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .floatingGlassCapsule(interactive: false)
+        .floatingGlassCapsule()
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Scale Bar")
         .accessibilityValue(scaleBar.label)

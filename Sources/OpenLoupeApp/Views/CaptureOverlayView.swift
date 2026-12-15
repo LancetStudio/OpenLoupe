@@ -8,6 +8,7 @@ struct CaptureCanvasOverlayView: View {
     var controller: SlideDocumentController
     @State private var flashOpacity: Double = 0.0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private var capture: SlideCaptureController { controller.capture }
 
@@ -159,9 +160,25 @@ struct CaptureCanvasOverlayView: View {
     private func dimensionBadge(spec: CaptureTargetSpec, boxRect: CGRect, canvasSize: CGSize, isFixed: Bool) -> some View {
         let placeInsideTop = boxRect.minY < 38
         let badgeX = min(max(boxRect.midX, 110), max(110, canvasSize.width - 110))
-        let badgeY = placeInsideTop
+        let topBadgeY = placeInsideTop
             ? min(canvasSize.height - 24, max(20, boxRect.minY + 18))
             : max(20, boxRect.minY - 18)
+
+        // Avoid obscuring the dimension readout behind the opaque top-right CaptureControlCard
+        let cardLeft = canvasSize.width - (416 + OpenLoupeDesign.pageContentInset + 10)
+        let cardBottom: CGFloat = (capture.mode == .fixedSize ? 210 : 170) + OpenLoupeDesign.pageContentInset
+        let topHitsControlCard = capture.isOverlayActive
+            && (badgeX + 105 > cardLeft)
+            && (topBadgeY - 14 < cardBottom)
+
+        let badgeY: CGFloat = {
+            guard topHitsControlCard else { return topBadgeY }
+            let belowY = boxRect.maxY + 18
+            if belowY <= canvasSize.height - 22 {
+                return belowY
+            }
+            return min(canvasSize.height - 22, max(cardBottom + 16, boxRect.maxY - 18))
+        }()
 
         HStack(spacing: 5) {
             if isFixed {
@@ -179,10 +196,10 @@ struct CaptureCanvasOverlayView: View {
         .padding(.vertical, 4)
         .background(
             Capsule()
-                .fill(Color.black.opacity(0.76))
-                .overlay(Capsule().stroke(Color.white.opacity(0.20), lineWidth: 0.5))
+                .fill(Color.black.opacity(reduceTransparency ? 0.96 : 0.82))
+                .overlay(Capsule().stroke(Color.white.opacity(reduceTransparency ? 0.36 : 0.22), lineWidth: 0.75))
         )
-        .shadow(color: .black.opacity(0.25), radius: 4, y: 1)
+        .shadow(color: .black.opacity(0.28), radius: 4, y: 1)
         .position(x: badgeX, y: badgeY)
     }
 
@@ -215,7 +232,7 @@ struct CaptureCanvasOverlayView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .floatingGlassCapsule(interactive: false)
+        .floatingGlassCapsule()
         .position(x: canvasSize.width * 0.5, y: canvasSize.height * 0.5)
     }
 
@@ -243,10 +260,11 @@ struct CaptureFloatingControlsLayer: View {
     private var capture: SlideCaptureController { controller.capture }
 
     private var avoidTopLeftHUDOverlapPadding: CGFloat {
-        guard controller.showHUD,
-              controller.currentScaleBar != nil,
+        guard (capture.isOverlayActive || capture.toast != nil),
+              controller.showHUD,
               controller.canvasPointSize.width > 10,
-              controller.canvasPointSize.width < 660 else {
+              controller.canvasPointSize.width < 660,
+              controller.currentScaleBar != nil else {
             return 0
         }
         return 46
@@ -261,32 +279,30 @@ struct CaptureFloatingControlsLayer: View {
             VStack(spacing: 10) {
                 HStack(alignment: .top) {
                     Spacer(minLength: 0)
-                    GlassGroupContainer(spacing: 10) {
-                        VStack(alignment: .trailing, spacing: 10) {
-                            if capture.isOverlayActive {
-                                CaptureControlCard(controller: controller)
-                                    .transition(cardTransition)
-                            }
-                            if let toast = capture.toast {
-                                CaptureToastCard(
-                                    toast: toast,
-                                    onReveal: { url in
-                                        capture.revealFileInFinder(
-                                            url,
-                                            folderScopeBookmarkData: toast.folderScopeBookmarkData
-                                        )
-                                    },
-                                    onCopyFile: { url in
-                                        capture.copySavedFileToClipboard(
-                                            url,
-                                            folderScopeBookmarkData: toast.folderScopeBookmarkData
-                                        )
-                                    },
-                                    onDismiss: { capture.dismissToast() },
-                                    onHoverChanged: { hovered in capture.setToastHovered(hovered) }
-                                )
+                    VStack(alignment: .trailing, spacing: 10) {
+                        if capture.isOverlayActive {
+                            CaptureControlCard(controller: controller)
                                 .transition(cardTransition)
-                            }
+                        }
+                        if let toast = capture.toast {
+                            CaptureToastCard(
+                                toast: toast,
+                                onReveal: { url in
+                                    capture.revealFileInFinder(
+                                        url,
+                                        folderScopeBookmarkData: toast.folderScopeBookmarkData
+                                    )
+                                },
+                                onCopyFile: { url in
+                                    capture.copySavedFileToClipboard(
+                                        url,
+                                        folderScopeBookmarkData: toast.folderScopeBookmarkData
+                                    )
+                                },
+                                onDismiss: { capture.dismissToast() },
+                                onHoverChanged: { hovered in capture.setToastHovered(hovered) }
+                            )
+                            .transition(cardTransition)
                         }
                     }
                     .padding(.top, avoidTopLeftHUDOverlapPadding)
@@ -305,7 +321,7 @@ struct CaptureFloatingControlsLayer: View {
                         .padding(.vertical, 8)
                 }
                 .buttonStyle(InteractiveIconButtonStyle(minHeight: 34))
-                .floatingGlassCapsule(interactive: true)
+                .floatingGlassCapsule()
             }
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: capture.isOverlayActive)
@@ -313,12 +329,13 @@ struct CaptureFloatingControlsLayer: View {
     }
 }
 
-// MARK: - Floating Liquid Glass Capture Control Card
+// MARK: - Floating Frosted Capture Control Card
 
 private struct CaptureControlCard: View {
     var controller: SlideDocumentController
 
     @FocusState private var focusedField: DimensionField?
+    @Environment(\.colorSchemeContrast) private var contrast
 
     private enum DimensionField: Hashable {
         case width
@@ -399,7 +416,7 @@ private struct CaptureControlCard: View {
             modeSettingsRow
 
             Divider()
-                .opacity(0.45)
+                .opacity(0.6)
 
             // Row 3: Format, scale bar, destination folder
             HStack(spacing: 8) {
@@ -416,20 +433,32 @@ private struct CaptureControlCard: View {
                     capture.includeScaleBar.toggle()
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: "ruler")
+                        Image(systemName: scaleBarActive ? "ruler.fill" : "ruler")
                             .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(scaleBarActive ? OpenLoupeDesign.primaryTint : Color.primary.opacity(0.75))
                             .accessibilityHidden(true)
                         Text("Scale Bar")
-                            .font(.caption.weight(.medium))
+                            .font(.caption.weight(scaleBarActive ? .semibold : .medium))
+                            .foregroundStyle(Color.primary)
+                        if scaleBarActive {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(OpenLoupeDesign.primaryTint)
+                                .accessibilityHidden(true)
+                        }
                     }
-                    .foregroundStyle(scaleBarActive ? OpenLoupeDesign.primaryTint : Color.secondary)
                     .padding(.horizontal, 9)
                 }
                 .buttonStyle(InteractiveIconButtonStyle(minHeight: 26, showsRestingFill: true, isActive: scaleBarActive))
                 .disabled(!capture.canUseMicrons)
-                .accessibilityLabel("Include Calibrated Scale Bar")
-                .accessibilityAddTraits(scaleBarActive ? .isSelected : [])
-                .help("Include Calibrated Scale Bar")
+                .accessibilityRepresentation {
+                    Toggle("Include Calibrated Scale Bar", isOn: Binding(
+                        get: { scaleBarActive },
+                        set: { capture.includeScaleBar = $0 }
+                    ))
+                    .disabled(!capture.canUseMicrons)
+                }
+                .help(capture.canUseMicrons ? "Include Calibrated Scale Bar" : "Slide Lacks µm/px Calibration")
 
                 Spacer(minLength: 4)
 
@@ -762,10 +791,14 @@ private struct CaptureControlCard: View {
         hasError: Bool,
         compactWidth: Bool
     ) -> some View {
-        HStack(spacing: 4) {
+        let isFocused = (focusedField == field)
+        let normalBorderOpacity: Double = (contrast == .increased) ? 0.42 : 0.20
+        let normalBorderWidth: CGFloat = (contrast == .increased) ? 1.0 : 0.75
+
+        return HStack(spacing: 4) {
             Text(label)
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(hasError ? .red : .secondary)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(hasError ? Color.red : Color.primary.opacity(contrast == .increased ? 0.92 : 0.72))
                 .fixedSize()
                 .accessibilityHidden(true)
             TextField("", text: text)
@@ -790,17 +823,24 @@ private struct CaptureControlCard: View {
         .frame(height: 26)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(hasError ? Color.red.opacity(0.08) : Color.primary.opacity(0.07))
+                .fill(hasError ? Color.red.opacity(0.09) : Color.primary.opacity(contrast == .increased ? 0.09 : 0.06))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(
                     hasError
-                        ? Color.red.opacity(0.85)
-                        : (focusedField == field ? OpenLoupeDesign.primaryTint.opacity(0.85) : Color.primary.opacity(0.14)),
-                    lineWidth: (hasError || focusedField == field) ? 1.25 : 0.5
+                        ? Color.red.opacity(0.90)
+                        : (isFocused ? OpenLoupeDesign.primaryTint.opacity(0.90) : Color.primary.opacity(normalBorderOpacity)),
+                    lineWidth: (hasError || isFocused) ? 1.25 : normalBorderWidth
                 )
         )
+        .overlay {
+            if hasError && isFocused {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(OpenLoupeDesign.primaryTint.opacity(0.70), lineWidth: 1.5)
+                    .padding(-2)
+            }
+        }
     }
 
     private var presetsMenu: some View {

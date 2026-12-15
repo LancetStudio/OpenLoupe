@@ -1,6 +1,7 @@
+import AppKit
 import SwiftUI
 
-/// Unified macOS design tokens for OpenLoupe's native desktop chrome & Liquid Glass surfaces.
+/// Unified macOS design tokens for OpenLoupe's native desktop chrome & high-legibility frosted HUD surfaces.
 enum OpenLoupeDesign {
     static let workspaceTitleFont: Font = .title2.weight(.bold)
     static let sectionTitleFont: Font = .headline
@@ -42,62 +43,54 @@ struct WorkspaceSectionCardModifier: ViewModifier {
         .background(.background.secondary, in: shape)
         .overlay(
             shape.strokeBorder(
-                Color.primary.opacity(contrast == .increased ? 0.30 : 0.08),
-                lineWidth: contrast == .increased ? 1.0 : 0.5
+                Color.primary.opacity(contrast == .increased ? 0.30 : 0.11),
+                lineWidth: contrast == .increased ? 1.0 : 0.75
             )
         )
         .clipShape(shape)
     }
 }
 
-// MARK: - Floating Liquid Glass Surfaces (Accessibility-Aware)
+// MARK: - Floating Frosted HUD Surfaces (High-Legibility & Accessibility-Aware)
 
 private struct FloatingGlassCapsuleModifier: ViewModifier {
-    let interactive: Bool
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.colorScheme) private var colorScheme
 
     func body(content: Content) -> some View {
-        if reduceTransparency {
-            content
-                .background(.windowBackground, in: Capsule())
-                .overlay(
-                    Capsule().strokeBorder(
-                        Color.primary.opacity(contrast == .increased ? 0.45 : 0.22),
-                        lineWidth: contrast == .increased ? 1.25 : 0.75
-                    )
-                )
-                .shadow(color: .black.opacity(0.16), radius: 8, y: 2)
-        } else {
-            #if compiler(>=6.2)
-            if #available(macOS 26.0, *) {
-                content
-                    .glassEffect(interactive ? .regular.interactive() : .regular, in: Capsule())
-                    .overlay(
-                        Capsule().strokeBorder(
-                            Color.primary.opacity(contrast == .increased ? 0.38 : 0.0),
-                            lineWidth: contrast == .increased ? 1.0 : 0.0
-                        )
-                    )
-            } else {
-                fallbackGlass(content)
+        let strokeOpacity: Double = {
+            if reduceTransparency {
+                return contrast == .increased ? 0.45 : 0.22
             }
-            #else
-            fallbackGlass(content)
-            #endif
-        }
-    }
+            if contrast == .increased {
+                return 0.40
+            }
+            return colorScheme == .dark ? 0.18 : 0.13
+        }()
 
-    private func fallbackGlass(_ content: Content) -> some View {
+        let tintOpacity: Double = colorScheme == .dark ? 0.78 : 0.86
+
         content
-            .background(.regularMaterial, in: Capsule())
+            .background {
+                if reduceTransparency {
+                    Capsule().fill(Color(nsColor: .windowBackgroundColor))
+                } else {
+                    Capsule().fill(.thickMaterial)
+                    Capsule().fill(Color(nsColor: .windowBackgroundColor).opacity(tintOpacity))
+                }
+            }
             .overlay(
                 Capsule().strokeBorder(
-                    Color.primary.opacity(contrast == .increased ? 0.38 : 0.12),
-                    lineWidth: contrast == .increased ? 1.0 : 0.5
+                    Color.primary.opacity(strokeOpacity),
+                    lineWidth: (contrast == .increased || reduceTransparency) ? 1.0 : 0.75
                 )
             )
-            .shadow(color: .black.opacity(0.14), radius: 10, y: 3)
+            .shadow(
+                color: .black.opacity(colorScheme == .dark ? 0.42 : 0.20),
+                radius: 12,
+                y: 4
+            )
     }
 }
 
@@ -105,77 +98,45 @@ private struct FloatingGlassCardModifier: ViewModifier {
     let cornerRadius: CGFloat
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.colorScheme) private var colorScheme
 
     private var shape: RoundedRectangle {
         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
     }
 
     func body(content: Content) -> some View {
-        if reduceTransparency {
-            content
-                .background(.windowBackground, in: shape)
-                .overlay(
-                    shape.strokeBorder(
-                        Color.primary.opacity(contrast == .increased ? 0.45 : 0.22),
-                        lineWidth: contrast == .increased ? 1.25 : 0.75
-                    )
-                )
-                .shadow(color: .black.opacity(0.16), radius: 8, y: 2)
-        } else {
-            #if compiler(>=6.2)
-            if #available(macOS 26.0, *) {
-                content
-                    .glassEffect(.regular, in: shape)
-                    .overlay(
-                        shape.strokeBorder(
-                            Color.primary.opacity(contrast == .increased ? 0.38 : 0.0),
-                            lineWidth: contrast == .increased ? 1.0 : 0.0
-                        )
-                    )
-            } else {
-                fallbackGlass(content)
+        let strokeOpacity: Double = {
+            if reduceTransparency {
+                return contrast == .increased ? 0.45 : 0.22
             }
-            #else
-            fallbackGlass(content)
-            #endif
-        }
-    }
+            if contrast == .increased {
+                return 0.40
+            }
+            return colorScheme == .dark ? 0.18 : 0.13
+        }()
 
-    private func fallbackGlass(_ content: Content) -> some View {
+        let tintOpacity: Double = colorScheme == .dark ? 0.80 : 0.88
+
         content
-            .background(.regularMaterial, in: shape)
+            .background {
+                if reduceTransparency {
+                    shape.fill(Color(nsColor: .windowBackgroundColor))
+                } else {
+                    shape.fill(.thickMaterial)
+                    shape.fill(Color(nsColor: .windowBackgroundColor).opacity(tintOpacity))
+                }
+            }
             .overlay(
                 shape.strokeBorder(
-                    Color.primary.opacity(contrast == .increased ? 0.38 : 0.12),
-                    lineWidth: contrast == .increased ? 1.0 : 0.5
+                    Color.primary.opacity(strokeOpacity),
+                    lineWidth: (contrast == .increased || reduceTransparency) ? 1.0 : 0.75
                 )
             )
-            .shadow(color: .black.opacity(0.14), radius: 10, y: 3)
-    }
-}
-
-/// Groups nearby floating Liquid Glass views into a single `GlassEffectContainer` on macOS 26+.
-struct GlassGroupContainer<Content: View>: View {
-    let spacing: CGFloat
-    @ViewBuilder let content: () -> Content
-
-    init(spacing: CGFloat = 12, @ViewBuilder content: @escaping () -> Content) {
-        self.spacing = spacing
-        self.content = content
-    }
-
-    var body: some View {
-        #if compiler(>=6.2)
-        if #available(macOS 26.0, *) {
-            GlassEffectContainer(spacing: spacing) {
-                content()
-            }
-        } else {
-            content()
-        }
-        #else
-        content()
-        #endif
+            .shadow(
+                color: .black.opacity(colorScheme == .dark ? 0.44 : 0.22),
+                radius: 16,
+                y: 5
+            )
     }
 }
 
@@ -184,8 +145,8 @@ extension View {
         modifier(WorkspaceSectionCardModifier(padding: padding))
     }
 
-    func floatingGlassCapsule(interactive: Bool = true) -> some View {
-        modifier(FloatingGlassCapsuleModifier(interactive: interactive))
+    func floatingGlassCapsule() -> some View {
+        modifier(FloatingGlassCapsuleModifier())
     }
 
     func floatingGlassCard(cornerRadius: CGFloat = OpenLoupeDesign.floatingCardCornerRadius) -> some View {

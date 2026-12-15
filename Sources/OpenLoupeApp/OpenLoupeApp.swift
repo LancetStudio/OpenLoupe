@@ -425,6 +425,7 @@ struct OpenLoupeApp: App {
         .handlesExternalEvents(matching: Set(["*"]))
         .defaultSize(width: 1280, height: 820)
         .commands {
+            ToolbarCommands()
             SlideMenuCommands()
         }
 
