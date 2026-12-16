@@ -236,11 +236,13 @@ public final class SlideCaptureController {
     @ObservationIgnored private var activeCaptureRequestID: UInt64 = 0
     @ObservationIgnored private var activeClipboardFileTask: Task<Void, Never>?
     @ObservationIgnored private var activeClipboardFileRequestID: UInt64 = 0
+    @ObservationIgnored private var suppressNextFixedDraftCommit: Bool = false
     @ObservationIgnored private var preEditFixedSnapshot: (
         widthPx: Int,
         heightPx: Int,
         widthMicrons: Double,
         heightMicrons: Double,
+        centerOffset: CGSize,
         unit: FixedCaptureUnit
     )?
 
@@ -405,7 +407,21 @@ public final class SlideCaptureController {
         isDraggingSelection = false
         isOverlayActive = false
         preEditFixedSnapshot = nil
+        suppressNextFixedDraftCommit = false
         syncFixedDimensionDrafts()
+        dismissToast()
+    }
+
+    public func handleWindowWillClose() {
+        activeCaptureRequestID &+= 1
+        activeCaptureTask?.cancel()
+        activeCaptureTask = nil
+        activeClipboardFileRequestID &+= 1
+        activeClipboardFileTask?.cancel()
+        activeClipboardFileTask = nil
+        isCapturing = false
+        preEditFixedSnapshot = nil
+        suppressNextFixedDraftCommit = false
         dismissToast()
     }
 
@@ -470,7 +486,7 @@ public final class SlideCaptureController {
         case .viewport:
             return false
         case .freeRegion:
-            return freeRegionRectL0 != nil
+            return SlideCaptureGeometry.isValidFreeRegion(freeRegionRectL0)
         case .fixedSize:
             return true
         }
@@ -487,9 +503,9 @@ public final class SlideCaptureController {
     }
 
     public var canCaptureCurrentSelection: Bool {
-        guard document?.metadata != nil, !isCapturing else { return false }
+        guard let doc = document, doc.metadata != nil, !doc.isLoading, !isCapturing else { return false }
         if !isOverlayActive || mode == .viewport { return true }
-        if mode == .freeRegion { return freeRegionRectL0 != nil }
+        if mode == .freeRegion { return SlideCaptureGeometry.isValidFreeRegion(freeRegionRectL0) }
         return hasValidFixedDimensionDrafts
     }
 
@@ -597,7 +613,7 @@ public final class SlideCaptureController {
             )
 
         case .freeRegion:
-            guard let rectL0 = freeRegionRectL0, rectL0.width > 0.5, rectL0.height > 0.5 else {
+            guard let rectL0 = freeRegionRectL0, SlideCaptureGeometry.isValidFreeRegion(rectL0) else {
                 return nil
             }
             let dims = SlideCaptureGeometry.freeRegionOutputDimensions(
@@ -681,15 +697,25 @@ public final class SlideCaptureController {
     }
 
     public func beginEditingFixedDimension() {
+        suppressNextFixedDraftCommit = false
         if preEditFixedSnapshot == nil {
             preEditFixedSnapshot = (
                 widthPx: fixedWidthPx,
                 heightPx: fixedHeightPx,
                 widthMicrons: fixedWidthMicrons,
                 heightMicrons: fixedHeightMicrons,
+                centerOffset: fixedPixelCenterOffset,
                 unit: effectiveFixedUnit
             )
         }
+    }
+
+    /// Consumes a one-shot suppression flag set by Escape cancellation so the ensuing focus-loss
+    /// `.onChange(of: focusedField)` does not re-commit or beep after cancelling.
+    public func consumeSuppressedFixedDraftCommit() -> Bool {
+        guard suppressNextFixedDraftCommit else { return false }
+        suppressNextFixedDraftCommit = false
+        return true
     }
 
     /// Updates a live draft without immediately flashing an error border while the user is mid-typing.
@@ -801,18 +827,21 @@ public final class SlideCaptureController {
         return okW && okH
     }
 
-    /// True Escape cancellation: restores the pre-edit dimensions even if live preview already mutated the box.
+    /// True Escape cancellation: restores the pre-edit dimensions and viewfinder center offset
+    /// even if live preview already mutated the box, and suppresses the ensuing blur commit.
     public func cancelFixedDimensionEditing() {
         if let snap = preEditFixedSnapshot {
             fixedWidthPx = snap.widthPx
             fixedHeightPx = snap.heightPx
             fixedWidthMicrons = snap.widthMicrons
             fixedHeightMicrons = snap.heightMicrons
+            fixedPixelCenterOffset = snap.centerOffset
             if effectiveFixedUnit == .pixels, let layout = fixedPixelLayout() {
                 fixedPixelCenterOffset = layout.clampedCenterOffset
             }
             preEditFixedSnapshot = nil
         }
+        suppressNextFixedDraftCommit = true
         syncFixedDimensionDrafts()
     }
 
@@ -879,64 +908,26 @@ public final class SlideCaptureController {
     }
 
     /// Locks the currently drawn freehand region's dimensions into `.fixedSize` mode in-place for consistent capture.
-    /// When locking an oversized selection in `.pixels` mode, synchronizes the viewport zoom around the selection
-    /// center so the fitted viewfinder frame still encloses the exact original tissue area (WYSIWYG).
+    /// Runs a pure-geometry pre-simulation first so invalid aspect ratios, zoom-limit violations, or excessive
+    /// clamping expansion never silently crop the tissue selection or mutate viewport/preferences on failure.
     public func lockFreeRegionAsFixedSize() {
-        guard let doc = document, let meta = doc.metadata, let rectL0 = freeRegionRectL0 else { return }
-        let canvas = effectiveCanvasSize
-        let visL0 = doc.viewport.visibleLevel0Rect(viewSize: canvas)
-        let viewRect = SlideCaptureGeometry.level0RectToView(rectL0, visibleLevel0Rect: visL0, viewportScale: doc.viewport.scale)
-
-        if fixedUnit == .microns, let mppX = meta.micronsPerPixelX, mppX > 0 {
-            let mppY = meta.micronsPerPixelY ?? mppX
-            let wUm = (Double(rectL0.width) * mppX * 10.0).rounded() / 10.0
-            let hUm = (Double(rectL0.height) * mppY * 10.0).rounded() / 10.0
-            preEditFixedSnapshot = nil
-            fixedWidthMicrons = SlideCaptureGeometry.clampedMicronDimension(wUm)
-            fixedHeightMicrons = SlideCaptureGeometry.clampedMicronDimension(hUm)
-            sharedPrefs.updateDefaultMicronDimensions(width: fixedWidthMicrons, height: fixedHeightMicrons)
-            fixedMicronsCenterL0 = CGPoint(x: rectL0.midX, y: rectL0.midY)
-            mode = .fixedSize
-            syncFixedDimensionDrafts()
+        guard let doc = document,
+              !doc.isLoading,
+              let meta = doc.metadata,
+              let rectL0 = freeRegionRectL0,
+              SlideCaptureGeometry.isValidFreeRegion(rectL0) else {
             return
         }
 
-        let backing = max(1.0, doc.backingScaleFactor)
-        let rawWPx = min(Double(SlideCaptureGeometry.maxExportEdge), max(Double(SlideCaptureGeometry.minPixelDimension), (Double(viewRect.width) * backing).rounded()))
-        let rawHPx = min(Double(SlideCaptureGeometry.maxExportEdge), max(Double(SlideCaptureGeometry.minPixelDimension), (Double(viewRect.height) * backing).rounded()))
-        let wPx = SlideCaptureGeometry.clampedPixelDimension(Int(rawWPx))
-        let hPx = SlideCaptureGeometry.clampedPixelDimension(Int(rawHPx))
-        let proposedOffset = CGSize(
-            width: viewRect.midX - canvas.width * 0.5,
-            height: viewRect.midY - canvas.height * 0.5
-        )
-        let previewLayout = SlideCaptureGeometry.fixedPixelViewfinderLayout(
-            widthPx: wPx,
-            heightPx: hPx,
-            centerOffsetPoints: proposedOffset,
-            canvasPointSize: canvas,
-            backingScaleFactor: backing,
-            visibleLevel0Rect: visL0,
-            viewportScale: doc.viewport.scale
-        )
-
-        let widthDrift = abs(previewLayout.level0Rect.width - rectL0.width) / max(Double(rectL0.width), 1e-6)
-        let heightDrift = abs(previewLayout.level0Rect.height - rectL0.height) / max(Double(rectL0.height), 1e-6)
-        let centerDriftPt = hypot(
-            (previewLayout.level0Rect.midX - rectL0.midX) * doc.viewport.scale,
-            (previewLayout.level0Rect.midY - rectL0.midY) * doc.viewport.scale
-        )
-
-        if previewLayout.displayFitRatio < 0.995 || widthDrift > 0.015 || heightDrift > 0.015 || centerDriftPt > 1.5 {
-            let desiredScale = Double(previewLayout.viewRect.width) / max(Double(rectL0.width), 1e-6)
-            let savedViewport = doc.viewport
-            let aligned = doc.centerAndSetScale(desiredScale, centerL0: CGPoint(x: rectL0.midX, y: rectL0.midY))
-            guard aligned else {
-                doc.viewport = savedViewport
-                doc.requestRender()
+        if fixedUnit == .microns, let mppX = meta.micronsPerPixelX, mppX.isFinite, mppX > 0 {
+            guard let plan = SlideCaptureGeometry.planLockFreeRegionToFixedMicrons(
+                rectL0: rectL0,
+                micronsPerPixelX: mppX,
+                micronsPerPixelY: meta.micronsPerPixelY
+            ) else {
                 showToast(
-                    title: OpenLoupeLocalization.string("Selection Exceeds Zoom Limit"),
-                    subtitle: OpenLoupeLocalization.string("Could not fit the entire selection inside the fixed pixel viewfinder; kept your freehand region."),
+                    title: OpenLoupeLocalization.string("Selection Cannot Be Locked"),
+                    subtitle: OpenLoupeLocalization.string("Could not lock the selection to a fixed size without cropping or exceeding size limits; kept your freehand region."),
                     savedFileURL: nil,
                     previewImage: nil,
                     isError: true
@@ -944,23 +935,46 @@ public final class SlideCaptureController {
                 return
             }
             preEditFixedSnapshot = nil
-            fixedUnit = .pixels
-            fixedWidthPx = wPx
-            fixedHeightPx = hPx
-            sharedPrefs.updateDefaultPixelDimensions(width: fixedWidthPx, height: fixedHeightPx)
-            fixedPixelCenterOffset = .zero
+            fixedWidthMicrons = plan.widthMicrons
+            fixedHeightMicrons = plan.heightMicrons
+            sharedPrefs.updateDefaultMicronDimensions(width: fixedWidthMicrons, height: fixedHeightMicrons)
+            fixedMicronsCenterL0 = plan.centerL0
             mode = .fixedSize
             syncFixedDimensionDrafts()
-        } else {
-            preEditFixedSnapshot = nil
-            fixedUnit = .pixels
-            fixedWidthPx = wPx
-            fixedHeightPx = hPx
-            sharedPrefs.updateDefaultPixelDimensions(width: fixedWidthPx, height: fixedHeightPx)
-            fixedPixelCenterOffset = previewLayout.clampedCenterOffset
-            mode = .fixedSize
-            syncFixedDimensionDrafts()
+            return
         }
+
+        guard let plan = SlideCaptureGeometry.planLockFreeRegionToFixedPixels(
+            rectL0: rectL0,
+            currentCenterL0: CGPoint(x: doc.viewport.centerX, y: doc.viewport.centerY),
+            currentViewportScale: doc.viewport.scale,
+            scaleBounds: doc.scaleBounds,
+            slideBaseSize: CGSize(width: meta.baseWidth, height: meta.baseHeight),
+            canvasPointSize: effectiveCanvasSize,
+            backingScaleFactor: max(1.0, doc.backingScaleFactor)
+        ) else {
+            showToast(
+                title: OpenLoupeLocalization.string("Selection Cannot Be Locked"),
+                subtitle: OpenLoupeLocalization.string("Could not lock the selection to a fixed size without cropping or exceeding size limits; kept your freehand region."),
+                savedFileURL: nil,
+                previewImage: nil,
+                isError: true
+            )
+            return
+        }
+
+        // Single atomic commit after pure-geometry validation succeeds.
+        if let targetCenter = plan.targetViewportCenterL0, let targetScale = plan.targetViewportScale {
+            doc.applyPlannedViewport(centerL0: targetCenter, scale: targetScale)
+        }
+        preEditFixedSnapshot = nil
+        fixedUnit = .pixels
+        fixedWidthPx = plan.widthPx
+        fixedHeightPx = plan.heightPx
+        sharedPrefs.updateDefaultPixelDimensions(width: fixedWidthPx, height: fixedHeightPx)
+        fixedPixelCenterOffset = plan.centerOffsetPoints
+        mode = .fixedSize
+        syncFixedDimensionDrafts()
     }
 
     public func recenterActiveBox() {
@@ -1158,14 +1172,35 @@ public final class SlideCaptureController {
         guard !isCapturing,
               flagInvalidFixedDraftsIfNeeded(forceViewport: forceViewport),
               let doc = document,
+              !doc.isLoading,
               let reader = doc.reader,
               let meta = doc.metadata,
               let spec = resolvedTargetSpec(forceViewport: forceViewport) else {
             return
         }
 
+        // Freeze immutable capture parameters before any modal folder/save panel runs.
+        let frozenSettings = doc.channelSettings
+        let frozenAsTIFF = format.isTIFF
+        let frozenExt = format.fileExtension
+        let frozenDrawBar = includeScaleBar && canUseMicrons
+        let frozenSlideTitle = meta.title
+        let frozenGen = doc.slideGeneration
+        let frozenOpenRequestID = doc.activeOpenRequestID
+
         if alwaysAskSaveLocation {
-            performSaveAs(reader: reader, meta: meta, spec: spec, doc: doc)
+            performSaveAs(
+                reader: reader,
+                meta: meta,
+                spec: spec,
+                settings: frozenSettings,
+                asTIFF: frozenAsTIFF,
+                fileExtension: frozenExt,
+                drawBar: frozenDrawBar,
+                frozenGen: frozenGen,
+                frozenOpenRequestID: frozenOpenRequestID,
+                doc: doc
+            )
             return
         }
 
@@ -1183,15 +1218,15 @@ public final class SlideCaptureController {
 
         if folderURL == nil {
             folderURL = chooseSaveFolder()
+            guard doc.slideGeneration == frozenGen,
+                  !doc.isLoading,
+                  doc.metadata != nil,
+                  doc.activeOpenRequestID == frozenOpenRequestID else {
+                return
+            }
         }
         guard let targetFolder = folderURL else { return }
 
-        let settings = doc.channelSettings
-        let asTIFF = format.isTIFF
-        let ext = format.fileExtension
-        let drawBar = includeScaleBar && canUseMicrons
-        let slideTitle = meta.title
-        let gen = doc.slideGeneration
         let folderVersionAtStart = sharedPrefs.saveFolderVersion
         let folderBookmarkSnapshot = sharedPrefs.saveFolderBookmarkData
 
@@ -1205,11 +1240,11 @@ public final class SlideCaptureController {
                     targetFolder: targetFolder,
                     reader: reader,
                     spec: spec,
-                    settings: settings,
-                    drawBar: drawBar,
-                    slideTitle: slideTitle,
-                    ext: ext,
-                    asTIFF: asTIFF
+                    settings: frozenSettings,
+                    drawBar: frozenDrawBar,
+                    slideTitle: frozenSlideTitle,
+                    ext: frozenExt,
+                    asTIFF: frozenAsTIFF
                 )
 
                 guard requestID == self.activeCaptureRequestID else { return }
@@ -1223,7 +1258,7 @@ public final class SlideCaptureController {
                     }
                     self.rawSavedCountThisSession += 1
                 }
-                guard gen == self.document?.slideGeneration else { return }
+                guard frozenGen == self.document?.slideGeneration, !(self.document?.isLoading ?? true) else { return }
                 self.triggerShutterFlash(viewRect: spec.viewRectForFlash)
                 self.showToast(
                     title: OpenLoupeLocalization.format("Saved %@", result.url.lastPathComponent),
@@ -1242,7 +1277,7 @@ public final class SlideCaptureController {
                 guard requestID == self.activeCaptureRequestID else { return }
                 self.isCapturing = false
                 self.activeCaptureTask = nil
-                guard gen == self.document?.slideGeneration else { return }
+                guard frozenGen == self.document?.slideGeneration else { return }
                 self.showToast(
                     title: OpenLoupeLocalization.string("Screenshot Failed"),
                     subtitle: error.localizedDescription,
@@ -1258,35 +1293,52 @@ public final class SlideCaptureController {
         guard !isCapturing,
               flagInvalidFixedDraftsIfNeeded(forceViewport: forceViewport),
               let doc = document,
+              !doc.isLoading,
               let reader = doc.reader,
               let meta = doc.metadata,
               let spec = resolvedTargetSpec(forceViewport: forceViewport) else {
             return
         }
-        performSaveAs(reader: reader, meta: meta, spec: spec, doc: doc)
+        performSaveAs(
+            reader: reader,
+            meta: meta,
+            spec: spec,
+            settings: doc.channelSettings,
+            asTIFF: format.isTIFF,
+            fileExtension: format.fileExtension,
+            drawBar: includeScaleBar && canUseMicrons,
+            frozenGen: doc.slideGeneration,
+            frozenOpenRequestID: doc.activeOpenRequestID,
+            doc: doc
+        )
     }
 
     private func performSaveAs(
         reader: any SlideReader,
         meta: SlideMetadata,
         spec: CaptureTargetSpec,
+        settings: [ChannelDisplaySetting],
+        asTIFF: Bool,
+        fileExtension: String,
+        drawBar: Bool,
+        frozenGen: UInt64,
+        frozenOpenRequestID: UInt64,
         doc: SlideDocumentController
     ) {
-        let initialGen = doc.slideGeneration
         let panel = NSSavePanel()
-        panel.allowedContentTypes = [format.isTIFF ? .tiff : .png]
+        panel.allowedContentTypes = [asTIFF ? .tiff : .png]
         let safeStem = SlideCaptureGeometry.sanitizeFilenameStem(meta.title)
-        panel.nameFieldStringValue = "\(safeStem)_\(spec.descriptor).\(format.fileExtension)"
+        panel.nameFieldStringValue = "\(safeStem)_\(spec.descriptor).\(fileExtension)"
         if let resolved = resolveSaveFolderURL() {
             panel.directoryURL = resolved.url
         }
         guard panel.runModal() == .OK, let destURL = panel.url else { return }
-        guard doc.slideGeneration == initialGen, doc.metadata != nil else { return }
-
-        let settings = doc.channelSettings
-        let asTIFF = format.isTIFF
-        let drawBar = includeScaleBar && canUseMicrons
-        let gen = doc.slideGeneration
+        guard doc.slideGeneration == frozenGen,
+              !doc.isLoading,
+              doc.metadata != nil,
+              doc.activeOpenRequestID == frozenOpenRequestID else {
+            return
+        }
 
         activeCaptureRequestID &+= 1
         let requestID = activeCaptureRequestID
@@ -1294,26 +1346,44 @@ public final class SlideCaptureController {
         activeCaptureTask?.cancel()
         activeCaptureTask = Task {
             do {
-                let thumb = try await Self.runOffMainSaveAs(
+                // Phase 1 & 2 (cancellable): render region & encode lossless bytes in memory.
+                let encoded = try await Self.runOffMainRenderAndEncode(
                     reader: reader,
                     spec: spec,
                     settings: settings,
                     drawBar: drawBar,
-                    destURL: destURL,
                     asTIFF: asTIFF
                 )
+
+                // Synchronous MainActor commit barrier: once crossed, atomic write is uncancelled.
+                guard !Task.isCancelled,
+                      requestID == self.activeCaptureRequestID,
+                      frozenGen == self.document?.slideGeneration,
+                      !(self.document?.isLoading ?? true) else {
+                    if requestID == self.activeCaptureRequestID {
+                        self.isCapturing = false
+                        self.activeCaptureTask = nil
+                    }
+                    return
+                }
+
+                // Phase 3 (uncancellable atomic commit): closing/switching slides cannot corrupt destination file.
+                let commitTask = Task.detached(priority: .userInitiated) {
+                    try SlideCompositor.writeEncodedImageAtomically(encoded.data, to: destURL)
+                }
+                try await commitTask.value
 
                 guard requestID == self.activeCaptureRequestID else { return }
                 self.isCapturing = false
                 self.activeCaptureTask = nil
-                guard !Task.isCancelled, gen == self.document?.slideGeneration else { return }
+                guard frozenGen == self.document?.slideGeneration else { return }
                 self.triggerShutterFlash(viewRect: spec.viewRectForFlash)
                 self.showToast(
                     title: OpenLoupeLocalization.format("Saved %@", destURL.lastPathComponent),
                     subtitle: self.formatSpecSummary(spec),
                     savedFileURL: destURL,
                     folderScopeBookmarkData: nil,
-                    previewImage: thumb,
+                    previewImage: encoded.thumb,
                     isError: false
                 )
             } catch is CancellationError {
@@ -1325,7 +1395,7 @@ public final class SlideCaptureController {
                 guard requestID == self.activeCaptureRequestID else { return }
                 self.isCapturing = false
                 self.activeCaptureTask = nil
-                guard gen == self.document?.slideGeneration else { return }
+                guard frozenGen == self.document?.slideGeneration else { return }
                 self.showToast(
                     title: OpenLoupeLocalization.string("Screenshot Failed"),
                     subtitle: error.localizedDescription,
@@ -1341,6 +1411,7 @@ public final class SlideCaptureController {
         guard !isCapturing,
               flagInvalidFixedDraftsIfNeeded(forceViewport: forceViewport),
               let doc = document,
+              !doc.isLoading,
               let reader = doc.reader,
               doc.metadata != nil,
               let spec = resolvedTargetSpec(forceViewport: forceViewport) else {
@@ -1368,7 +1439,9 @@ public final class SlideCaptureController {
                 guard requestID == self.activeCaptureRequestID else { return }
                 self.isCapturing = false
                 self.activeCaptureTask = nil
-                guard !Task.isCancelled, gen == self.document?.slideGeneration else { return }
+                guard !Task.isCancelled,
+                      gen == self.document?.slideGeneration,
+                      !(self.document?.isLoading ?? true) else { return }
 
                 let pb = NSPasteboard.general
                 // Do not clobber newer clipboard contents copied by the user while rendering ran.
@@ -1504,27 +1577,34 @@ public final class SlideCaptureController {
         return (destURL, makeThumbnail(from: cg, maxDimension: 144))
     }
 
-    private nonisolated static func runOffMainSaveAs(
+    private nonisolated static func runOffMainRenderAndEncode(
         reader: any SlideReader,
         spec: CaptureTargetSpec,
         settings: [ChannelDisplaySetting],
         drawBar: Bool,
-        destURL: URL,
         asTIFF: Bool
-    ) async throws -> CGImage? {
-        try Task.checkCancellation()
-        guard let cg = try await SlideCompositor.renderRegion(
-            reader: reader,
-            rectInLevel0: spec.level0Rect,
-            outputSize: CGSize(width: spec.outputWidth, height: spec.outputHeight),
-            channelSettings: settings,
-            includeScaleBar: drawBar
-        ) else {
-            throw SlideError.decodingFailure(OpenLoupeLocalization.string("Could not render capture region."))
+    ) async throws -> (data: Data, thumb: CGImage?) {
+        let detached = Task.detached(priority: .userInitiated) { () async throws -> (data: Data, thumb: CGImage?) in
+            try Task.checkCancellation()
+            guard let cg = try await SlideCompositor.renderRegion(
+                reader: reader,
+                rectInLevel0: spec.level0Rect,
+                outputSize: CGSize(width: spec.outputWidth, height: spec.outputHeight),
+                channelSettings: settings,
+                includeScaleBar: drawBar
+            ) else {
+                throw SlideError.decodingFailure(OpenLoupeLocalization.string("Could not render capture region."))
+            }
+            try Task.checkCancellation()
+            let encoded = try SlideCompositor.encodeImageData(cg, asTIFF: asTIFF)
+            try Task.checkCancellation()
+            return (encoded, makeThumbnail(from: cg, maxDimension: 144))
         }
-        try Task.checkCancellation()
-        try SlideCompositor.exportImage(cg, to: destURL, asTIFF: asTIFF)
-        return makeThumbnail(from: cg, maxDimension: 144)
+        return try await withTaskCancellationHandler {
+            try await detached.value
+        } onCancel: {
+            detached.cancel()
+        }
     }
 
     private nonisolated static func runOffMainClipboardRender(

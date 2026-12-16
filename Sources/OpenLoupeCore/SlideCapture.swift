@@ -90,6 +90,30 @@ public struct FixedPixelViewfinderLayout: Equatable, Sendable {
     }
 }
 
+/// Pure-geometry pre-validated plan for locking a freehand region into fixed pixel viewfinder mode
+/// without cropping the original tissue selection or silently exceeding expansion tolerances.
+public struct FixedPixelLockPlan: Equatable, Sendable {
+    public let widthPx: Int
+    public let heightPx: Int
+    public let centerOffsetPoints: CGSize
+    public let targetViewportCenterL0: CGPoint?
+    public let targetViewportScale: Double?
+    public let finalLevel0Rect: CGRect
+
+    public var requiresViewportUpdate: Bool {
+        targetViewportCenterL0 != nil || targetViewportScale != nil
+    }
+}
+
+/// Pure-geometry pre-validated plan for locking a freehand region into physical micron capture mode
+/// without cropping or silently expanding beyond tolerance.
+public struct FixedMicronLockPlan: Equatable, Sendable {
+    public let widthMicrons: Double
+    public let heightMicrons: Double
+    public let centerL0: CGPoint
+    public let finalLevel0Rect: CGRect
+}
+
 public enum SlideCaptureGeometry {
     public static let maxExportEdge: Int = 8192
     public static let minPixelDimension: Int = 32
@@ -122,6 +146,390 @@ public enum SlideCaptureGeometry {
     public static func clampedMicronDimension(_ value: Double) -> Double {
         guard value.isFinite else { return 500.0 }
         return min(max(value, minMicronDimension), maxMicronDimension)
+    }
+
+    /// Single source of truth for whether a freehand Level-0 capture rectangle is valid and capturable.
+    public static func isValidFreeRegion(_ rectL0: CGRect?) -> Bool {
+        guard let rectL0 else { return false }
+        let std = rectL0.standardized
+        return std.minX.isFinite
+            && std.minY.isFinite
+            && std.width.isFinite
+            && std.height.isFinite
+            && std.width > 0.5
+            && std.height > 0.5
+    }
+
+    /// Computes the true slide-intersected viewport indicator box inside a minimap of size `mapSize`.
+    /// Returns `nil` when the viewport is panned completely off-slide rather than pinning a bogus box to an edge.
+    public static func minimapViewportBox(
+        visibleRect: CGRect,
+        slideWidth: Int,
+        slideHeight: Int,
+        mapSize: CGSize,
+        minEdge: Double = 8.0
+    ) -> CGRect? {
+        guard slideWidth > 0, slideHeight > 0,
+              mapSize.width.isFinite, mapSize.height.isFinite,
+              mapSize.width > 0, mapSize.height > 0 else {
+            return nil
+        }
+        let std = visibleRect.standardized
+        guard std.minX.isFinite, std.minY.isFinite,
+              std.width.isFinite, std.height.isFinite,
+              std.width > 0, std.height > 0 else {
+            return nil
+        }
+        let slideRect = CGRect(x: 0, y: 0, width: Double(slideWidth), height: Double(slideHeight))
+        let intersection = std.intersection(slideRect)
+        guard !intersection.isNull, !intersection.isEmpty,
+              intersection.width > 1e-6, intersection.height > 1e-6 else {
+            return nil
+        }
+
+        let scaleX = Double(mapSize.width) / Double(slideWidth)
+        let scaleY = Double(mapSize.height) / Double(slideHeight)
+        let rawX = Double(intersection.minX) * scaleX
+        let rawY = Double(intersection.minY) * scaleY
+        let rawW = Double(intersection.width) * scaleX
+        let rawH = Double(intersection.height) * scaleY
+
+        let safeMin = max(1.0, minEdge)
+        let boxW = min(Double(mapSize.width), max(safeMin, rawW))
+        let boxH = min(Double(mapSize.height), max(safeMin, rawH))
+        let centerX = rawX + rawW * 0.5
+        let centerY = rawY + rawH * 0.5
+        let x = min(max(centerX - boxW * 0.5, 0.0), max(0.0, Double(mapSize.width) - boxW))
+        let y = min(max(centerY - boxH * 0.5, 0.0), max(0.0, Double(mapSize.height) - boxH))
+        return CGRect(x: x, y: y, width: boxW, height: boxH)
+    }
+
+    /// Computes vertical top-offset needed for top-right capture controls / toasts to avoid colliding with
+    /// the top-left calibrated scale bar at any window width or scale-bar label width.
+    public static func captureTopOverlapOffset(
+        canvasWidth: CGFloat,
+        scaleBarSize: CGSize,
+        rightPanelWidth: CGFloat,
+        inset: CGFloat = 14,
+        horizontalGap: CGFloat = 12,
+        verticalGap: CGFloat = 8
+    ) -> CGFloat {
+        guard canvasWidth.isFinite, canvasWidth > 10,
+              scaleBarSize.width.isFinite, scaleBarSize.height.isFinite,
+              scaleBarSize.width > 0, scaleBarSize.height > 0,
+              rightPanelWidth.isFinite, rightPanelWidth > 0 else {
+            return 0
+        }
+        let requiredWidth = inset + scaleBarSize.width + horizontalGap + rightPanelWidth + inset
+        return canvasWidth < requiredWidth ? (scaleBarSize.height + verticalGap) : 0
+    }
+
+    /// Computes a collision-free center point for the capture dimension badge, respecting both canvas bounds
+    /// and the actual (possibly vertically shifted) top-right floating capture card frame.
+    public static func dimensionBadgePosition(
+        boxRect: CGRect,
+        canvasSize: CGSize,
+        badgeSize: CGSize = CGSize(width: 210, height: 26),
+        rightPanelFrame: CGRect?
+    ) -> CGPoint {
+        let halfW = max(badgeSize.width * 0.5, 10)
+        let halfH = max(badgeSize.height * 0.5, 10)
+        let marginX = min(halfW + 6, max(12, canvasSize.width * 0.5))
+        let badgeX = min(max(boxRect.midX, marginX), max(marginX, canvasSize.width - marginX))
+
+        let placeInsideTop = boxRect.minY < (badgeSize.height + 12)
+        let topBadgeY = placeInsideTop
+            ? min(max(halfH + 8, canvasSize.height - halfH - 10), max(halfH + 8, boxRect.minY + halfH + 5))
+            : max(halfH + 8, boxRect.minY - halfH - 5)
+
+        if let panel = rightPanelFrame, !panel.isEmpty {
+            let expandedPanel = panel.insetBy(dx: -6, dy: -6)
+            let topBadgeRect = CGRect(x: badgeX - halfW, y: topBadgeY - halfH, width: halfW * 2, height: halfH * 2)
+            if topBadgeRect.intersects(expandedPanel) {
+                let belowY = boxRect.maxY + halfH + 5
+                let belowRect = CGRect(x: badgeX - halfW, y: belowY - halfH, width: halfW * 2, height: halfH * 2)
+                if belowY + halfH <= canvasSize.height - 10 && !belowRect.intersects(expandedPanel) {
+                    return CGPoint(x: badgeX, y: belowY)
+                }
+                let fallbackY = min(
+                    max(halfH + 8, canvasSize.height - halfH - 10),
+                    max(expandedPanel.maxY + halfH + 4, boxRect.maxY - halfH - 5)
+                )
+                return CGPoint(x: badgeX, y: fallbackY)
+            }
+        }
+        return CGPoint(x: badgeX, y: topBadgeY)
+    }
+
+    /// Pure-geometry pre-simulation for locking a freehand region into fixed pixel viewfinder mode.
+    /// Guarantees uniform aspect-preserving scaling into `[32, 8192]` (max `256:1`), full containment
+    /// of `rectL0` on all 4 edges within `containmentToleranceL0`, and `<= maxExpansionRatio` expansion
+    /// on both axes before any viewport or preference state is mutated.
+    public static func planLockFreeRegionToFixedPixels(
+        rectL0: CGRect,
+        currentCenterL0: CGPoint,
+        currentViewportScale: Double,
+        scaleBounds: (min: Double, max: Double),
+        slideBaseSize: CGSize,
+        canvasPointSize: CGSize,
+        backingScaleFactor: Double,
+        maxExpansionRatio: Double = 0.015,
+        containmentToleranceL0: Double = 1e-4
+    ) -> FixedPixelLockPlan? {
+        guard isValidFreeRegion(rectL0),
+              currentViewportScale.isFinite, currentViewportScale > 0,
+              backingScaleFactor.isFinite, backingScaleFactor >= 1.0,
+              scaleBounds.min.isFinite, scaleBounds.max.isFinite,
+              scaleBounds.min > 0, scaleBounds.max >= scaleBounds.min,
+              slideBaseSize.width > 0, slideBaseSize.height > 0 else {
+            return nil
+        }
+
+        let std = rectL0.standardized
+        let safeCanvasW = canvasPointSize.width > 10 ? Double(canvasPointSize.width) : 1200.0
+        let safeCanvasH = canvasPointSize.height > 10 ? Double(canvasPointSize.height) : 800.0
+        let safeCanvas = CGSize(width: safeCanvasW, height: safeCanvasH)
+        let safeBacking = max(1.0, backingScaleFactor)
+
+        let rawW = Double(std.width) * currentViewportScale * safeBacking
+        let rawH = Double(std.height) * currentViewportScale * safeBacking
+        guard rawW.isFinite, rawH.isFinite, rawW > 0, rawH > 0 else { return nil }
+
+        let kMin = max(Double(minPixelDimension) / rawW, Double(minPixelDimension) / rawH)
+        let kMax = min(Double(maxExportEdge) / rawW, Double(maxExportEdge) / rawH)
+        guard kMin.isFinite, kMax.isFinite, kMin <= kMax + 1e-9 else {
+            return nil
+        }
+
+        let baseK: Double
+        if kMin > 1.0 {
+            baseK = kMin
+        } else if kMax < 1.0 {
+            baseK = kMax
+        } else {
+            baseK = 1.0
+        }
+
+        func satisfiesBounds(_ finalL0: CGRect) -> (ok: Bool, maxExpansion: Double) {
+            guard finalL0.minX.isFinite, finalL0.minY.isFinite,
+                  finalL0.width.isFinite, finalL0.height.isFinite,
+                  finalL0.width > 0, finalL0.height > 0 else {
+                return (false, .infinity)
+            }
+            let containsAll = finalL0.minX <= std.minX + containmentToleranceL0
+                && finalL0.minY <= std.minY + containmentToleranceL0
+                && finalL0.maxX >= std.maxX - containmentToleranceL0
+                && finalL0.maxY >= std.maxY - containmentToleranceL0
+            guard containsAll else { return (false, .infinity) }
+            let wExp = (Double(finalL0.width) - Double(std.width)) / max(Double(std.width), 1e-9)
+            let hExp = (Double(finalL0.height) - Double(std.height)) / max(Double(std.height), 1e-9)
+            guard wExp >= -1e-4, hExp >= -1e-4,
+                  wExp <= maxExpansionRatio + 1e-9,
+                  hExp <= maxExpansionRatio + 1e-9 else {
+                return (false, .infinity)
+            }
+            return (true, max(max(0.0, wExp), max(0.0, hExp)))
+        }
+
+        func candidatePairs(for targetW: Double, _ targetH: Double) -> [(Int, Int)] {
+            let ws = [ceil(targetW), targetW.rounded(), floor(targetW)].map { clampedPixelDimension(Int($0)) }
+            let hs = [ceil(targetH), targetH.rounded(), floor(targetH)].map { clampedPixelDimension(Int($0)) }
+            var seen = Set<Int64>()
+            var pairs: [(Int, Int)] = []
+            for w in ws {
+                for h in hs {
+                    let key = (Int64(w) << 32) | Int64(h)
+                    if seen.insert(key).inserted {
+                        pairs.append((w, h))
+                    }
+                }
+            }
+            return pairs
+        }
+
+        // 1. Try keeping current viewport unchanged when baseK == 1.0 (zero viewport jump).
+        if abs(baseK - 1.0) < 1e-9 {
+            let visL0 = CGRect(
+                x: Double(currentCenterL0.x) - safeCanvasW / (2.0 * currentViewportScale),
+                y: Double(currentCenterL0.y) - safeCanvasH / (2.0 * currentViewportScale),
+                width: safeCanvasW / currentViewportScale,
+                height: safeCanvasH / currentViewportScale
+            )
+            let viewRect = level0RectToView(std, visibleLevel0Rect: visL0, viewportScale: currentViewportScale)
+            let proposedOffset = CGSize(
+                width: Double(viewRect.midX) - safeCanvasW * 0.5,
+                height: Double(viewRect.midY) - safeCanvasH * 0.5
+            )
+            var bestInPlace: (plan: FixedPixelLockPlan, score: Double)?
+            for (wPx, hPx) in candidatePairs(for: rawW, rawH) {
+                let layout = fixedPixelViewfinderLayout(
+                    widthPx: wPx,
+                    heightPx: hPx,
+                    centerOffsetPoints: proposedOffset,
+                    canvasPointSize: safeCanvas,
+                    backingScaleFactor: safeBacking,
+                    visibleLevel0Rect: visL0,
+                    viewportScale: currentViewportScale
+                )
+                let check = satisfiesBounds(layout.level0Rect)
+                if check.ok {
+                    let plan = FixedPixelLockPlan(
+                        widthPx: wPx,
+                        heightPx: hPx,
+                        centerOffsetPoints: layout.clampedCenterOffset,
+                        targetViewportCenterL0: nil,
+                        targetViewportScale: nil,
+                        finalLevel0Rect: layout.level0Rect
+                    )
+                    if bestInPlace == nil || check.maxExpansion < bestInPlace!.score {
+                        bestInPlace = (plan, check.maxExpansion)
+                    }
+                }
+            }
+            if let bestInPlace {
+                return bestInPlace.plan
+            }
+        }
+
+        // 2. Simulate re-centering and adjusting viewport scale to match fitted viewfinder geometry.
+        let marginX = Double(slideBaseSize.width) * 0.15
+        let marginY = Double(slideBaseSize.height) * 0.15
+        let clampedCenterX = min(max(Double(std.midX), -marginX), Double(slideBaseSize.width) + marginX)
+        let clampedCenterY = min(max(Double(std.midY), -marginY), Double(slideBaseSize.height) + marginY)
+        let clampedCenter = CGPoint(x: clampedCenterX, y: clampedCenterY)
+
+        var kTrials: [Double] = [baseK]
+        if kMin > 1.0 {
+            let doubled = min(kMax, baseK * 2.0)
+            if doubled > baseK + 1e-6 {
+                kTrials.append(doubled)
+            }
+        }
+
+        var bestAdjusted: (plan: FixedPixelLockPlan, score: Double)?
+        for k in kTrials {
+            let targetW = rawW * k
+            let targetH = rawH * k
+            for (wPx, hPx) in candidatePairs(for: targetW, targetH) {
+                let rawPtW = Double(wPx) / safeBacking
+                let rawPtH = Double(hPx) / safeBacking
+                let fitRatio: Double
+                if rawPtW > safeCanvasW * 0.92 || rawPtH > safeCanvasH * 0.92 {
+                    fitRatio = min((safeCanvasW * 0.86) / rawPtW, (safeCanvasH * 0.86) / rawPtH)
+                } else {
+                    fitRatio = 1.0
+                }
+                let boxW = max(1e-3, rawPtW * fitRatio)
+                let boxH = max(1e-3, rawPtH * fitRatio)
+
+                // Use the smaller scale across both axes so neither width nor height clips `std`.
+                let desiredScale = min(boxW / Double(std.width), boxH / Double(std.height))
+                guard desiredScale.isFinite, desiredScale > 0 else { continue }
+                let clampedScale = min(max(desiredScale, scaleBounds.min), scaleBounds.max)
+
+                let simVisL0 = CGRect(
+                    x: clampedCenterX - safeCanvasW / (2.0 * clampedScale),
+                    y: clampedCenterY - safeCanvasH / (2.0 * clampedScale),
+                    width: safeCanvasW / clampedScale,
+                    height: safeCanvasH / clampedScale
+                )
+                let offsetPts = CGSize(
+                    width: (Double(std.midX) - clampedCenterX) * clampedScale,
+                    height: (Double(std.midY) - clampedCenterY) * clampedScale
+                )
+                let layout = fixedPixelViewfinderLayout(
+                    widthPx: wPx,
+                    heightPx: hPx,
+                    centerOffsetPoints: offsetPts,
+                    canvasPointSize: safeCanvas,
+                    backingScaleFactor: safeBacking,
+                    visibleLevel0Rect: simVisL0,
+                    viewportScale: clampedScale
+                )
+                let check = satisfiesBounds(layout.level0Rect)
+                if check.ok {
+                    let plan = FixedPixelLockPlan(
+                        widthPx: wPx,
+                        heightPx: hPx,
+                        centerOffsetPoints: layout.clampedCenterOffset,
+                        targetViewportCenterL0: clampedCenter,
+                        targetViewportScale: clampedScale,
+                        finalLevel0Rect: layout.level0Rect
+                    )
+                    if bestAdjusted == nil || check.maxExpansion < bestAdjusted!.score {
+                        bestAdjusted = (plan, check.maxExpansion)
+                    }
+                }
+            }
+            if let bestAdjusted {
+                return bestAdjusted.plan
+            }
+        }
+        return nil
+    }
+
+    /// Pure-geometry pre-simulation for locking a freehand region into physical micron capture mode.
+    /// Validates both X and Y calibration axes, rounds up to `0.1 µm` to prevent silent cropping,
+    /// clamps to `[minMicronDimension, maxMicronDimension]`, and verifies both full containment and
+    /// expansion tolerance (`<= maxExpansionRatio`) on both axes.
+    public static func planLockFreeRegionToFixedMicrons(
+        rectL0: CGRect,
+        micronsPerPixelX: Double,
+        micronsPerPixelY: Double? = nil,
+        maxExpansionRatio: Double = 0.015,
+        containmentToleranceL0: Double = 1e-4
+    ) -> FixedMicronLockPlan? {
+        guard isValidFreeRegion(rectL0),
+              micronsPerPixelX.isFinite, micronsPerPixelX > 0 else {
+            return nil
+        }
+        let mppY: Double
+        if let explicitY = micronsPerPixelY {
+            guard explicitY.isFinite, explicitY > 0 else { return nil }
+            mppY = explicitY
+        } else {
+            mppY = micronsPerPixelX
+        }
+
+        let std = rectL0.standardized
+        let rawWUm = Double(std.width) * micronsPerPixelX
+        let rawHUm = Double(std.height) * mppY
+        guard rawWUm.isFinite, rawHUm.isFinite, rawWUm > 0, rawHUm > 0 else { return nil }
+
+        let ceiledWUm = ceil(rawWUm * 10.0 - 1e-9) / 10.0
+        let ceiledHUm = ceil(rawHUm * 10.0 - 1e-9) / 10.0
+        let clampedWUm = clampedMicronDimension(ceiledWUm)
+        let clampedHUm = clampedMicronDimension(ceiledHUm)
+        let centerL0 = CGPoint(x: std.midX, y: std.midY)
+
+        let actualL0 = fixedMicronsLevel0Rect(
+            widthMicrons: clampedWUm,
+            heightMicrons: clampedHUm,
+            centerL0: centerL0,
+            micronsPerPixelX: micronsPerPixelX,
+            micronsPerPixelY: mppY
+        )
+
+        let containsAll = actualL0.minX <= std.minX + containmentToleranceL0
+            && actualL0.minY <= std.minY + containmentToleranceL0
+            && actualL0.maxX >= std.maxX - containmentToleranceL0
+            && actualL0.maxY >= std.maxY - containmentToleranceL0
+        guard containsAll else { return nil }
+
+        let wExp = (Double(actualL0.width) - Double(std.width)) / max(Double(std.width), 1e-9)
+        let hExp = (Double(actualL0.height) - Double(std.height)) / max(Double(std.height), 1e-9)
+        guard wExp >= -1e-4, hExp >= -1e-4,
+              wExp <= maxExpansionRatio + 1e-9,
+              hExp <= maxExpansionRatio + 1e-9 else {
+            return nil
+        }
+
+        return FixedMicronLockPlan(
+            widthMicrons: clampedWUm,
+            heightMicrons: clampedHUm,
+            centerL0: centerL0,
+            finalLevel0Rect: actualL0
+        )
     }
 
     public static func clampOutputDimensions(width: Double, height: Double, maxEdge: Int = maxExportEdge) -> (width: Int, height: Int) {

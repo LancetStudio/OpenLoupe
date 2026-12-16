@@ -244,7 +244,13 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         let sizeZ: Int
         let sizeT: Int
         let dimensionOrder: String
+        let hasExplicitTiffData: Bool
+        let hasExternalUUID: Bool
+        let hasInvalidExplicitTiffData: Bool
+        let imageCount: Int
         let explicitChannelIFDs: [Int: Int]
+        let explicitAllFirstImageIFDs: Set<Int>
+        let otherImageIFDs: Set<Int>
         let physicalSizeXUm: Double?
         let physicalSizeYUm: Double?
         let channels: [Channel]
@@ -339,7 +345,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
 
         // Detect specific slide format (OME-TIFF, Aperio SVS, Hamamatsu NDPI, or generic TIFF)
         let firstDesc = topIFDs[0].imageDescription ?? ""
-        let omeInfo = Self.parseOMEXML(from: firstDesc)
+        let omeInfo = Self.parseOMEXML(from: firstDesc, topIFDCount: topIFDs.count)
         let isNDPI = (ext == "ndpi") || topIFDs.contains { $0.hamamatsuSourceLens != nil || $0.ndpiFormatFlag }
         let isSVS = !isNDPI && omeInfo == nil && ((ext == "svs") || firstDesc.localizedCaseInsensitiveContains("Aperio"))
 
@@ -369,38 +375,77 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
 
         if let ome = omeInfo {
             // OME-TIFF multi-channel / pyramidal organization
+            if ome.hasExternalUUID {
+                throw SlideError.unsupportedFormat("Multi-file OME-TIFF with external UUID references is not supported.")
+            }
+            if ome.hasInvalidExplicitTiffData {
+                throw SlideError.corruptMetadata("OME-TIFF TiffData contains invalid, out-of-range, or conflicting IFD mappings.")
+            }
+
             mppX = ome.physicalSizeXUm
             mppY = ome.physicalSizeYUm ?? ome.physicalSizeXUm
 
-            let baseW = topIFDs[0].width
-            let baseH = topIFDs[0].height
-            let baseIFDs = topIFDs.filter { $0.width == baseW && $0.height == baseH }
-            let isMultiSamplePacked = (baseIFDs.count == 1 && baseIFDs[0].samplesPerPixel >= ome.sizeC && ome.sizeC > 1)
-            let isMultiChannelSeparateIFDs = (ome.sizeC > 1 && baseIFDs.count >= ome.sizeC)
+            // Determine the real primary base IFD for Image 0 (do not assume topIFDs[0] when TiffData points elsewhere).
+            let primaryBaseIFDIndex: Int
+            if ome.hasExplicitTiffData {
+                if let c0 = ome.explicitChannelIFDs[0], c0 >= 0, c0 < topIFDs.count {
+                    primaryBaseIFDIndex = c0
+                } else if let minExplicit = ome.explicitChannelIFDs.values.min(), minExplicit >= 0, minExplicit < topIFDs.count {
+                    primaryBaseIFDIndex = minExplicit
+                } else if let anyFirst = ome.explicitAllFirstImageIFDs.min(), anyFirst >= 0, anyFirst < topIFDs.count {
+                    primaryBaseIFDIndex = anyFirst
+                } else {
+                    throw SlideError.corruptMetadata("OME-TIFF Image 0 TiffData does not map any valid IFD in this file.")
+                }
+            } else {
+                primaryBaseIFDIndex = 0
+            }
+
+            let primaryIFD = topIFDs[primaryBaseIFDIndex]
+            let baseW = primaryIFD.width
+            let baseH = primaryIFD.height
+            let baseAspect = Double(baseW) / Double(max(1, baseH))
+
+            let candidateTopIFDs: [(index: Int, ifd: TIFFIFD)] = topIFDs.enumerated().compactMap { idx, ifd in
+                if ome.imageCount > 1 && ome.otherImageIFDs.contains(idx) {
+                    return nil
+                }
+                return (idx, ifd)
+            }
+            let baseIFDs = candidateTopIFDs.map(\.ifd).filter { $0.width == baseW && $0.height == baseH }
+            let isMultiSamplePacked = (primaryIFD.samplesPerPixel >= ome.sizeC && ome.sizeC > 1)
+                && (!ome.hasExplicitTiffData || ome.explicitChannelIFDs.values.count <= 1 || Set(ome.explicitChannelIFDs.values).count == 1)
+            let isMultiChannelSeparateIFDs = (ome.sizeC > 1 && !isMultiSamplePacked && (ome.hasExplicitTiffData ? !ome.explicitChannelIFDs.isEmpty : baseIFDs.count >= ome.sizeC))
 
             if ome.sizeC > 1 && (isMultiChannelSeparateIFDs || (isMultiSamplePacked && ome.channels.count > 1)) {
                 // Distinguish fluorescence multi-channel vs brightfield 3-channel RGB OME-TIFF
                 let looksBrightfieldRGB = isMultiSamplePacked && ome.sizeC == 3 &&
                     ome.channels.allSatisfy { $0.emissionNm == nil && $0.excitationNm == nil } &&
-                    (topIFDs[0].photometric == 2 || topIFDs[0].photometric == 6) &&
-                    topIFDs[0].bitsPerSample == 8
+                    (primaryIFD.photometric == 2 || primaryIFD.photometric == 6) &&
+                    primaryIFD.bitsPerSample == 8
                 isFluo = !looksBrightfieldRGB
-            } else if topIFDs[0].samplesPerPixel == 1 {
+            } else if primaryIFD.samplesPerPixel == 1 {
                 isFluo = true
             }
 
             if isFluo && isMultiChannelSeparateIFDs {
-                let channelCount = min(ome.sizeC, baseIFDs.count)
+                let channelCount = ome.hasExplicitTiffData ? ome.sizeC : min(ome.sizeC, baseIFDs.count)
                 let rawStride = ome.channelStride
                 let effectiveStride = (baseIFDs.count >= (channelCount - 1) * rawStride + 1) ? rawStride : 1
 
                 var selectedBaseIFDs: [TIFFIFD] = []
                 selectedBaseIFDs.reserveCapacity(channelCount)
                 for c in 0..<channelCount {
-                    if let explicitIdx = ome.explicitChannelIFDs[c],
-                       explicitIdx >= 0, explicitIdx < topIFDs.count,
-                       topIFDs[explicitIdx].width == baseW && topIFDs[explicitIdx].height == baseH {
-                        selectedBaseIFDs.append(topIFDs[explicitIdx])
+                    if ome.hasExplicitTiffData {
+                        guard let explicitIdx = ome.explicitChannelIFDs[c],
+                              explicitIdx >= 0, explicitIdx < topIFDs.count else {
+                            throw SlideError.corruptMetadata("OME-TIFF explicit TiffData is missing a valid Z=0, T=0 IFD mapping for channel \(c).")
+                        }
+                        let mappedIFD = topIFDs[explicitIdx]
+                        guard mappedIFD.width == baseW && mappedIFD.height == baseH else {
+                            throw SlideError.corruptMetadata("OME-TIFF explicit TiffData channel \(c) IFD dimensions (\(mappedIFD.width)×\(mappedIFD.height)) do not match base Image 0 (\(baseW)×\(baseH)).")
+                        }
+                        selectedBaseIFDs.append(mappedIFD)
                     } else {
                         let idx = min(baseIFDs.count - 1, c * effectiveStride)
                         selectedBaseIFDs.append(baseIFDs[idx])
@@ -438,9 +483,14 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                         }
                         levelMaps.append(map)
                     }
-                } else {
-                    // Classic flat OME-TIFF pyramid: group smaller IFDs by resolution
-                    let smaller = topIFDs.filter { $0.width < baseW || $0.height < baseH }
+                } else if ome.imageCount <= 1 {
+                    // Classic single-Image flat OME-TIFF pyramid: group smaller IFDs matching base aspect ratio.
+                    // Never infer cross-IFD pyramids when multiple <Image> elements exist (prevents cross-sample leakage).
+                    let smaller = topIFDs.filter { ifd in
+                        guard ifd.width > 0, ifd.height > 0, (ifd.width < baseW || ifd.height < baseH) else { return false }
+                        let aspect = Double(ifd.width) / Double(ifd.height)
+                        return abs(aspect - baseAspect) / max(baseAspect, 0.01) < 0.08
+                    }
                     let grouped = Dictionary(grouping: smaller) { "\($0.width)x\($0.height)" }
                     let sortedGroups = grouped.values
                         .filter { $0.count >= channelCount }
@@ -456,10 +506,18 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 }
             } else {
                 // Single-IFD-per-level (either multi-sample RGB/fluorescence or single grayscale channel)
-                let primaryLevels = Self.extractSingleGroupPyramid(from: topIFDs)
+                let primaryLevels: [TIFFIFD]
+                if !primaryIFD.subIFDs.isEmpty {
+                    primaryLevels = ([primaryIFD] + primaryIFD.subIFDs).sorted { $0.width > $1.width }
+                } else if ome.imageCount > 1 {
+                    // Multi-Image OME-TIFF without SubIFDs: never pull unrelated <Image> IFDs into Image 0's pyramid.
+                    primaryLevels = [primaryIFD]
+                } else {
+                    primaryLevels = Self.extractSingleGroupPyramid(from: topIFDs, baseIndex: primaryBaseIFDIndex)
+                }
                 levelMaps = primaryLevels.map { [0: $0] }
                 if isFluo {
-                    let count = max(1, topIFDs[0].samplesPerPixel)
+                    let count = max(1, primaryIFD.samplesPerPixel)
                     for c in 0..<count {
                         let chMeta = c < ome.channels.count ? ome.channels[c] : nil
                         let chName = chMeta?.name.isEmpty == false ? chMeta!.name : "Channel \(c + 1)"
@@ -468,7 +526,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                             id: c,
                             name: chName,
                             defaultColor: color,
-                            bitDepth: topIFDs[0].bitsPerSample,
+                            bitDepth: primaryIFD.bitsPerSample,
                             excitationWavelengthNm: chMeta?.excitationNm,
                             emissionWavelengthNm: chMeta?.emissionNm,
                             planeGroup: 0,
@@ -476,7 +534,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                         ))
                     }
                 } else {
-                    channels = Self.defaultRGBChannels(bitDepth: topIFDs[0].bitsPerSample)
+                    channels = Self.defaultRGBChannels(bitDepth: primaryIFD.bitsPerSample)
                 }
             }
         } else if isSVS {
@@ -2225,14 +2283,15 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
 
     // MARK: - Metadata Helpers (Aperio SVS, OME-XML, Pyramid)
 
-    private static func extractSingleGroupPyramid(from topIFDs: [TIFFIFD]) -> [TIFFIFD] {
-        guard let base = topIFDs.first else { return [] }
+    private static func extractSingleGroupPyramid(from topIFDs: [TIFFIFD], baseIndex: Int = 0) -> [TIFFIFD] {
+        guard baseIndex >= 0, baseIndex < topIFDs.count else { return [] }
+        let base = topIFDs[baseIndex]
         if !base.subIFDs.isEmpty {
             return ([base] + base.subIFDs).sorted { $0.width > $1.width }
         }
         let baseAspect = Double(base.width) / Double(max(1, base.height))
         var levels: [TIFFIFD] = [base]
-        for ifd in topIFDs.dropFirst() {
+        for (idx, ifd) in topIFDs.enumerated() where idx != baseIndex {
             guard ifd.width > 0, ifd.height > 0 else { continue }
             let aspect = Double(ifd.width) / Double(ifd.height)
             // Keep pyramid layers whose aspect ratio matches the base slide closely
@@ -2267,9 +2326,18 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         return (mpp, appMag)
     }
 
-    private static func parseOMEXML(from desc: String) -> OMEXMLInfo? {
+    private static func parseOMEXML(from desc: String, topIFDCount: Int) -> OMEXMLInfo? {
         guard desc.contains("<OME") || desc.contains(":OME") else { return nil }
         guard let data = desc.data(using: .utf8) else { return nil }
+
+        struct RawTiffDataEntry {
+            let ifd: Int
+            let hasExplicitIFD: Bool
+            let firstC: Int
+            let firstZ: Int
+            let firstT: Int
+            let planeCount: Int?
+        }
 
         final class Delegate: NSObject, XMLParserDelegate {
             var sizeX = 0
@@ -2278,12 +2346,17 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             var sizeZ = 1
             var sizeT = 1
             var dimensionOrder = "XYCZT"
-            var explicitChannelIFDs: [Int: Int] = [:]
+            var rawFirstImageTiffData: [RawTiffDataEntry] = []
+            var otherImageIFDs: Set<Int> = []
+            var hasExternalUUID = false
+            var hasInvalidExplicitTiffData = false
+            var imageCount = 0
             var physX: Double?
             var physY: Double?
             var channels: [OMEXMLInfo.Channel] = []
             var inFirstImage = false
             var finishedFirstImage = false
+            var inFirstImageTiffData = false
 
             func parser(
                 _ parser: XMLParser,
@@ -2294,6 +2367,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             ) {
                 let local = elementName.components(separatedBy: ":").last ?? elementName
                 if local == "Image" {
+                    imageCount += 1
                     if !finishedFirstImage {
                         inFirstImage = true
                     }
@@ -2312,25 +2386,62 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                     if let py = Double(attributeDict["PhysicalSizeY"] ?? "") {
                         physY = convertUnitToMicrons(py, unit: attributeDict["PhysicalSizeYUnit"])
                     }
-                } else if local == "TiffData" && (inFirstImage || !finishedFirstImage) {
-                    if let ifdIdx = Int(attributeDict["IFD"] ?? "") {
-                        let firstC = Int(attributeDict["FirstC"] ?? "") ?? 0
-                        let firstZ = Int(attributeDict["FirstZ"] ?? "") ?? 0
-                        let firstT = Int(attributeDict["FirstT"] ?? "") ?? 0
-                        let planeCount = Int(attributeDict["PlaneCount"] ?? "") ?? 1
-                        if firstZ == 0 && firstT == 0 {
-                            if planeCount == 1 {
-                                if explicitChannelIFDs[firstC] == nil {
-                                    explicitChannelIFDs[firstC] = ifdIdx
-                                }
-                            } else if dimensionOrder.uppercased().hasPrefix("XYC") {
-                                for offsetC in 0..<min(planeCount, max(1, sizeC - firstC)) {
-                                    if explicitChannelIFDs[firstC + offsetC] == nil {
-                                        explicitChannelIFDs[firstC + offsetC] = ifdIdx + offsetC
-                                    }
-                                }
+                } else if local == "TiffData" {
+                    let rawIFDStr = attributeDict["IFD"]
+                    let hasExplicitIFD = (rawIFDStr != nil)
+                    let parsedIFD: Int
+                    if let rawIFDStr {
+                        guard let v = Int(rawIFDStr), v >= 0 else {
+                            if inFirstImage || !finishedFirstImage {
+                                hasInvalidExplicitTiffData = true
+                            }
+                            return
+                        }
+                        parsedIFD = v
+                    } else {
+                        parsedIFD = 0
+                    }
+
+                    let parsedFirstC = Int(attributeDict["FirstC"] ?? "0") ?? -1
+                    let parsedFirstZ = Int(attributeDict["FirstZ"] ?? "0") ?? -1
+                    let parsedFirstT = Int(attributeDict["FirstT"] ?? "0") ?? -1
+                    var parsedPlaneCount: Int? = nil
+                    if let pcStr = attributeDict["PlaneCount"] {
+                        guard let pc = Int(pcStr), pc >= 0 else {
+                            if inFirstImage || !finishedFirstImage {
+                                hasInvalidExplicitTiffData = true
+                            }
+                            return
+                        }
+                        parsedPlaneCount = pc
+                    }
+
+                    if inFirstImage || !finishedFirstImage {
+                        inFirstImageTiffData = true
+                        if parsedFirstC < 0 || parsedFirstZ < 0 || parsedFirstT < 0 {
+                            hasInvalidExplicitTiffData = true
+                            return
+                        }
+                        rawFirstImageTiffData.append(RawTiffDataEntry(
+                            ifd: parsedIFD,
+                            hasExplicitIFD: hasExplicitIFD,
+                            firstC: parsedFirstC,
+                            firstZ: parsedFirstZ,
+                            firstT: parsedFirstT,
+                            planeCount: parsedPlaneCount
+                        ))
+                    } else if hasExplicitIFD {
+                        let count = parsedPlaneCount ?? 1
+                        if count > 0 {
+                            for offset in 0..<min(count, 4096) {
+                                otherImageIFDs.insert(parsedIFD + offset)
                             }
                         }
+                    }
+                } else if local == "UUID" && inFirstImageTiffData {
+                    // External TIFF file reference inside Image 0's TiffData (FileName attribute pointing to another file)
+                    if let fileName = attributeDict["FileName"], !fileName.isEmpty {
+                        hasExternalUUID = true
                     }
                 } else if local == "Channel" && (inFirstImage || !finishedFirstImage) {
                     let name = attributeDict["Name"] ?? ""
@@ -2354,7 +2465,9 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
 
             func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
                 let local = elementName.components(separatedBy: ":").last ?? elementName
-                if local == "Image" && inFirstImage {
+                if local == "TiffData" {
+                    inFirstImageTiffData = false
+                } else if local == "Image" && inFirstImage {
                     inFirstImage = false
                     finishedFirstImage = true
                 }
@@ -2375,14 +2488,131 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         let parser = XMLParser(data: data)
         parser.delegate = delegate
         guard parser.parse(), delegate.sizeX > 0, delegate.sizeY > 0 else { return nil }
+
+        let safeSizeC = max(1, delegate.sizeC)
+        let safeSizeZ = max(1, delegate.sizeZ)
+        let safeSizeT = max(1, delegate.sizeT)
+        let safeTopIFDCount = max(0, topIFDCount)
+
+        // Expand OME-TIFF TiffData blocks strictly according to DimensionOrder and OME-TIFF specification:
+        // - If PlaneCount is omitted: default is 1 when IFD attribute is present, otherwise topIFDCount.
+        // - Traverse slow axes in DimensionOrder (handling cross-axis carry such as FirstZ=1, PlaneCount=2).
+        // - Reject out-of-range IFDs or conflicting channel assignments rather than silently swapping channels.
+        let orderSuffix = delegate.dimensionOrder.uppercased().hasPrefix("XY")
+            ? Array(delegate.dimensionOrder.uppercased().dropFirst(2))
+            : ["C", "Z", "T"]
+        let axes: [Character] = (orderSuffix.count == 3 && Set(orderSuffix) == Set(["C", "Z", "T"]))
+            ? orderSuffix
+            : ["C", "Z", "T"]
+
+        func dimSize(_ axis: Character) -> Int {
+            switch axis {
+            case "C": return safeSizeC
+            case "Z": return safeSizeZ
+            case "T": return safeSizeT
+            default: return 1
+            }
+        }
+
+        let d0 = dimSize(axes[0])
+        let d1 = dimSize(axes[1])
+        let d2 = dimSize(axes[2])
+        let (p01, ov1) = d0.multipliedReportingOverflow(by: d1)
+        let (totalLogicalPlanes, ov2) = p01.multipliedReportingOverflow(by: d2)
+        let logicalSpaceCap = (ov1 || ov2 || totalLogicalPlanes <= 0) ? safeTopIFDCount : totalLogicalPlanes
+
+        var explicitChannelIFDs: [Int: Int] = [:]
+        var explicitAllFirstImageIFDs: Set<Int> = []
+        var hasInvalidExplicit = delegate.hasInvalidExplicitTiffData
+
+        if !delegate.rawFirstImageTiffData.isEmpty && !hasInvalidExplicit {
+            for entry in delegate.rawFirstImageTiffData {
+                if entry.firstC >= safeSizeC || entry.firstZ >= safeSizeZ || entry.firstT >= safeSizeT {
+                    hasInvalidExplicit = true
+                    break
+                }
+                let rawCount: Int
+                if let explicitPC = entry.planeCount {
+                    rawCount = explicitPC
+                } else {
+                    rawCount = entry.hasExplicitIFD ? 1 : safeTopIFDCount
+                }
+                if rawCount == 0 { continue }
+
+                // Compute starting linear plane index along DimensionOrder
+                func coord(_ axis: Character) -> Int {
+                    switch axis {
+                    case "C": return entry.firstC
+                    case "Z": return entry.firstZ
+                    case "T": return entry.firstT
+                    default: return 0
+                    }
+                }
+                let startIdx = coord(axes[0]) + coord(axes[1]) * d0 + coord(axes[2]) * d0 * d1
+                if startIdx >= logicalSpaceCap {
+                    hasInvalidExplicit = true
+                    break
+                }
+
+                // When PlaneCount was explicitly specified (or IFD explicitly specified), out-of-range IFD is an error.
+                // When both IFD & PlaneCount were omitted (<TiffData/>), cap at min(logicalSpaceCap - startIdx, safeTopIFDCount - entry.ifd).
+                let isUnboundedDefault = (!entry.hasExplicitIFD && entry.planeCount == nil)
+                let maxAvailableIFDs = safeTopIFDCount - entry.ifd
+                if maxAvailableIFDs <= 0 {
+                    hasInvalidExplicit = true
+                    break
+                }
+                if !isUnboundedDefault && (entry.ifd + rawCount > safeTopIFDCount) {
+                    hasInvalidExplicit = true
+                    break
+                }
+
+                let effectiveCount = min(rawCount, min(maxAvailableIFDs, logicalSpaceCap - startIdx))
+                for step in 0..<effectiveCount {
+                    let linear = startIdx + step
+                    let c0 = linear % d0
+                    let rem = linear / d0
+                    let c1 = rem % d1
+                    let c2 = rem / d1
+
+                    var ch = 0, z = 0, t = 0
+                    for (axis, val) in zip(axes, [c0, c1, c2]) {
+                        switch axis {
+                        case "C": ch = val
+                        case "Z": z = val
+                        case "T": t = val
+                        default: break
+                        }
+                    }
+
+                    let mappedIFD = entry.ifd + step
+                    explicitAllFirstImageIFDs.insert(mappedIFD)
+                    if z == 0 && t == 0 {
+                        if let existing = explicitChannelIFDs[ch], existing != mappedIFD {
+                            hasInvalidExplicit = true
+                            break
+                        }
+                        explicitChannelIFDs[ch] = mappedIFD
+                    }
+                }
+                if hasInvalidExplicit { break }
+            }
+        }
+
         return OMEXMLInfo(
             sizeX: delegate.sizeX,
             sizeY: delegate.sizeY,
-            sizeC: max(1, delegate.sizeC),
-            sizeZ: max(1, delegate.sizeZ),
-            sizeT: max(1, delegate.sizeT),
+            sizeC: safeSizeC,
+            sizeZ: safeSizeZ,
+            sizeT: safeSizeT,
             dimensionOrder: delegate.dimensionOrder,
-            explicitChannelIFDs: delegate.explicitChannelIFDs,
+            hasExplicitTiffData: !delegate.rawFirstImageTiffData.isEmpty,
+            hasExternalUUID: delegate.hasExternalUUID,
+            hasInvalidExplicitTiffData: hasInvalidExplicit,
+            imageCount: max(1, delegate.imageCount),
+            explicitChannelIFDs: explicitChannelIFDs,
+            explicitAllFirstImageIFDs: explicitAllFirstImageIFDs,
+            otherImageIFDs: delegate.otherImageIFDs,
             physicalSizeXUm: delegate.physX,
             physicalSizeYUm: delegate.physY,
             channels: delegate.channels

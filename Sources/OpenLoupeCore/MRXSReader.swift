@@ -302,27 +302,53 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             sourceURL = url
         } else if url.lastPathComponent.lowercased() == "slidedat.ini" {
             // User opened Slidedat.ini inside the data directory.
+            let realIniURL = url.standardizedFileURL.resolvingSymlinksInPath()
+            let expectedParent = realIniURL.deletingLastPathComponent()
             if let companionDirectoryURL {
                 heldTokens.append(SecurityScopedToken(url: companionDirectoryURL))
-                resolvedDataDir = companionDirectoryURL
+                let nestedParent = companionDirectoryURL.appendingPathComponent(expectedParent.lastPathComponent)
+                if Self.directoriesMatch(companionDirectoryURL, expected: expectedParent) {
+                    resolvedDataDir = companionDirectoryURL
+                } else if Self.directoriesMatch(nestedParent, expected: expectedParent) {
+                    resolvedDataDir = nestedParent
+                } else {
+                    throw SlideError.companionDirectoryMismatch(
+                        expectedDirectoryURL: expectedParent,
+                        selectedDirectoryURL: companionDirectoryURL
+                    )
+                }
             } else {
-                let parent = url.deletingLastPathComponent()
-                resolvedDataDir = parent
+                resolvedDataDir = expectedParent
             }
-            displayTitle = resolvedDataDir.lastPathComponent
+            displayTitle = expectedParent.lastPathComponent
             sourceURL = url
         } else if url.pathExtension.lowercased() == "mrxs" {
-            let expectedDir = url.deletingPathExtension()
+            // Resolve symlinked .mrxs anchor first so expected companion directory follows the real slide location.
+            let resolvedAnchor = url.standardizedFileURL.resolvingSymlinksInPath()
+            let expectedDir = resolvedAnchor.deletingPathExtension()
             if let companionDirectoryURL {
                 heldTokens.append(SecurityScopedToken(url: companionDirectoryURL))
                 // User might have selected either the companion folder itself or its parent folder.
+                // Verify directory identity strictly against expectedDir (even if a parent folder also contains a Slidedat.ini).
                 let nestedDir = companionDirectoryURL.appendingPathComponent(expectedDir.lastPathComponent)
-                if Self.findFileCaseInsensitive(named: "Slidedat.ini", in: companionDirectoryURL) != nil {
+                let directMatches = Self.directoriesMatch(companionDirectoryURL, expected: expectedDir)
+                let nestedMatches = !directMatches && Self.directoriesMatch(nestedDir, expected: expectedDir)
+
+                if directMatches {
+                    guard Self.findFileCaseInsensitive(named: "Slidedat.ini", in: companionDirectoryURL) != nil else {
+                        throw SlideError.companionDirectoryMissing(expectedDirectoryURL: expectedDir)
+                    }
                     resolvedDataDir = companionDirectoryURL
-                } else if Self.findFileCaseInsensitive(named: "Slidedat.ini", in: nestedDir) != nil {
+                } else if nestedMatches {
+                    guard Self.findFileCaseInsensitive(named: "Slidedat.ini", in: nestedDir) != nil else {
+                        throw SlideError.companionDirectoryMissing(expectedDirectoryURL: expectedDir)
+                    }
                     resolvedDataDir = nestedDir
                 } else {
-                    throw SlideError.companionDirectoryMissing(expectedDirectoryURL: expectedDir)
+                    throw SlideError.companionDirectoryMismatch(
+                        expectedDirectoryURL: expectedDir,
+                        selectedDirectoryURL: companionDirectoryURL
+                    )
                 }
             } else {
                 // Attempt to read sibling directory (succeeds outside sandbox or when parent was already granted).
@@ -338,7 +364,7 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                     }
                 } else {
                     // Under macOS App Sandbox, `fileExists` returns false for sibling folders without permission.
-                    let probeParent = url.deletingLastPathComponent()
+                    let probeParent = expectedDir.deletingLastPathComponent()
                     if !fm.isReadableFile(atPath: probeParent.path) {
                         throw SlideError.companionDirectoryAccessRequired(expectedDirectoryURL: expectedDir)
                     }
@@ -2079,6 +2105,21 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             }
         }
         return out
+    }
+
+    /// Verifies that `candidate` refers to the exact same filesystem directory as `expected`.
+    /// Prefers `fileResourceIdentifierKey` (handles case-insensitive APFS & symlinks reliably) and falls back
+    /// to exact symlink-resolved normalized path comparison when resource identifiers are unavailable (e.g. some network volumes).
+    static func directoriesMatch(_ candidate: URL, expected: URL) -> Bool {
+        let candReal = candidate.standardizedFileURL.resolvingSymlinksInPath()
+        let expReal = expected.standardizedFileURL.resolvingSymlinksInPath()
+
+        let candRes = (try? candReal.resourceValues(forKeys: [.fileResourceIdentifierKey]))?.fileResourceIdentifier
+        let expRes = (try? expReal.resourceValues(forKeys: [.fileResourceIdentifierKey]))?.fileResourceIdentifier
+        if let candRes, let expRes {
+            return candRes.isEqual(expRes)
+        }
+        return candReal.path == expReal.path
     }
 
     private static func padOrCropRGBA8(

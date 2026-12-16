@@ -292,6 +292,7 @@ public enum SlideError: LocalizedError, Sendable {
     case fileNotFound(URL)
     case companionDirectoryMissing(expectedDirectoryURL: URL)
     case companionDirectoryAccessRequired(expectedDirectoryURL: URL)
+    case companionDirectoryMismatch(expectedDirectoryURL: URL, selectedDirectoryURL: URL)
     case invalidHeader(String)
     case corruptMetadata(String)
     case corruptIndex(String)
@@ -309,6 +310,8 @@ public enum SlideError: LocalizedError, Sendable {
             return OpenLoupeLocalization.format("Missing companion MRXS data folder '%@'. Keep the .mrxs file and its same-name folder in the same directory.", dirURL.lastPathComponent)
         case .companionDirectoryAccessRequired(let dirURL):
             return OpenLoupeLocalization.format("OpenLoupe needs permission to read the companion MRXS folder '%@'.", dirURL.lastPathComponent)
+        case .companionDirectoryMismatch(let expectedDir, let selectedDir):
+            return OpenLoupeLocalization.format("Selected folder '%@' does not match the expected MRXS data folder '%@'. Please choose '%@' or its parent folder.", selectedDir.lastPathComponent, expectedDir.lastPathComponent, expectedDir.lastPathComponent)
         case .invalidHeader(let detail):
             return OpenLoupeLocalization.format("Invalid slide header: %@", detail)
         case .corruptMetadata(let detail):
@@ -515,5 +518,193 @@ public enum SlideMagnification {
 
         let clamped = min(max(logStep, -maxLogStep), maxLogStep)
         return exp(clamped)
+    }
+}
+
+/// Spatial tile cell `(level, col, row)` admitted atomically across all needed plane groups.
+public struct GPUTileCell: Hashable, Sendable {
+    public let level: Int
+    public let col: Int
+    public let row: Int
+
+    public init(level: Int, col: Int, row: Int) {
+        self.level = level
+        self.col = col
+        self.row = row
+    }
+}
+
+/// Deterministic GPU tile-budget admission result preventing single-level giant slides
+/// from thrashing cache eviction or drawing partial fluorescence channels.
+public struct GPUTileAdmissionPlan: Equatable, Sendable {
+    public let admittedKeys: Set<TileKey>
+    public let admittedCells: Set<GPUTileCell>
+    public let admittedBytes: Int
+    public let isPrimaryViewportConstrained: Bool
+
+    public init(
+        admittedKeys: Set<TileKey>,
+        admittedCells: Set<GPUTileCell>,
+        admittedBytes: Int,
+        isPrimaryViewportConstrained: Bool
+    ) {
+        self.admittedKeys = admittedKeys
+        self.admittedCells = admittedCells
+        self.admittedBytes = admittedBytes
+        self.isPrimaryViewportConstrained = isPrimaryViewportConstrained
+    }
+}
+
+public enum SlideGPUTileBudget {
+    /// Estimates actual resident GPU texture memory (including mipmaps and all packed RGBA slots
+    /// belonging to `planeGroup`, regardless of how many channels inside that group are currently visible).
+    public static func estimatedTileBytes(
+        level: PyramidLevel,
+        planeGroup: Int,
+        metadata: SlideMetadata
+    ) -> Int {
+        let pixels = Int64(max(1, level.tileWidth)) * Int64(max(1, level.tileHeight))
+        let bytesPerPixel: Int64
+        if metadata.colorMode == .brightfieldRGB {
+            bytesPerPixel = 4
+        } else {
+            let groupChannels = metadata.channels.filter { $0.planeGroup == planeGroup }
+            let maxComp = groupChannels.map(\.componentIndex).max() ?? 0
+            let channelCount = max(groupChannels.count, maxComp + 1)
+            let bytesPerComponent: Int64 = metadata.bitDepth > 8 ? 2 : 1
+            if channelCount <= 1 && maxComp == 0 {
+                // Single-channel plane group uploads as r8Unorm or r16Unorm.
+                bytesPerPixel = bytesPerComponent
+            } else {
+                // Packed multi-channel plane group uploads ceil(channelCount / 4) RGBA8/RGBA16 textures.
+                let packCount = Int64(max(1, (maxComp / 4) + 1))
+                bytesPerPixel = packCount * 4 * bytesPerComponent
+            }
+        }
+
+        let (rawBytes, overflow) = pixels.multipliedReportingOverflow(by: bytesPerPixel)
+        if overflow { return Int.max / 4 }
+        let withMips: Double = max(level.tileWidth, level.tileHeight) > 1
+            ? (Double(rawBytes) * 1.34).rounded(.up)
+            : Double(rawBytes)
+        if withMips >= Double(Int.max / 4) { return Int.max / 4 }
+        return max(1, Int(withMips))
+    }
+
+    /// Estimates the full visible viewport working set in bytes at `level` for level selection.
+    public static func estimatedViewportBytes(
+        level: PyramidLevel,
+        tileCount: Int,
+        neededGroups: Set<Int>,
+        metadata: SlideMetadata
+    ) -> Int {
+        guard tileCount > 0, !neededGroups.isEmpty else { return 0 }
+        let perCell = neededGroups.reduce(0) { acc, group in
+            let add = estimatedTileBytes(level: level, planeGroup: group, metadata: metadata)
+            let (sum, overflow) = acc.addingReportingOverflow(add)
+            return overflow ? Int.max / 4 : sum
+        }
+        let (total, overflow) = perCell.multipliedReportingOverflow(by: tileCount)
+        return overflow ? Int.max / 4 : total
+    }
+
+    /// Deterministically admits spatial cells (fallback level first, then primary viewport from center outward)
+    /// atomically across all `neededGroups` within `frameBudgetBytes`.
+    public static func planAdmission(
+        primaryLevel: PyramidLevel,
+        primaryColRange: ClosedRange<Int>,
+        primaryRowRange: ClosedRange<Int>,
+        fallbackLevel: PyramidLevel?,
+        neededGroups: Set<Int>,
+        metadata: SlideMetadata,
+        frameBudgetBytes: Int
+    ) -> GPUTileAdmissionPlan {
+        let sortedGroups = neededGroups.sorted()
+        guard !sortedGroups.isEmpty else {
+            return GPUTileAdmissionPlan(
+                admittedKeys: [],
+                admittedCells: [],
+                admittedBytes: 0,
+                isPrimaryViewportConstrained: false
+            )
+        }
+        guard frameBudgetBytes > 0 else {
+            return GPUTileAdmissionPlan(
+                admittedKeys: [],
+                admittedCells: [],
+                admittedBytes: 0,
+                isPrimaryViewportConstrained: true
+            )
+        }
+
+        func cellByteCost(at level: PyramidLevel) -> Int {
+            sortedGroups.reduce(0) { acc, group in
+                let add = estimatedTileBytes(level: level, planeGroup: group, metadata: metadata)
+                let (sum, overflow) = acc.addingReportingOverflow(add)
+                return overflow ? Int.max / 4 : sum
+            }
+        }
+
+        var remaining = frameBudgetBytes
+        var admittedKeys = Set<TileKey>()
+        var admittedCells = Set<GPUTileCell>()
+        var admittedBytes = 0
+        var constrained = false
+
+        // 1. Admit coarse fallback overview tiles first (row-major deterministic order) so panning stays crisp.
+        if let fb = fallbackLevel, fb.index != primaryLevel.index, fb.tilesX > 0, fb.tilesY > 0 {
+            let fbCost = cellByteCost(at: fb)
+            for row in 0..<fb.tilesY {
+                for col in 0..<fb.tilesX {
+                    guard fbCost <= remaining else { break }
+                    remaining -= fbCost
+                    admittedBytes += fbCost
+                    admittedCells.insert(GPUTileCell(level: fb.index, col: col, row: row))
+                    for group in sortedGroups {
+                        admittedKeys.insert(TileKey(level: fb.index, col: col, row: row, planeGroup: group))
+                    }
+                }
+            }
+        }
+
+        // 2. Admit primary viewport cells atomically from viewport center outward with deterministic tie-breaking.
+        let centerCol = (Double(primaryColRange.lowerBound) + Double(primaryColRange.upperBound)) * 0.5
+        let centerRow = (Double(primaryRowRange.lowerBound) + Double(primaryRowRange.upperBound)) * 0.5
+        var primaryCells: [(row: Int, col: Int, distSq: Double)] = []
+        primaryCells.reserveCapacity((primaryRowRange.upperBound - primaryRowRange.lowerBound + 1) * (primaryColRange.upperBound - primaryColRange.lowerBound + 1))
+        for row in primaryRowRange {
+            for col in primaryColRange {
+                let dc = Double(col) - centerCol
+                let dr = Double(row) - centerRow
+                primaryCells.append((row: row, col: col, distSq: dc * dc + dr * dr))
+            }
+        }
+        primaryCells.sort { lhs, rhs in
+            if abs(lhs.distSq - rhs.distSq) > 1e-9 { return lhs.distSq < rhs.distSq }
+            if lhs.row != rhs.row { return lhs.row < rhs.row }
+            return lhs.col < rhs.col
+        }
+
+        let primaryCost = cellByteCost(at: primaryLevel)
+        for cell in primaryCells {
+            if primaryCost <= remaining {
+                remaining -= primaryCost
+                admittedBytes += primaryCost
+                admittedCells.insert(GPUTileCell(level: primaryLevel.index, col: cell.col, row: cell.row))
+                for group in sortedGroups {
+                    admittedKeys.insert(TileKey(level: primaryLevel.index, col: cell.col, row: cell.row, planeGroup: group))
+                }
+            } else {
+                constrained = true
+                break
+            }
+        }
+
+        return GPUTileAdmissionPlan(
+            admittedKeys: admittedKeys,
+            admittedCells: admittedCells,
+            admittedBytes: admittedBytes,
+            isPrimaryViewportConstrained: constrained
+        )
     }
 }

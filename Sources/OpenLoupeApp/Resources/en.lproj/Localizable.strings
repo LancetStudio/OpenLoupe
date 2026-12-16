@@ -151,7 +151,10 @@
 "Include Calibrated Scale Bar" = "Include Calibrated Scale Bar";
 "Cancel" = "Cancel";
 "Rendering…" = "Rendering…";
+"Saving…" = "Saving…";
 "Export…" = "Export…";
+"Zoom in for full detail" = "Zoom in for full detail";
+"Fluorescence viewport exceeds GPU tile memory budget. Zoom in to inspect all tiles at full resolution." = "Fluorescence viewport exceeds GPU tile memory budget. Zoom in to inspect all tiles at full resolution.";
 "1× Viewport (%@)" = "1× Viewport (%@)";
 "2× High-DPI (%@)" = "2× High-DPI (%@)";
 "4× Publication (%@)" = "4× Publication (%@)";
@@ -263,6 +266,7 @@
 "File not found: %@" = "File not found: %@";
 "Missing companion MRXS data folder '%@'. Keep the .mrxs file and its same-name folder in the same directory." = "Missing companion MRXS data folder '%@'. Keep the .mrxs file and its same-name folder in the same directory.";
 "OpenLoupe needs permission to read the companion MRXS folder '%@'." = "OpenLoupe needs permission to read the companion MRXS folder '%@'.";
+"Selected folder '%@' does not match the expected MRXS data folder '%@'. Please choose '%@' or its parent folder." = "Selected folder '%@' does not match the expected MRXS data folder '%@'. Please choose '%@' or its parent folder.";
 "Invalid slide header: %@" = "Invalid slide header: %@";
 "Invalid or incomplete slide metadata: %@" = "Invalid or incomplete slide metadata: %@";
 "Invalid slide index structure: %@" = "Invalid slide index structure: %@";
@@ -270,6 +274,7 @@
 "Slide I/O error: %@" = "Slide I/O error: %@";
 "Tile decoding failed: %@" = "Tile decoding failed: %@";
 "Folder '%@' does not contain a Slidedat.ini or .mrxs slide." = "Folder '%@' does not contain a Slidedat.ini or .mrxs slide.";
+"Folder '%@' contains multiple .mrxs slides (%lld). Please select a specific .mrxs file." = "Folder '%@' contains multiple .mrxs slides (%lld). Please select a specific .mrxs file.";
 "Unsupported file extension '.%@'." = "Unsupported file extension '.%@'.";
 "Could not render export region." = "Could not render export region.";
 "Could not render capture region." = "Could not render capture region.";
@@ -281,5 +286,7 @@
 "Failed to write image to clipboard." = "Failed to write image to clipboard.";
 "Selection Exceeds Zoom Limit" = "Selection Exceeds Zoom Limit";
 "Could not fit the entire selection inside the fixed pixel viewfinder; kept your freehand region." = "Could not fit the entire selection inside the fixed pixel viewfinder; kept your freehand region.";
+"Selection Cannot Be Locked" = "Selection Cannot Be Locked";
+"Could not lock the selection to a fixed size without cropping or exceeding size limits; kept your freehand region." = "Could not lock the selection to a fixed size without cropping or exceeding size limits; kept your freehand region.";
 "Enter a valid positive number." = "Enter a valid positive number.";
 "Selection is no longer valid for this slide." = "Selection is no longer valid for this slide.";

@@ -27,8 +27,13 @@ public enum OpenLoupeLoader {
             }
             // Or maybe the user selected a parent folder containing a single `.mrxs` + companion folder
             if let items = try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil) {
-                if let mrxsFile = items.first(where: { $0.pathExtension.lowercased() == "mrxs" }) {
-                    return try MRXSReader(url: mrxsFile, companionDirectoryURL: url)
+                let mrxsFiles = items.filter { $0.pathExtension.lowercased() == "mrxs" }
+                if mrxsFiles.count == 1, let onlyMRXS = mrxsFiles.first {
+                    return try MRXSReader(url: onlyMRXS, companionDirectoryURL: url)
+                } else if mrxsFiles.count > 1 {
+                    throw SlideError.unsupportedFormat(
+                        OpenLoupeLocalization.format("Folder '%@' contains multiple .mrxs slides (%lld). Please select a specific .mrxs file.", url.lastPathComponent, Int64(mrxsFiles.count))
+                    )
                 }
             }
             throw SlideError.unsupportedFormat(
@@ -743,8 +748,8 @@ public enum SlideCompositor {
                 }
             } else {
                 // Banded multi-channel fluorescence floating-point accumulation:
-                // bounds peak float buffer to <= 48 MiB even for 8192x8192 exports while keeping
-                // tile reads single-pass across adjacent bands via a tiny active-row cache.
+                // bounds peak float buffer to <= 48 MiB even for 8192x8192 exports while strictly
+                // bounding boundary-row tile caching (<= 64 MiB total; zero caching on single-band overviews).
                 let visibleChannels = meta.channels.compactMap { ch -> (SlideChannel, ChannelDisplaySetting)? in
                     guard let s = channelSettings.first(where: { $0.id == ch.id }), s.isVisible else { return nil }
                     return (ch, s)
@@ -753,8 +758,10 @@ public enum SlideCompositor {
                 let sortedGroups = byGroup.keys.sorted()
 
                 let bandHeight = min(outH, 512)
+                let maxBoundaryCacheBytes = 64 * 1024 * 1024
                 var accumRGB = [Float](repeating: 0, count: outW * bandHeight * 3)
-                var cachedRowTiles: [TileKey: DecodedTile?] = [:]
+                var cachedRowTiles: [TileKey: (tile: DecodedTile?, bytes: Int)] = [:]
+                var cachedRowBytes = 0
 
                 var bandY0 = 0
                 while bandY0 < outH {
@@ -773,25 +780,44 @@ public enum SlideCompositor {
                     let bandMinRow = max(minRow, Int(floor(bandLY0 / Double(level.tileHeight))))
                     let bandMaxRow = min(maxRow, Int(floor((bandLY1 - 1e-6) / Double(level.tileHeight))))
 
-                    // Drop tile rows strictly above the current band so memory stays bounded.
+                    let hasNextBand = (bandY1 < outH)
+                    let nextBandMinRow: Int = hasNextBand
+                        ? max(minRow, Int(floor((ly0 + Double(bandY1) * scaleY) / Double(level.tileHeight))))
+                        : Int.max
+
+                    // Drop tile rows strictly above the current band so memory stays strictly bounded.
                     if !cachedRowTiles.isEmpty {
-                        cachedRowTiles = cachedRowTiles.filter { $0.key.row >= bandMinRow }
+                        var kept: [TileKey: (tile: DecodedTile?, bytes: Int)] = [:]
+                        var keptBytes = 0
+                        for (k, entry) in cachedRowTiles where k.row >= bandMinRow {
+                            kept[k] = entry
+                            keptBytes += entry.bytes
+                        }
+                        cachedRowTiles = kept
+                        cachedRowBytes = keptBytes
                     }
 
                     if bandMinRow <= bandMaxRow {
                         for group in sortedGroups {
                             guard let pairs = byGroup[group] else { continue }
                             for row in bandMinRow...bandMaxRow {
+                                let retainForNextBand = hasNextBand && (row == bandMaxRow) && (bandMaxRow >= nextBandMinRow)
                                 for col in minCol...maxCol {
                                     try Task.checkCancellation()
                                     let tKey = TileKey(level: level.index, col: col, row: row, planeGroup: group)
                                     let tileOpt: DecodedTile?
-                                    if let cached = cachedRowTiles[tKey] {
-                                        tileOpt = cached
+                                    if let cached = cachedRowTiles.removeValue(forKey: tKey) {
+                                        cachedRowBytes = max(0, cachedRowBytes - cached.bytes)
+                                        tileOpt = cached.tile
                                     } else {
-                                        let loaded = try await reader.readTile(level: level.index, col: col, row: row, planeGroup: group)
-                                        cachedRowTiles[tKey] = loaded
-                                        tileOpt = loaded
+                                        tileOpt = try await reader.readTile(level: level.index, col: col, row: row, planeGroup: group)
+                                    }
+                                    if retainForNextBand {
+                                        let cost = tileOpt?.estimatedByteCost ?? 0
+                                        if cost <= maxBoundaryCacheBytes && (cachedRowBytes + cost) <= maxBoundaryCacheBytes {
+                                            cachedRowTiles[tKey] = (tileOpt, cost)
+                                            cachedRowBytes += cost
+                                        }
                                     }
                                     guard let tile = tileOpt else { continue }
                                     let validW = min(tile.width, max(0, level.width - col * level.tileWidth))
@@ -885,6 +911,19 @@ public enum SlideCompositor {
             throw SlideError.ioFailure(OpenLoupeLocalization.string("Failed to encode lossless image data."))
         }
         return mutableData as Data
+    }
+
+    /// Atomically writes pre-encoded PNG or TIFF image bytes to `destinationURL`.
+    /// Foundation's `.atomic` uses the system `.itemReplacementDirectory` on macOS App Sandbox,
+    /// ensuring an existing destination file is never partially overwritten on error.
+    public static func writeEncodedImageAtomically(_ data: Data, to destinationURL: URL) throws {
+        do {
+            try data.write(to: destinationURL, options: [.atomic])
+        } catch {
+            throw SlideError.ioFailure(
+                OpenLoupeLocalization.format("Failed to write exported image '%@'.", destinationURL.lastPathComponent)
+            )
+        }
     }
 
     /// Writes a `CGImage` losslessly to PNG or TIFF at `destinationURL`.

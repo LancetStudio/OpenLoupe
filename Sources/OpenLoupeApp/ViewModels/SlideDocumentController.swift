@@ -99,8 +99,11 @@ public final class SlideDocumentController {
     public private(set) var tileCache = TileCache(maxBytes: 512 * 1024 * 1024)
     public var channelSettings: [ChannelDisplaySetting] = []
     public var viewport = SlideViewportState()
+    /// Scale-only observable mirror of `viewport.scale` so scale-only HUD leaves do not re-evaluate during 120 Hz panning.
+    public private(set) var viewportScale: Double = 1.0
     public var canvasPointSize: CGSize = .zero
     public private(set) var backingScaleFactor: Double = max(1.0, Double(NSScreen.main?.backingScaleFactor ?? 2.0))
+    public var isGPUViewportBudgetConstrained: Bool = false
 
     public private(set) var overviewImage: CGImage?
     public private(set) var associatedImages: [AssociatedImageKind: CGImage] = [:]
@@ -130,6 +133,9 @@ public final class SlideDocumentController {
     }
 
     @ObservationIgnored public weak var undoManager: UndoManager?
+    @ObservationIgnored public private(set) var activeOpenRequestID: UInt64 = 0
+    @ObservationIgnored private var isFittedToWindow = false
+    @ObservationIgnored private var isWindowClosing = false
     @ObservationIgnored private var openTask: Task<Void, Never>?
     @ObservationIgnored private var overviewTask: Task<Void, Never>?
     @ObservationIgnored private var associatedImagesTask: Task<Void, Never>?
@@ -258,6 +264,63 @@ public final class SlideDocumentController {
     public func updateBackingScaleFactor(_ newScale: Double) {
         guard newScale.isFinite, newScale >= 1.0, abs(newScale - backingScaleFactor) > 0.01 else { return }
         backingScaleFactor = newScale
+        guard metadata != nil else { return }
+        if isFittedToWindow {
+            fitToWindow(cancelPendingAutoFit: false)
+        } else {
+            let bounds = scaleBounds
+            let clamped = min(max(viewport.scale, bounds.min), bounds.max)
+            if abs(clamped - viewport.scale) > 1e-9 {
+                viewport.scale = clamped
+                viewportScale = clamped
+                clampViewportCenter()
+                requestRender()
+            }
+        }
+    }
+
+    public func allocateOpenRequestID() -> UInt64 {
+        activeOpenRequestID &+= 1
+        return activeOpenRequestID
+    }
+
+    /// Idempotent window-close cleanup canceling all cancellable background work while preserving
+    /// any already-committed atomic Save As disk write.
+    public func handleWindowWillClose() {
+        guard !isWindowClosing else { return }
+        isWindowClosing = true
+        activeOpenRequestID &+= 1
+        openTask?.cancel()
+        openTask = nil
+        overviewTask?.cancel()
+        overviewTask = nil
+        associatedImagesTask?.cancel()
+        associatedImagesTask = nil
+        cancelActiveAutoContrast()
+        cancelAutoFit()
+        discardPendingCoalescedUndo()
+        undoManager?.removeAllActions(withTarget: self)
+        isLoading = false
+        showExportSheet = false
+        isGPUViewportBudgetConstrained = false
+        capture.handleWindowWillClose()
+        let oldCache = tileCache
+        tileCache = TileCache(maxBytes: 64 * 1024 * 1024)
+        Task { await oldCache.removeAll() }
+    }
+
+    private nonisolated static func runCancellableDetached<T: Sendable>(
+        priority: TaskPriority,
+        operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        let detached = Task.detached(priority: priority) {
+            try await operation()
+        }
+        return try await withTaskCancellationHandler {
+            try await detached.value
+        } onCancel: {
+            detached.cancel()
+        }
     }
 
     // MARK: - Open & Sandbox Companion Folder Grant
@@ -287,7 +350,17 @@ public final class SlideDocumentController {
         }
     }
 
-    public func openSlide(at url: URL, companionDirectoryURL: URL? = nil) {
+    public func openSlide(at url: URL, companionDirectoryURL: URL? = nil, requestID: UInt64? = nil) {
+        guard !isWindowClosing else { return }
+        let effectiveRequestID: UInt64
+        if let requestID {
+            guard requestID == activeOpenRequestID else { return }
+            effectiveRequestID = requestID
+        } else {
+            activeOpenRequestID &+= 1
+            effectiveRequestID = activeOpenRequestID
+        }
+
         openTask?.cancel()
         cancelActiveAutoContrast()
         errorMessage = nil
@@ -298,11 +371,11 @@ public final class SlideDocumentController {
 
         openTask = Task {
             do {
-                let openedReader = try await Task.detached(priority: .userInitiated) {
+                let openedReader = try await Self.runCancellableDetached(priority: .userInitiated) {
                     try OpenLoupeLoader.open(url: targetURL, companionDirectoryURL: companionURL)
-                }.value
+                }
 
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, !self.isWindowClosing, effectiveRequestID == self.activeOpenRequestID else { return }
                 self.overviewTask?.cancel()
                 self.associatedImagesTask?.cancel()
                 self.cancelActiveAutoContrast()
@@ -329,6 +402,8 @@ public final class SlideDocumentController {
                 self.soloedChannelID = nil
                 self.overviewImage = nil
                 self.associatedImages = [:]
+                self.isGPUViewportBudgetConstrained = false
+                self.isFittedToWindow = false
                 self.slideGeneration &+= 1
                 self.inspectorTab = nextShowInspector ? .channels : .info
                 self.showInspector = nextShowInspector
@@ -354,11 +429,25 @@ public final class SlideDocumentController {
                 self.loadOverview(for: openedReader, generation: self.slideGeneration)
                 self.loadAssociatedImages(for: openedReader, generation: self.slideGeneration)
             } catch SlideError.companionDirectoryAccessRequired(let expectedDirURL) {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, !self.isWindowClosing, effectiveRequestID == self.activeOpenRequestID else { return }
                 self.isLoading = false
-                self.promptForMRXSCompanionFolder(mrxsURL: targetURL, expectedDirectoryURL: expectedDirURL)
+                self.promptForMRXSCompanionFolder(
+                    mrxsURL: targetURL,
+                    expectedDirectoryURL: expectedDirURL,
+                    requestID: effectiveRequestID,
+                    mismatchSelectedDirectoryURL: nil
+                )
+            } catch SlideError.companionDirectoryMismatch(let expectedDirURL, let selectedDirURL) {
+                guard !Task.isCancelled, !self.isWindowClosing, effectiveRequestID == self.activeOpenRequestID else { return }
+                self.isLoading = false
+                self.promptForMRXSCompanionFolder(
+                    mrxsURL: targetURL,
+                    expectedDirectoryURL: expectedDirURL,
+                    requestID: effectiveRequestID,
+                    mismatchSelectedDirectoryURL: selectedDirURL
+                )
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, !self.isWindowClosing, effectiveRequestID == self.activeOpenRequestID else { return }
                 self.isLoading = false
                 self.errorMessage = error.localizedDescription
             }
@@ -392,6 +481,7 @@ public final class SlideDocumentController {
     }
 
     public func closeSlide() {
+        activeOpenRequestID &+= 1
         openTask?.cancel()
         overviewTask?.cancel()
         associatedImagesTask?.cancel()
@@ -399,10 +489,14 @@ public final class SlideDocumentController {
         discardPendingCoalescedUndo()
         undoManager?.removeAllActions(withTarget: self)
         isLoading = false
+        isFittedToWindow = false
+        isGPUViewportBudgetConstrained = false
         cancelAutoFit()
         showExportSheet = false
         capture.handleSlideClosed()
         canvasPointSize = .zero
+        viewport = SlideViewportState()
+        viewportScale = 1.0
         reader = nil
         metadata = nil
         channelSettings = []
@@ -418,13 +512,27 @@ public final class SlideDocumentController {
         Task { await oldCache.removeAll() }
     }
 
-    private func promptForMRXSCompanionFolder(mrxsURL: URL, expectedDirectoryURL: URL) {
+    private func promptForMRXSCompanionFolder(
+        mrxsURL: URL,
+        expectedDirectoryURL: URL,
+        requestID: UInt64,
+        mismatchSelectedDirectoryURL: URL?
+    ) {
         let panel = NSOpenPanel()
         panel.title = OpenLoupeLocalization.string("Grant Access to MRXS Data Folder")
-        panel.message = OpenLoupeLocalization.format(
-            "Allow OpenLoupe to read the companion data folder '%@' so this MRXS slide can be opened.",
-            expectedDirectoryURL.lastPathComponent
-        )
+        if let mismatchSelectedDirectoryURL {
+            panel.message = OpenLoupeLocalization.format(
+                "Selected folder '%@' does not match the expected MRXS data folder '%@'. Please choose '%@' or its parent folder.",
+                mismatchSelectedDirectoryURL.lastPathComponent,
+                expectedDirectoryURL.lastPathComponent,
+                expectedDirectoryURL.lastPathComponent
+            )
+        } else {
+            panel.message = OpenLoupeLocalization.format(
+                "Allow OpenLoupe to read the companion data folder '%@' so this MRXS slide can be opened.",
+                expectedDirectoryURL.lastPathComponent
+            )
+        }
         panel.prompt = OpenLoupeLocalization.string("Grant Folder Access")
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -432,8 +540,10 @@ public final class SlideDocumentController {
         panel.directoryURL = expectedDirectoryURL.deletingLastPathComponent()
 
         if panel.runModal() == .OK, let grantedDir = panel.url {
-            openSlide(at: mrxsURL, companionDirectoryURL: grantedDir)
+            guard requestID == activeOpenRequestID, !isWindowClosing else { return }
+            openSlide(at: mrxsURL, companionDirectoryURL: grantedDir, requestID: requestID)
         } else {
+            guard requestID == activeOpenRequestID, !isWindowClosing else { return }
             errorMessage = OpenLoupeLocalization.format(
                 "Folder access cancelled. You can also drag the '%@' folder directly into OpenLoupe.",
                 expectedDirectoryURL.lastPathComponent
@@ -455,7 +565,7 @@ public final class SlideDocumentController {
         zoom(by: Self.zoomOutStepFactor)
     }
 
-    private var scaleBounds: (min: Double, max: Double) {
+    public var scaleBounds: (min: Double, max: Double) {
         guard let meta = metadata else { return (0.002, 25.0) }
         let effectiveW = canvasPointSize.width > 10 ? Double(canvasPointSize.width) : 1200.0
         let effectiveH = canvasPointSize.height > 10 ? Double(canvasPointSize.height) : 800.0
@@ -474,11 +584,29 @@ public final class SlideDocumentController {
         let padFactor = 0.94
         let scaleX = (viewW * padFactor) / Double(meta.baseWidth)
         let scaleY = (viewH * padFactor) / Double(meta.baseHeight)
+        let nextScale = max(1e-5, min(scaleX, scaleY))
+        isFittedToWindow = true
         viewport = SlideViewportState(
             centerX: Double(meta.baseWidth) * 0.5,
             centerY: Double(meta.baseHeight) * 0.5,
-            scale: max(1e-5, min(scaleX, scaleY))
+            scale: nextScale
         )
+        viewportScale = nextScale
+        requestRender()
+    }
+
+    /// Atomically commits a pre-validated viewport center & scale without rollback side effects.
+    public func applyPlannedViewport(centerL0: CGPoint, scale: Double) {
+        guard metadata != nil, scale.isFinite, scale > 0 else { return }
+        let bounds = scaleBounds
+        let clampedScale = min(max(scale, bounds.min), bounds.max)
+        isFittedToWindow = false
+        cancelAutoFit()
+        viewport.centerX = Double(centerL0.x)
+        viewport.centerY = Double(centerL0.y)
+        viewport.scale = clampedScale
+        viewportScale = clampedScale
+        clampViewportCenter()
         requestRender()
     }
 
@@ -490,10 +618,12 @@ public final class SlideDocumentController {
             return false
         }
         let newScale = min(max(proposedScale, bounds.min), bounds.max)
+        isFittedToWindow = false
         cancelAutoFit()
         viewport.centerX = Double(centerL0.x)
         viewport.centerY = Double(centerL0.y)
         viewport.scale = newScale
+        viewportScale = newScale
         clampViewportCenter()
         requestRender()
         return abs(viewport.scale - proposedScale) / max(proposedScale, 1e-9) < 0.015
@@ -503,6 +633,7 @@ public final class SlideDocumentController {
 
     public func setScale(_ proposedScale: Double, anchorInView: CGPoint? = nil) {
         guard metadata != nil, proposedScale.isFinite, proposedScale > 0 else { return }
+        isFittedToWindow = false
         cancelAutoFit()
         let oldScale = viewport.scale
         let bounds = scaleBounds
@@ -520,13 +651,15 @@ public final class SlideDocumentController {
             viewport.centerY = slideY - dyView / newScale
         }
         viewport.scale = newScale
+        viewportScale = newScale
         clampViewportCenter()
         requestRender()
     }
 
     /// Physical display pixels per Level-0 slide pixel (`1.0` = razor-sharp native 1:1 on Retina and 1× displays).
+    /// Reads scale-only `viewportScale` so scale-only HUD badges do not re-evaluate on 120 Hz panning.
     public var physicalPixelsPerLevel0: Double {
-        viewport.scale * max(1.0, backingScaleFactor)
+        viewportScale * max(1.0, backingScaleFactor)
     }
 
     public func zoomTo1To1() {
@@ -558,6 +691,7 @@ public final class SlideDocumentController {
 
     public func pan(deltaViewPoints: CGSize) {
         guard metadata != nil else { return }
+        isFittedToWindow = false
         cancelAutoFit()
         let s = max(viewport.scale, 1e-6)
         viewport.centerX -= Double(deltaViewPoints.width) / s
@@ -568,6 +702,7 @@ public final class SlideDocumentController {
 
     public func jumpToNormalizedPoint(_ norm: CGPoint) {
         guard let meta = metadata else { return }
+        isFittedToWindow = false
         cancelAutoFit()
         viewport.centerX = Double(min(max(norm.x, 0), 1)) * Double(meta.baseWidth)
         viewport.centerY = Double(min(max(norm.y, 0), 1)) * Double(meta.baseHeight)
@@ -601,7 +736,7 @@ public final class SlideDocumentController {
 
     public var currentScaleBar: (pixels: Double, label: String)? {
         guard let mpp0 = metadata?.micronsPerPixelX, mpp0 > 0 else { return nil }
-        let screenMPP = mpp0 / max(viewport.scale, 1e-6)
+        let screenMPP = mpp0 / max(viewportScale, 1e-6)
         return SlideCompositor.niceScaleBar(micronsPerPixel: screenMPP, targetPixels: 130.0)
     }
 
@@ -1180,13 +1315,13 @@ public final class SlideDocumentController {
                 }
             }
             do {
-                let auto = try await Task.detached(priority: .userInitiated) {
+                let auto = try await Self.runCancellableDetached(priority: .userInitiated) {
                     try await SlideCompositor.computeAutoContrast(
                         reader: reader,
                         currentSettings: current,
                         visibleRectInLevel0: visibleRect
                     )
-                }.value
+                }
                 guard !Task.isCancelled,
                       gen == self.slideGeneration,
                       requestID == self.activeAutoContrastRequestID else { return }
@@ -1243,11 +1378,14 @@ public final class SlideDocumentController {
         let settings = channelSettings
         overviewTask?.cancel()
         overviewTask = Task {
-            let overview = try? await Task.detached(priority: .utility) {
+            let overview = try? await Self.runCancellableDetached(priority: .utility) {
                 try await SlideCompositor.renderOverview(reader: reader, channelSettings: settings, maxDimension: 512)
-            }.value
+            }
             guard !Task.isCancelled, generation == self.slideGeneration else { return }
             self.overviewImage = overview
+            if overview != nil, self.metadata?.colorMode == .brightfieldRGB {
+                self.requestRender()
+            }
         }
     }
 
@@ -1256,9 +1394,9 @@ public final class SlideDocumentController {
         associatedImagesTask = Task {
             for kind in reader.metadata.availableAssociatedImages {
                 guard !Task.isCancelled else { return }
-                let img = try? await Task.detached(priority: .background) {
+                let img = try? await Self.runCancellableDetached(priority: .background) {
                     try await reader.readAssociatedImage(kind)
-                }.value
+                }
                 guard !Task.isCancelled, generation == self.slideGeneration else { return }
                 if let img {
                     self.associatedImages[kind] = img
@@ -1275,9 +1413,9 @@ public final class SlideDocumentController {
         overviewTask = Task {
             try? await Task.sleep(for: .milliseconds(160))
             guard !Task.isCancelled, gen == self.slideGeneration else { return }
-            let img = try? await Task.detached(priority: .utility) {
+            let img = try? await Self.runCancellableDetached(priority: .utility) {
                 try await SlideCompositor.renderOverview(reader: reader, channelSettings: settings, maxDimension: 384)
-            }.value
+            }
             guard !Task.isCancelled, gen == self.slideGeneration else { return }
             if let img { self.overviewImage = img }
         }

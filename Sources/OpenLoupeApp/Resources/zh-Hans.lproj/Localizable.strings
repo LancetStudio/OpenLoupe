@@ -151,7 +151,10 @@
 "Include Calibrated Scale Bar" = "叠加物理微米标尺";
 "Cancel" = "取消";
 "Rendering…" = "正在渲染…";
+"Saving…" = "正在保存…";
 "Export…" = "导出…";
+"Zoom in for full detail" = "放大查看完整细节";
+"Fluorescence viewport exceeds GPU tile memory budget. Zoom in to inspect all tiles at full resolution." = "当前视野所需荧光瓦片超出显存预算，请放大查看完整分辨率。";
 "1× Viewport (%@)" = "1× 屏幕分辨率 (%@)";
 "2× High-DPI (%@)" = "2× 高清 (%@)";
 "4× Publication (%@)" = "4× 发表级高清 (%@)";
@@ -263,6 +266,7 @@
 "File not found: %@" = "未找到文件：%@";
 "Missing companion MRXS data folder '%@'. Keep the .mrxs file and its same-name folder in the same directory." = "缺少配套 MRXS 数据文件夹「%@」。请将 .mrxs 文件与其同名文件夹放在同一目录下。";
 "OpenLoupe needs permission to read the companion MRXS folder '%@'." = "OpenLoupe 需要访问权限才能读取配套 MRXS 文件夹「%@」。";
+"Selected folder '%@' does not match the expected MRXS data folder '%@'. Please choose '%@' or its parent folder." = "所选文件夹「%@」与预期的 MRXS 数据文件夹「%@」不匹配。请选择「%@」或其上级目录。";
 "Invalid slide header: %@" = "切片文件头无效：%@";
 "Invalid or incomplete slide metadata: %@" = "切片元数据无效或不完整：%@";
 "Invalid slide index structure: %@" = "切片索引结构损坏：%@";
@@ -270,6 +274,7 @@
 "Slide I/O error: %@" = "切片读写错误：%@";
 "Tile decoding failed: %@" = "瓦片解码失败：%@";
 "Folder '%@' does not contain a Slidedat.ini or .mrxs slide." = "文件夹「%@」中未找到 Slidedat.ini 或 .mrxs 切片文件。";
+"Folder '%@' contains multiple .mrxs slides (%lld). Please select a specific .mrxs file." = "文件夹「%@」包含多个 .mrxs 切片（%lld 个），请直接选择具体的 .mrxs 文件。";
 "Unsupported file extension '.%@'." = "不支持的文件扩展名「.%@」。";
 "Could not render export region." = "无法渲染导出区域。";
 "Could not render capture region." = "无法渲染截图区域。";
@@ -281,5 +286,7 @@
 "Failed to write image to clipboard." = "写入剪贴板失败。";
 "Selection Exceeds Zoom Limit" = "选区超出缩放范围";
 "Could not fit the entire selection inside the fixed pixel viewfinder; kept your freehand region." = "当前缩放范围无法让固定像素取景框完整包住原选区，已保留原自由选区。";
+"Selection Cannot Be Locked" = "无法锁定当前选区";
+"Could not lock the selection to a fixed size without cropping or exceeding size limits; kept your freehand region." = "无法在不裁切组织且不超出尺寸与缩放限制的前提下锁定该选区，已保留原自由选区。";
 "Enter a valid positive number." = "请输入有效的正数。";
 "Selection is no longer valid for this slide." = "当前选区已失效，请重新框选。";

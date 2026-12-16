@@ -2821,6 +2821,824 @@ final class OpenLoupeCoreTests: XCTestCase {
             // Expected
         }
     }
+
+    // MARK: - 22. Round 1-3 Audit Regressions (MRXS Identity, OME-TIFF Mapping/Isolation, Bounded Cache, GPU Budget, Lock Geometry, Atomic Write, Minimap/HUD)
+
+    func testMRXSCompanionDirectoryIdentityAndMultiMRXSParentProtection() async throws {
+        let pairDir = tempDir.appendingPathComponent("MRXSPair", isDirectory: true)
+        try FileManager.default.createDirectory(at: pairDir, withIntermediateDirectories: true)
+
+        func makeMRXS(in parent: URL, stem: String, r: UInt8, g: UInt8, b: UInt8) throws -> (mrxs: URL, dir: URL) {
+            let mrxsURL = parent.appendingPathComponent("\(stem).mrxs")
+            let dirURL = parent.appendingPathComponent(stem, isDirectory: true)
+            try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+            try Data().write(to: mrxsURL)
+            let slideID = String((stem + "0000000000000000").prefix(16))
+            let ini = """
+            [GENERAL]
+            SLIDE_ID = \(slideID)
+            SLIDE_VERSION = 01.09
+            SLIDE_TYPE = SLIDE_TYPE_BRIGHTFIELD
+            OBJECTIVE_MAGNIFICATION = 20
+            VIMSLIDE_SLIDE_BITDEPTH = 8
+            IMAGENUMBER_X = 1
+            IMAGENUMBER_Y = 1
+            [HIERARCHICAL]
+            INDEXFILE = Index.dat
+            HIER_COUNT = 1
+            HIER_0_NAME = Slide zoom level
+            HIER_0_COUNT = 1
+            HIER_0_VAL_0_SECTION = LAYER_0_LEVEL_0_SECTION
+            NONHIER_COUNT = 0
+            [DATAFILE]
+            FILE_COUNT = 1
+            FILE_0 = Data0000.dat
+            [LAYER_0_LEVEL_0_SECTION]
+            DIGITIZER_WIDTH = 64
+            DIGITIZER_HEIGHT = 64
+            IMAGE_CONCAT_FACTOR = 0
+            MICROMETER_PER_PIXEL_X = 0.5
+            MICROMETER_PER_PIXEL_Y = 0.5
+            """
+            try ini.data(using: .utf8)!.write(to: dirURL.appendingPathComponent("Slidedat.ini"))
+            let tile = try makeJPEG(width: 64, height: 64, r: r, g: g, b: b)
+            var blob = Data(repeating: 0, count: 32)
+            let off = UInt32(blob.count); blob.append(tile)
+            try blob.write(to: dirURL.appendingPathComponent("Data0000.dat"))
+            let idx = buildMRXSIndexDat(slideID: slideID, hierRecords: [[(0, off, UInt32(tile.count), 0)]], nonHierRecords: [])
+            try idx.write(to: dirURL.appendingPathComponent("Index.dat"))
+            return (mrxsURL, dirURL)
+        }
+
+        let slideA = try makeMRXS(in: pairDir, stem: "SlideA", r: 220, g: 40, b: 40)
+        let slideB = try makeMRXS(in: pairDir, stem: "SlideB", r: 40, g: 80, b: 220)
+
+        // 1. Selecting wrong sibling companion folder B for SlideA.mrxs must throw companionDirectoryMismatch
+        do {
+            _ = try OpenLoupeLoader.open(url: slideA.mrxs, companionDirectoryURL: slideB.dir)
+            XCTFail("Expected companionDirectoryMismatch when pairing SlideA.mrxs with SlideB/")
+        } catch SlideError.companionDirectoryMismatch(let expected, let selected) {
+            XCTAssertEqual(expected.lastPathComponent, "SlideA")
+            XCTAssertEqual(selected.lastPathComponent, "SlideB")
+        }
+
+        // 2. Direct companion folder grant succeeds and reads SlideA pixels (red)
+        let directReader = try OpenLoupeLoader.open(url: slideA.mrxs, companionDirectoryURL: slideA.dir)
+        let directTile = try await directReader.readTile(level: 0, col: 0, row: 0, planeGroup: 0)
+        guard case .rgba8(_, _, let directRGBA) = directTile else {
+            return XCTFail("Expected RGBA8 tile from SlideA")
+        }
+        XCTAssertGreaterThan(directRGBA[(32 * 64 + 32) * 4], 180)
+        XCTAssertLessThan(directRGBA[(32 * 64 + 32) * 4 + 2], 80)
+
+        // 3. Parent folder grant succeeds even if the parent folder itself contains a decoy Slidedat.ini
+        try "[GENERAL]\nSLIDE_ID = DECOY\n".data(using: .utf8)!.write(to: pairDir.appendingPathComponent("Slidedat.ini"))
+        let parentGrantReader = try OpenLoupeLoader.open(url: slideA.mrxs, companionDirectoryURL: pairDir)
+        XCTAssertEqual(parentGrantReader.metadata.title, "SlideA")
+        try FileManager.default.removeItem(at: pairDir.appendingPathComponent("Slidedat.ini"))
+
+        // 4. Symlinked .mrxs anchor and symlinked companion directory resolve by file resource identity
+        let symlinkDir = tempDir.appendingPathComponent("MRXSSymlinks", isDirectory: true)
+        try FileManager.default.createDirectory(at: symlinkDir, withIntermediateDirectories: true)
+        let aliasMRXS = symlinkDir.appendingPathComponent("AliasSlideA.mrxs")
+        let aliasCompDir = symlinkDir.appendingPathComponent("LinkedDirA")
+        try FileManager.default.createSymbolicLink(at: aliasMRXS, withDestinationURL: slideA.mrxs)
+        try FileManager.default.createSymbolicLink(at: aliasCompDir, withDestinationURL: slideA.dir)
+        let symReader = try OpenLoupeLoader.open(url: aliasMRXS, companionDirectoryURL: aliasCompDir)
+        XCTAssertEqual(symReader.metadata.title, "SlideA")
+
+        // 5. Direct Slidedat.ini open with mismatched companionDirectoryURL throws companionDirectoryMismatch
+        let iniA = slideA.dir.appendingPathComponent("Slidedat.ini")
+        do {
+            _ = try OpenLoupeLoader.open(url: iniA, companionDirectoryURL: slideB.dir)
+            XCTFail("Expected companionDirectoryMismatch for direct Slidedat.ini with wrong folder")
+        } catch SlideError.companionDirectoryMismatch {
+            // Expected
+        }
+
+        // 6. Opening a parent directory containing multiple .mrxs files rejects ambiguity instead of silently opening .first
+        do {
+            _ = try OpenLoupeLoader.open(url: pairDir)
+            XCTFail("Expected unsupportedFormat when directory contains multiple .mrxs files")
+        } catch SlideError.unsupportedFormat {
+            // Expected
+        }
+
+        // 7. Opening a parent directory with a single .mrxs file still succeeds
+        let singleParent = tempDir.appendingPathComponent("SingleMRXSParent", isDirectory: true)
+        try FileManager.default.createDirectory(at: singleParent, withIntermediateDirectories: true)
+        _ = try makeMRXS(in: singleParent, stem: "SoloSlide", r: 50, g: 200, b: 60)
+        let soloReader = try OpenLoupeLoader.open(url: singleParent)
+        XCTAssertEqual(soloReader.metadata.title, "SoloSlide")
+    }
+
+    func testOMETIFFDimensionOrderAndTiffDataMappingAndValidation() async throws {
+        // 1. All 6 DimensionOrder permutations with SizeC=2, SizeZ=2, SizeT=2 (8 planes total).
+        // Encode each plane value = 100*C + 10*Z + T + 1 so (Z=0,T=0) has C0=1, C1=101.
+        let orders = ["XYCZT", "XYCTZ", "XYZCT", "XYZTC", "XYTCZ", "XYTZC"]
+        for order in orders {
+            let axes = Array(order.dropFirst(2)) // e.g. ["C", "Z", "T"]
+            func planeCoords(linearIdx: Int) -> (c: Int, z: Int, t: Int) {
+                var rem = linearIdx
+                var vals: [Character: Int] = [:]
+                for ax in axes {
+                    vals[ax] = rem % 2
+                    rem /= 2
+                }
+                return (vals["C"] ?? 0, vals["Z"] ?? 0, vals["T"] ?? 0)
+            }
+
+            let xml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06">
+              <Image ID="Image:0" Name="Order_\(order)">
+                <Pixels ID="Pixels:0" DimensionOrder="\(order)" Type="uint8" SizeX="16" SizeY="16" SizeC="2" SizeZ="2" SizeT="2">
+                  <Channel ID="Channel:0:0" Name="Ch0"/>
+                  <Channel ID="Channel:0:1" Name="Ch1"/>
+                  <TiffData/>
+                </Pixels>
+              </Image>
+            </OME>
+            """
+            var builder = SimpleClassicTIFFBuilder()
+            for ifd in 0..<8 {
+                let coords = planeCoords(linearIdx: ifd)
+                let pixelVal = UInt8(coords.c * 100 + coords.z * 10 + coords.t + 1)
+                builder.addStrippedGray8IFD(
+                    width: 16, height: 16,
+                    pixels: Data(repeating: pixelVal, count: 16 * 16),
+                    description: ifd == 0 ? xml : nil
+                )
+            }
+            let url = tempDir.appendingPathComponent("Order_\(order).ome.tif")
+            try builder.finalize().write(to: url)
+
+            let reader = try OpenLoupeLoader.open(url: url)
+            XCTAssertEqual(reader.metadata.channels.count, 2, "Failed for \(order)")
+            let c0 = try await reader.readTile(level: 0, col: 0, row: 0, planeGroup: 0)
+            let c1 = try await reader.readTile(level: 0, col: 0, row: 0, planeGroup: 1)
+            XCTAssertEqual(c0?.channelPlane(componentIndex: 0)?.data[0], 1, "C0 mismatch for \(order)")
+            XCTAssertEqual(c1?.channelPlane(componentIndex: 0)?.data[0], 101, "C1 mismatch for \(order)")
+        }
+
+        // 2. Cross-axis carry (XYZCT, SizeZ=2, SizeC=2, SizeT=1):
+        //    First TiffData has FirstZ=1, FirstC=0, IFD=0, PlaneCount=2 -> IFD 0 = (Z=1,C=0), IFD 1 carries to (Z=0,C=1).
+        //    Second TiffData has FirstZ=0, FirstC=0, IFD=2 (omitted PlaneCount defaults to 1!).
+        do {
+            let xml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06">
+              <Image ID="Image:0" Name="CarryTest">
+                <Pixels ID="Pixels:0" DimensionOrder="XYZCT" Type="uint8" SizeX="16" SizeY="16" SizeC="2" SizeZ="2" SizeT="1">
+                  <Channel ID="Channel:0:0" Name="C0"/>
+                  <Channel ID="Channel:0:1" Name="C1"/>
+                  <TiffData FirstZ="1" FirstC="0" FirstT="0" IFD="0" PlaneCount="2"/>
+                  <TiffData FirstZ="0" FirstC="0" FirstT="0" IFD="2"/>
+                </Pixels>
+              </Image>
+            </OME>
+            """
+            var b = SimpleClassicTIFFBuilder()
+            b.addStrippedGray8IFD(width: 16, height: 16, pixels: Data(repeating: 11, count: 256), description: xml) // IFD 0: Z1,C0
+            b.addStrippedGray8IFD(width: 16, height: 16, pixels: Data(repeating: 77, count: 256), description: nil) // IFD 1: Z0,C1 (carried!)
+            b.addStrippedGray8IFD(width: 16, height: 16, pixels: Data(repeating: 33, count: 256), description: nil) // IFD 2: Z0,C0 (non-zero primary base IFD!)
+            let url = tempDir.appendingPathComponent("Carry_NonZeroBase.ome.tif")
+            try b.finalize().write(to: url)
+
+            let r = try OpenLoupeLoader.open(url: url)
+            let t0 = try await r.readTile(level: 0, col: 0, row: 0, planeGroup: 0)
+            let t1 = try await r.readTile(level: 0, col: 0, row: 0, planeGroup: 1)
+            XCTAssertEqual(t0?.channelPlane(componentIndex: 0)?.data[0], 33)
+            XCTAssertEqual(t1?.channelPlane(componentIndex: 0)?.data[0], 77)
+        }
+
+        // 3. Explicit TiffData missing channel 1 must throw corruptMetadata (no silent stride fallback)
+        do {
+            let xml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06">
+              <Image ID="Image:0" Name="MissingC1">
+                <Pixels ID="Pixels:0" DimensionOrder="XYCZT" Type="uint8" SizeX="16" SizeY="16" SizeC="2" SizeZ="1" SizeT="1">
+                  <Channel ID="Channel:0:0" Name="C0"/>
+                  <Channel ID="Channel:0:1" Name="C1"/>
+                  <TiffData FirstC="0" FirstZ="0" FirstT="0" IFD="0" PlaneCount="1"/>
+                </Pixels>
+              </Image>
+            </OME>
+            """
+            var b = SimpleClassicTIFFBuilder()
+            b.addStrippedGray8IFD(width: 16, height: 16, pixels: Data(repeating: 10, count: 256), description: xml)
+            b.addStrippedGray8IFD(width: 16, height: 16, pixels: Data(repeating: 20, count: 256), description: nil)
+            let url = tempDir.appendingPathComponent("MissingC1.ome.tif")
+            try b.finalize().write(to: url)
+            XCTAssertThrowsError(try OpenLoupeLoader.open(url: url))
+        }
+
+        // 4. Conflicting duplicate TiffData for same (C=0, Z=0, T=0) must throw corruptMetadata
+        do {
+            let xml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06">
+              <Image ID="Image:0" Name="Conflict">
+                <Pixels ID="Pixels:0" DimensionOrder="XYCZT" Type="uint8" SizeX="16" SizeY="16" SizeC="1" SizeZ="1" SizeT="1">
+                  <Channel ID="Channel:0:0" Name="C0"/>
+                  <TiffData FirstC="0" IFD="0" PlaneCount="1"/>
+                  <TiffData FirstC="0" IFD="1" PlaneCount="1"/>
+                </Pixels>
+              </Image>
+            </OME>
+            """
+            var b = SimpleClassicTIFFBuilder()
+            b.addStrippedGray8IFD(width: 16, height: 16, pixels: Data(repeating: 10, count: 256), description: xml)
+            b.addStrippedGray8IFD(width: 16, height: 16, pixels: Data(repeating: 20, count: 256), description: nil)
+            let url = tempDir.appendingPathComponent("Conflict.ome.tif")
+            try b.finalize().write(to: url)
+            XCTAssertThrowsError(try OpenLoupeLoader.open(url: url))
+        }
+
+        // 5. Out-of-range IFD index in TiffData must throw corruptMetadata
+        do {
+            let xml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06">
+              <Image ID="Image:0" Name="OOB">
+                <Pixels ID="Pixels:0" DimensionOrder="XYCZT" Type="uint8" SizeX="16" SizeY="16" SizeC="1" SizeZ="1" SizeT="1">
+                  <Channel ID="Channel:0:0" Name="C0"/>
+                  <TiffData FirstC="0" IFD="5" PlaneCount="1"/>
+                </Pixels>
+              </Image>
+            </OME>
+            """
+            var b = SimpleClassicTIFFBuilder()
+            b.addStrippedGray8IFD(width: 16, height: 16, pixels: Data(repeating: 10, count: 256), description: xml)
+            let url = tempDir.appendingPathComponent("OOB.ome.tif")
+            try b.finalize().write(to: url)
+            XCTAssertThrowsError(try OpenLoupeLoader.open(url: url))
+        }
+
+        // 6. External multi-file OME-TIFF (<UUID FileName="other.ome.tif">) must throw unsupportedFormat
+        do {
+            let xml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06">
+              <Image ID="Image:0" Name="Companion">
+                <Pixels ID="Pixels:0" DimensionOrder="XYCZT" Type="uint8" SizeX="16" SizeY="16" SizeC="2" SizeZ="1" SizeT="1">
+                  <Channel ID="Channel:0:0" Name="C0"/>
+                  <Channel ID="Channel:0:1" Name="C1"/>
+                  <TiffData FirstC="0" IFD="0" PlaneCount="1"/>
+                  <TiffData FirstC="1" IFD="0" PlaneCount="1"><UUID FileName="external_c1.ome.tif">urn:uuid:1111</UUID></TiffData>
+                </Pixels>
+              </Image>
+            </OME>
+            """
+            var b = SimpleClassicTIFFBuilder()
+            b.addStrippedGray8IFD(width: 16, height: 16, pixels: Data(repeating: 10, count: 256), description: xml)
+            let url = tempDir.appendingPathComponent("ExternalRef.ome.tif")
+            try b.finalize().write(to: url)
+            XCTAssertThrowsError(try OpenLoupeLoader.open(url: url))
+        }
+    }
+
+    func testOMETIFFMultiImageIsolationAndSubIFDPreservation() async throws {
+        // 1. Multi-Image OME-TIFF where Image:1 is half-size with identical aspect ratio (e.g., macro/overview image):
+        //    must NOT be misclassified as a pyramid level of Image:0.
+        do {
+            let xml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06">
+              <Image ID="Image:0" Name="MainSlide">
+                <Pixels ID="Pixels:0" DimensionOrder="XYCZT" Type="uint8" SizeX="64" SizeY="64" SizeC="2" SizeZ="1" SizeT="1">
+                  <Channel ID="Channel:0:0" Name="DAPI"/>
+                  <Channel ID="Channel:0:1" Name="GFP"/>
+                  <TiffData FirstC="0" IFD="0" PlaneCount="2"/>
+                </Pixels>
+              </Image>
+              <Image ID="Image:1" Name="MacroImage">
+                <Pixels ID="Pixels:1" DimensionOrder="XYCZT" Type="uint8" SizeX="32" SizeY="32" SizeC="2" SizeZ="1" SizeT="1">
+                  <Channel ID="Channel:1:0" Name="Macro0"/>
+                  <Channel ID="Channel:1:1" Name="Macro1"/>
+                  <TiffData FirstC="0" IFD="2" PlaneCount="2"/>
+                </Pixels>
+              </Image>
+            </OME>
+            """
+            var b = SimpleClassicTIFFBuilder()
+            b.addStrippedGray8IFD(width: 64, height: 64, pixels: Data(repeating: 100, count: 64 * 64), description: xml)
+            b.addStrippedGray8IFD(width: 64, height: 64, pixels: Data(repeating: 150, count: 64 * 64), description: nil)
+            b.addStrippedGray8IFD(width: 32, height: 32, pixels: Data(repeating: 250, count: 32 * 32), description: nil)
+            b.addStrippedGray8IFD(width: 32, height: 32, pixels: Data(repeating: 250, count: 32 * 32), description: nil)
+            let url = tempDir.appendingPathComponent("MultiImage_Flat.ome.tif")
+            try b.finalize().write(to: url)
+
+            let reader = try OpenLoupeLoader.open(url: url)
+            XCTAssertEqual(reader.metadata.levels.count, 1, "Second OME <Image> must not be fused as pyramid level 1")
+            XCTAssertEqual(reader.metadata.baseWidth, 64)
+            XCTAssertEqual(reader.metadata.channels.count, 2)
+        }
+
+        // 2. Multi-Image OME-TIFF where Image:0 has explicit SubIFDs: SubIFDs MUST still be preserved while Image:1 is isolated.
+        do {
+            let xml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06">
+              <Image ID="Image:0" Name="SubIFDPrimary">
+                <Pixels ID="Pixels:0" DimensionOrder="XYCZT" Type="uint16" SizeX="128" SizeY="128" SizeC="1" SizeZ="1" SizeT="1">
+                  <Channel ID="Channel:0:0" Name="DAPI"/>
+                  <TiffData FirstC="0" IFD="0" PlaneCount="1"/>
+                </Pixels>
+              </Image>
+              <Image ID="Image:1" Name="SecondaryLabel">
+                <Pixels ID="Pixels:1" DimensionOrder="XYCZT" Type="uint16" SizeX="128" SizeY="128" SizeC="1" SizeZ="1" SizeT="1">
+                  <Channel ID="Channel:1:0" Name="Label"/>
+                  <TiffData FirstC="0" IFD="1" PlaneCount="1"/>
+                </Pixels>
+              </Image>
+            </OME>
+            """
+            let fullRaw = Data(repeating: 0x20, count: 128 * 128 * 2)
+            let subRaw = Data(repeating: 0x20, count: 64 * 64 * 2)
+            let secondaryRaw = Data(repeating: 0x90, count: 128 * 128 * 2)
+            var b = SimpleBigTIFFBuilder()
+            b.addChannelWithSubIFD(
+                fullWidth: 128, fullTile: try compressZlib(fullRaw),
+                subWidth: 64, subTile: try compressZlib(subRaw),
+                description: xml, predictor: 1
+            )
+            b.addChannelWithSubIFD(
+                fullWidth: 128, fullTile: try compressZlib(secondaryRaw),
+                subWidth: 64, subTile: try compressZlib(subRaw),
+                description: nil, predictor: 1
+            )
+            let url = tempDir.appendingPathComponent("MultiImage_SubIFD.ome.tif")
+            try b.finalize().write(to: url)
+
+            let reader = try OpenLoupeLoader.open(url: url)
+            XCTAssertEqual(reader.metadata.levels.count, 2, "Genuine SubIFDs on Image:0 must remain intact in multi-Image OME-TIFF")
+            XCTAssertEqual(reader.metadata.levels[0].width, 128)
+            XCTAssertEqual(reader.metadata.levels[1].width, 64)
+            XCTAssertEqual(reader.metadata.channels.count, 1)
+        }
+
+        // 3. Single-Image flat-pyramid OME-TIFF (Bio-Formats style without SubIFDs) remains backward-compatible
+        do {
+            let xml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06">
+              <Image ID="Image:0" Name="SingleFlatPyramid">
+                <Pixels ID="Pixels:0" DimensionOrder="XYCZT" Type="uint8" SizeX="64" SizeY="64" SizeC="2" SizeZ="1" SizeT="1">
+                  <Channel ID="Channel:0:0" Name="C0"/>
+                  <Channel ID="Channel:0:1" Name="C1"/>
+                </Pixels>
+              </Image>
+            </OME>
+            """
+            var b = SimpleClassicTIFFBuilder()
+            b.addStrippedGray8IFD(width: 64, height: 64, pixels: Data(repeating: 80, count: 64 * 64), description: xml)
+            b.addStrippedGray8IFD(width: 64, height: 64, pixels: Data(repeating: 160, count: 64 * 64), description: nil)
+            b.addStrippedGray8IFD(width: 32, height: 32, pixels: Data(repeating: 80, count: 32 * 32), description: nil)
+            b.addStrippedGray8IFD(width: 32, height: 32, pixels: Data(repeating: 160, count: 32 * 32), description: nil)
+            let url = tempDir.appendingPathComponent("SingleFlatPyramid.ome.tif")
+            try b.finalize().write(to: url)
+
+            let reader = try OpenLoupeLoader.open(url: url)
+            XCTAssertEqual(reader.metadata.levels.count, 2)
+            XCTAssertEqual(reader.metadata.levels[1].width, 32)
+        }
+    }
+
+    func testFluorescenceBandedCompositorBoundedRowCacheAndMultiBandAccuracy() async throws {
+        // 1. Standard multi-band render: boundary row tiles read once and reused across the 512 px band seam
+        let mock = CountingMockFluorescenceReader(
+            tilesX: 2, tilesY: 3, tileSize: 128, planeCountPerGroup: 1, pixelValue: 40000
+        )
+        let settings = [
+            ChannelDisplaySetting(id: 0, name: "Ch0", color: SIMD3<Float>(0, 1, 0), isVisible: true, minLevel: 0, maxLevel: 1, gamma: 1)
+        ]
+
+        // Single-band overview (outH = 128 <= 512): each of the 6 tiles read exactly once
+        let overview = try await SlideCompositor.renderOverview(reader: mock, channelSettings: settings, maxDimension: 128)
+        XCTAssertNotNil(overview)
+        XCTAssertEqual(mock.totalReadCount, 6)
+
+        mock.resetCounts()
+        // Multi-band render (outH = 700 crosses band seam y = 512 inside tile row 2 -> 6 unique tiles total)
+        let multiBand = try await SlideCompositor.renderRegion(
+            reader: mock,
+            rectInLevel0: CGRect(x: 0, y: 0, width: 256, height: 384),
+            outputSize: CGSize(width: 256, height: 700),
+            channelSettings: settings,
+            includeScaleBar: false
+        )
+        let mbCG = try XCTUnwrap(multiBand)
+        XCTAssertEqual(mbCG.width, 256)
+        XCTAssertEqual(mbCG.height, 700)
+        // Because row 2 is cached at the 512 px band boundary (well under 64 MiB), every tile is read only once
+        XCTAssertEqual(mock.totalReadCount, 6)
+
+        let (_, _, rgba) = try ImageCodec.extractRGBA8(from: mbCG)
+        let pxAbove = (510 * 256 + 100) * 4
+        let pxBelow = (514 * 256 + 100) * 4
+        XCTAssertEqual(rgba[pxAbove + 1], rgba[pxBelow + 1], "Pixels across band seam must match identically")
+        XCTAssertGreaterThan(rgba[pxAbove + 1], 140)
+
+        // 2. Budget-cap regression (> 64 MiB boundary row): uses CoW shared planar16 planes so test RAM stays tiny
+        //    while estimatedByteCost per tile = 1024 * 1024 * 2 * 4 = 8 MiB -> 10 columns = 80 MiB > 64 MiB cap.
+        let wideMock = CountingMockFluorescenceReader(
+            tilesX: 10, tilesY: 2, tileSize: 1024, planeCountPerGroup: 4, pixelValue: 32768
+        )
+        let wideRendered = try await SlideCompositor.renderRegion(
+            reader: wideMock,
+            rectInLevel0: CGRect(x: 0, y: 0, width: 10240, height: 2048),
+            outputSize: CGSize(width: 320, height: 640),
+            channelSettings: settings,
+            includeScaleBar: false
+        )
+        let wideCG = try XCTUnwrap(wideRendered)
+        XCTAssertEqual(wideCG.width, 320)
+        XCTAssertEqual(wideCG.height, 640)
+        // Row 1 spans band seam y=512; only <= 8 of the 10 tiles (64 MiB) fit in boundary cache,
+        // so >= 2 tiles on row 1 are re-read cleanly without blowing past 64 MiB RAM.
+        XCTAssertGreaterThan(wideMock.totalReadCount, 20)
+        let (_, _, wideRGBA) = try ImageCodec.extractRGBA8(from: wideCG)
+        let wideAboveOff = (510 * 320 + 280) * 4 + 1
+        let wideBelowOff = (514 * 320 + 280) * 4 + 1
+        XCTAssertEqual(wideRGBA[wideAboveOff], wideRGBA[wideBelowOff])
+    }
+
+    func testGPUTileAdmissionPlanPackedChannelsAtomicCellsAndOversizedCell() {
+        let level0 = PyramidLevel(index: 0, width: 4096, height: 4096, downsample: 1.0, tileWidth: 1024, tileHeight: 1024)
+        let packed8Channels = (0..<8).map { i in
+            SlideChannel(id: i, name: "Ch\(i)", defaultColor: SIMD3<Float>(1, 1, 1), bitDepth: 16, planeGroup: 0, componentIndex: i)
+        }
+        let packedMeta = SlideMetadata(
+            title: "Packed8",
+            sourceURL: URL(fileURLWithPath: "/tmp/packed8.ome.tif"),
+            format: .omeTiff,
+            colorMode: .fluorescenceMultiChannel,
+            levels: [level0],
+            channels: packed8Channels,
+            objectiveMagnification: 40,
+            micronsPerPixelX: 0.25,
+            micronsPerPixelY: 0.25
+        )
+
+        // 1. Even if only 1 channel in planeGroup 0 is visible, cost must include ALL 2 RGBA16 packs (16 B/px * 1.34)
+        let tileCost = SlideGPUTileBudget.estimatedTileBytes(level: level0, planeGroup: 0, metadata: packedMeta)
+        let expectedMinCost = Int((Double(1024 * 1024 * 16) * 1.34).rounded(.up))
+        XCTAssertEqual(tileCost, expectedMinCost)
+
+        // 2. Multi-group atomic cell admission: 3 separate planeGroups per cell; budget fits exactly 2 full cells + half a 3rd
+        let multiGroupChannels = [
+            SlideChannel(id: 0, name: "DAPI", defaultColor: SIMD3<Float>(0, 0, 1), bitDepth: 16, planeGroup: 0, componentIndex: 0),
+            SlideChannel(id: 1, name: "FITC", defaultColor: SIMD3<Float>(0, 1, 0), bitDepth: 16, planeGroup: 1, componentIndex: 0),
+            SlideChannel(id: 2, name: "Cy5", defaultColor: SIMD3<Float>(1, 0, 0), bitDepth: 16, planeGroup: 2, componentIndex: 0)
+        ]
+        let multiMeta = SlideMetadata(
+            title: "MultiGroup",
+            sourceURL: URL(fileURLWithPath: "/tmp/mg.ome.tif"),
+            format: .omeTiff,
+            colorMode: .fluorescenceMultiChannel,
+            levels: [level0],
+            channels: multiGroupChannels,
+            objectiveMagnification: 40,
+            micronsPerPixelX: 0.25,
+            micronsPerPixelY: 0.25
+        )
+        let singleGroupCost = SlideGPUTileBudget.estimatedTileBytes(level: level0, planeGroup: 0, metadata: multiMeta)
+        let cellCost = singleGroupCost * 3
+        let plan = SlideGPUTileBudget.planAdmission(
+            primaryLevel: level0,
+            primaryColRange: 0...3,
+            primaryRowRange: 0...3,
+            fallbackLevel: nil,
+            neededGroups: [0, 1, 2],
+            metadata: multiMeta,
+            frameBudgetBytes: cellCost * 2 + singleGroupCost * 2 // enough for 2.66 cells -> MUST admit strictly 2 whole cells!
+        )
+        XCTAssertTrue(plan.isPrimaryViewportConstrained)
+        XCTAssertEqual(plan.admittedCells.count, 2)
+        XCTAssertEqual(plan.admittedKeys.count, 6)
+        // Deterministic center-outward tie-breaking for 0...3 (center = 1.5, 1.5): (row=1, col=1) then (row=1, col=2)
+        XCTAssertTrue(plan.admittedCells.contains(GPUTileCell(level: 0, col: 1, row: 1)))
+        XCTAssertTrue(plan.admittedCells.contains(GPUTileCell(level: 0, col: 2, row: 1)))
+        for cell in plan.admittedCells {
+            for g in 0..<3 {
+                XCTAssertTrue(plan.admittedKeys.contains(TileKey(level: cell.level, col: cell.col, row: cell.row, planeGroup: g)))
+            }
+        }
+
+        // 3. Single cell exceeding total budget must admit 0 cells without pinning oversized textures
+        let zeroPlan = SlideGPUTileBudget.planAdmission(
+            primaryLevel: level0,
+            primaryColRange: 0...1,
+            primaryRowRange: 0...1,
+            fallbackLevel: nil,
+            neededGroups: [0, 1, 2],
+            metadata: multiMeta,
+            frameBudgetBytes: cellCost - 1
+        )
+        XCTAssertTrue(zeroPlan.isPrimaryViewportConstrained)
+        XCTAssertTrue(zeroPlan.admittedCells.isEmpty)
+        XCTAssertTrue(zeroPlan.admittedKeys.isEmpty)
+    }
+
+    func testFreeRegionValidityAndLockToFixedSizePureSimulation() {
+        // 1. Single source of truth for freehand region validity
+        XCTAssertFalse(SlideCaptureGeometry.isValidFreeRegion(nil))
+        XCTAssertFalse(SlideCaptureGeometry.isValidFreeRegion(.zero))
+        XCTAssertFalse(SlideCaptureGeometry.isValidFreeRegion(CGRect(x: 10, y: 10, width: 0.5, height: 100)))
+        XCTAssertFalse(SlideCaptureGeometry.isValidFreeRegion(CGRect(x: 10, y: 10, width: 100, height: 0.5)))
+        XCTAssertFalse(SlideCaptureGeometry.isValidFreeRegion(CGRect(x: Double.nan, y: 0, width: 100, height: 100)))
+        XCTAssertFalse(SlideCaptureGeometry.isValidFreeRegion(CGRect(x: 0, y: 0, width: Double.infinity, height: 100)))
+        XCTAssertTrue(SlideCaptureGeometry.isValidFreeRegion(CGRect(x: 10, y: 10, width: 1, height: 1)))
+        XCTAssertTrue(SlideCaptureGeometry.isValidFreeRegion(CGRect(x: 50, y: 50, width: -20, height: -20)))
+
+        let slideSize = CGSize(width: 100_000, height: 100_000)
+        let canvas = CGSize(width: 1200, height: 800)
+        let scaleBounds = (min: 0.002, max: 12.5)
+
+        // 2. Non-integer selection (100.4 x 50.4 L0 px) locks in-place without clipping and <= 1.5% expansion
+        let nonIntRect = CGRect(x: 5000, y: 5000, width: 100.4, height: 50.4)
+        let nonIntPlan = SlideCaptureGeometry.planLockFreeRegionToFixedPixels(
+            rectL0: nonIntRect,
+            currentCenterL0: CGPoint(x: 5050.2, y: 5025.2),
+            currentViewportScale: 1.0,
+            scaleBounds: scaleBounds,
+            slideBaseSize: slideSize,
+            canvasPointSize: canvas,
+            backingScaleFactor: 1.0
+        )
+        let p1 = try! XCTUnwrap(nonIntPlan)
+        XCTAssertFalse(p1.requiresViewportUpdate)
+        XCTAssertLessThanOrEqual(p1.finalLevel0Rect.minX, nonIntRect.minX + 1e-4)
+        XCTAssertLessThanOrEqual(p1.finalLevel0Rect.minY, nonIntRect.minY + 1e-4)
+        XCTAssertGreaterThanOrEqual(p1.finalLevel0Rect.maxX, nonIntRect.maxX - 1e-4)
+        XCTAssertGreaterThanOrEqual(p1.finalLevel0Rect.maxY, nonIntRect.maxY - 1e-4)
+        XCTAssertLessThanOrEqual((p1.finalLevel0Rect.width - nonIntRect.width) / nonIntRect.width, 0.015 + 1e-9)
+        XCTAssertLessThanOrEqual((p1.finalLevel0Rect.height - nonIntRect.height) / nonIntRect.height, 0.015 + 1e-9)
+
+        // 3. Tiny selection (< 32 px) uniformly scales up into [32, 8192] with aligned zoom and full containment
+        let tinyRect = CGRect(x: 1000, y: 1000, width: 10, height: 10)
+        let tinyPlan = SlideCaptureGeometry.planLockFreeRegionToFixedPixels(
+            rectL0: tinyRect,
+            currentCenterL0: CGPoint(x: 1005, y: 1005),
+            currentViewportScale: 1.0,
+            scaleBounds: scaleBounds,
+            slideBaseSize: slideSize,
+            canvasPointSize: canvas,
+            backingScaleFactor: 1.0
+        )
+        let pTiny = try! XCTUnwrap(tinyPlan)
+        XCTAssertGreaterThanOrEqual(pTiny.widthPx, 32)
+        XCTAssertGreaterThanOrEqual(pTiny.heightPx, 32)
+        XCTAssertLessThanOrEqual(pTiny.finalLevel0Rect.minX, tinyRect.minX + 1e-4)
+        XCTAssertGreaterThanOrEqual(pTiny.finalLevel0Rect.maxX, tinyRect.maxX - 1e-4)
+
+        // 4. Oversized selection (> 8192 px) uniformly scales down into <= 8192 and aligns viewport scale
+        let hugeRect = CGRect(x: 20000, y: 20000, width: 10000, height: 8000)
+        let hugePlan = SlideCaptureGeometry.planLockFreeRegionToFixedPixels(
+            rectL0: hugeRect,
+            currentCenterL0: CGPoint(x: 25000, y: 24000),
+            currentViewportScale: 0.5,
+            scaleBounds: scaleBounds,
+            slideBaseSize: slideSize,
+            canvasPointSize: canvas,
+            backingScaleFactor: 2.0
+        )
+        let pHuge = try! XCTUnwrap(hugePlan)
+        XCTAssertLessThanOrEqual(pHuge.widthPx, 8192)
+        XCTAssertLessThanOrEqual(pHuge.heightPx, 8192)
+        XCTAssertTrue(pHuge.requiresViewportUpdate)
+        XCTAssertLessThanOrEqual(pHuge.finalLevel0Rect.minX, hugeRect.minX + 1e-4)
+        XCTAssertLessThanOrEqual(pHuge.finalLevel0Rect.minY, hugeRect.minY + 1e-4)
+        XCTAssertGreaterThanOrEqual(pHuge.finalLevel0Rect.maxX, hugeRect.maxX - 1e-4)
+        XCTAssertGreaterThanOrEqual(pHuge.finalLevel0Rect.maxY, hugeRect.maxY - 1e-4)
+
+        // 5. Aspect ratio 250:1 (within 256:1) succeeds; 300:1 (> 256:1) rejects cleanly with nil
+        let ar250 = CGRect(x: 5000, y: 5000, width: 5000, height: 20)
+        XCTAssertNotNil(SlideCaptureGeometry.planLockFreeRegionToFixedPixels(
+            rectL0: ar250,
+            currentCenterL0: CGPoint(x: 7500, y: 5010),
+            currentViewportScale: 0.2,
+            scaleBounds: scaleBounds,
+            slideBaseSize: slideSize,
+            canvasPointSize: canvas,
+            backingScaleFactor: 1.0
+        ))
+        let ar300 = CGRect(x: 5000, y: 5000, width: 6000, height: 20)
+        XCTAssertNil(SlideCaptureGeometry.planLockFreeRegionToFixedPixels(
+            rectL0: ar300,
+            currentCenterL0: CGPoint(x: 8000, y: 5010),
+            currentViewportScale: 0.2,
+            scaleBounds: scaleBounds,
+            slideBaseSize: slideSize,
+            canvasPointSize: canvas,
+            backingScaleFactor: 1.0
+        ))
+
+        // 6. Zoom limit violation returns nil (zero mutations on caller side)
+        XCTAssertNil(SlideCaptureGeometry.planLockFreeRegionToFixedPixels(
+            rectL0: hugeRect,
+            currentCenterL0: CGPoint(x: 25000, y: 24000),
+            currentViewportScale: 0.5,
+            scaleBounds: (min: 0.5, max: 12.5),
+            slideBaseSize: slideSize,
+            canvasPointSize: canvas,
+            backingScaleFactor: 2.0
+        ))
+
+        // 7. Physical microns mode: ceiling to 0.1 µm prevents cropping; asymmetric MPP validated; clamp extremes rejected
+        let umRect = CGRect(x: 1000, y: 1000, width: 80.16, height: 30.04) // @ 0.25/0.5 µm/px -> 20.04 x 15.02 µm
+        let umPlan = SlideCaptureGeometry.planLockFreeRegionToFixedMicrons(
+            rectL0: umRect,
+            micronsPerPixelX: 0.25,
+            micronsPerPixelY: 0.5
+        )
+        let pUm = try! XCTUnwrap(umPlan)
+        XCTAssertEqual(pUm.widthMicrons, 20.1, accuracy: 1e-6)
+        XCTAssertEqual(pUm.heightMicrons, 15.1, accuracy: 1e-6)
+        XCTAssertLessThanOrEqual(pUm.finalLevel0Rect.minX, umRect.minX + 1e-4)
+        XCTAssertLessThanOrEqual(pUm.finalLevel0Rect.minY, umRect.minY + 1e-4)
+        XCTAssertGreaterThanOrEqual(pUm.finalLevel0Rect.maxX, umRect.maxX - 1e-4)
+        XCTAssertGreaterThanOrEqual(pUm.finalLevel0Rect.maxY, umRect.maxY - 1e-4)
+
+        // Tiny 0.3 µm selection clamped to 1.0 µm exceeds 1.5% expansion -> nil
+        XCTAssertNil(SlideCaptureGeometry.planLockFreeRegionToFixedMicrons(
+            rectL0: CGRect(x: 10, y: 10, width: 1.2, height: 1.2),
+            micronsPerPixelX: 0.25
+        ))
+        // Huge 120,000 µm selection clamped to 100,000 µm would crop -> nil
+        XCTAssertNil(SlideCaptureGeometry.planLockFreeRegionToFixedMicrons(
+            rectL0: CGRect(x: 0, y: 0, width: 480_000, height: 1000),
+            micronsPerPixelX: 0.25
+        ))
+        // Non-positive Y calibration rejected
+        XCTAssertNil(SlideCaptureGeometry.planLockFreeRegionToFixedMicrons(
+            rectL0: umRect,
+            micronsPerPixelX: 0.25,
+            micronsPerPixelY: 0.0
+        ))
+    }
+
+    func testAtomicImageWriteCreateAndOverwriteIntegrity() throws {
+        let targetURL = tempDir.appendingPathComponent("atomic_out.png")
+        let payloadA = Data([0x89, 0x50, 0x4E, 0x47, 1, 2, 3, 4])
+        let payloadB = Data([0x49, 0x49, 0x2A, 0x00, 9, 8, 7, 6, 5])
+
+        try SlideCompositor.writeEncodedImageAtomically(payloadA, to: targetURL)
+        XCTAssertEqual(try Data(contentsOf: targetURL), payloadA)
+
+        // Overwriting an existing file replaces contents cleanly via atomic replacement
+        try SlideCompositor.writeEncodedImageAtomically(payloadB, to: targetURL)
+        XCTAssertEqual(try Data(contentsOf: targetURL), payloadB)
+
+        // Writing to a non-existent directory throws SlideError.ioFailure
+        let badURL = tempDir.appendingPathComponent("NoSuchSubdir/out.png")
+        XCTAssertThrowsError(try SlideCompositor.writeEncodedImageAtomically(payloadA, to: badURL))
+    }
+
+    func testMinimapViewportBoxAndCaptureDynamicOverlapLayout() {
+        let mapSize = CGSize(width: 160, height: 100)
+
+        // 1. Minimap true intersection: completely off-slide returns nil
+        XCTAssertNil(SlideCaptureGeometry.minimapViewportBox(
+            visibleRect: CGRect(x: -500, y: 0, width: 400, height: 400),
+            slideWidth: 1000, slideHeight: 1000, mapSize: mapSize
+        ))
+        XCTAssertNil(SlideCaptureGeometry.minimapViewportBox(
+            visibleRect: CGRect(x: 1100, y: 1100, width: 200, height: 200),
+            slideWidth: 1000, slideHeight: 1000, mapSize: mapSize
+        ))
+
+        // 2. Partial off-left edge clips cleanly to [0, 500] -> width = 80 pt (half of 160 pt)
+        let leftClipped = try! XCTUnwrap(SlideCaptureGeometry.minimapViewportBox(
+            visibleRect: CGRect(x: -500, y: 200, width: 1000, height: 500),
+            slideWidth: 1000, slideHeight: 1000, mapSize: mapSize
+        ))
+        XCTAssertEqual(leftClipped.minX, 0, accuracy: 1e-6)
+        XCTAssertEqual(leftClipped.width, 80, accuracy: 1e-6)
+        XCTAssertEqual(leftClipped.minY, 20, accuracy: 1e-6)
+        XCTAssertEqual(leftClipped.height, 50, accuracy: 1e-6)
+
+        // 3. Partial off-right & bottom edges clip accurately
+        let brClipped = try! XCTUnwrap(SlideCaptureGeometry.minimapViewportBox(
+            visibleRect: CGRect(x: 750, y: 800, width: 500, height: 500),
+            slideWidth: 1000, slideHeight: 1000, mapSize: mapSize
+        ))
+        XCTAssertEqual(brClipped.minX, 120, accuracy: 1e-6)
+        XCTAssertEqual(brClipped.width, 40, accuracy: 1e-6)
+        XCTAssertEqual(brClipped.minY, 80, accuracy: 1e-6)
+        XCTAssertEqual(brClipped.height, 20, accuracy: 1e-6)
+
+        // 4. Zoomed-in tiny viewport enforces minEdge=8 centered at intersection center
+        let tinyBox = try! XCTUnwrap(SlideCaptureGeometry.minimapViewportBox(
+            visibleRect: CGRect(x: 499, y: 499, width: 2, height: 2),
+            slideWidth: 1000, slideHeight: 1000, mapSize: mapSize
+        ))
+        XCTAssertEqual(tinyBox.width, 8, accuracy: 1e-6)
+        XCTAssertEqual(tinyBox.height, 8, accuracy: 1e-6)
+        XCTAssertEqual(tinyBox.midX, 80, accuracy: 1e-6)
+        XCTAssertEqual(tinyBox.midY, 50, accuracy: 1e-6)
+
+        // 5. Dynamic top-left scale bar vs top-right capture card overlap avoidance
+        let wideBar = CGSize(width: 240, height: 32)
+        // Required width = 14 + 240 + 12 + 416 + 14 = 696
+        XCTAssertEqual(SlideCaptureGeometry.captureTopOverlapOffset(canvasWidth: 720, scaleBarSize: wideBar, rightPanelWidth: 416), 0)
+        XCTAssertEqual(SlideCaptureGeometry.captureTopOverlapOffset(canvasWidth: 680, scaleBarSize: wideBar, rightPanelWidth: 416), 40, accuracy: 1e-6)
+        // Toast-only width (376) triggers at 14 + 240 + 12 + 376 + 14 = 656
+        XCTAssertEqual(SlideCaptureGeometry.captureTopOverlapOffset(canvasWidth: 640, scaleBarSize: wideBar, rightPanelWidth: 376), 40, accuracy: 1e-6)
+        XCTAssertEqual(SlideCaptureGeometry.captureTopOverlapOffset(canvasWidth: 640, scaleBarSize: .zero, rightPanelWidth: 416), 0)
+
+        // 6. Dimension badge respects shifted rightPanelFrame without intersecting it
+        let shiftedCard = CGRect(x: 250, y: 54, width: 416, height: 210)
+        let boxNearCard = CGRect(x: 320, y: 90, width: 200, height: 140)
+        let badgeCenter = SlideCaptureGeometry.dimensionBadgePosition(
+            boxRect: boxNearCard,
+            canvasSize: CGSize(width: 680, height: 600),
+            badgeSize: CGSize(width: 200, height: 26),
+            rightPanelFrame: shiftedCard
+        )
+        let badgeRect = CGRect(x: badgeCenter.x - 100, y: badgeCenter.y - 13, width: 200, height: 26)
+        XCTAssertFalse(badgeRect.intersects(shiftedCard), "Dimension badge must avoid shifted top-right capture card")
+    }
+}
+
+private final class CountingMockFluorescenceReader: SlideReader, @unchecked Sendable {
+    let metadata: SlideMetadata
+    private let tileSize: Int
+    private let planeCountPerGroup: Int
+    private let sharedPlaneData: Data
+    private let lock = NSLock()
+    private var _totalReadCount: Int = 0
+
+    var totalReadCount: Int {
+        lock.withLock { _totalReadCount }
+    }
+
+    func resetCounts() {
+        lock.withLock { _totalReadCount = 0 }
+    }
+
+    private func incrementReadCount() {
+        lock.withLock { _totalReadCount += 1 }
+    }
+
+    init(tilesX: Int, tilesY: Int, tileSize: Int, planeCountPerGroup: Int, pixelValue: UInt16) {
+        self.tileSize = tileSize
+        self.planeCountPerGroup = planeCountPerGroup
+        var buf = Data(count: tileSize * tileSize * 2)
+        buf.withUnsafeMutableBytes { raw in
+            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt16.self) else { return }
+            let le = pixelValue.littleEndian
+            for i in 0..<(tileSize * tileSize) {
+                ptr[i] = le
+            }
+        }
+        self.sharedPlaneData = buf
+
+        let level = PyramidLevel(
+            index: 0,
+            width: tilesX * tileSize,
+            height: tilesY * tileSize,
+            downsample: 1.0,
+            tileWidth: tileSize,
+            tileHeight: tileSize
+        )
+        let channels = (0..<planeCountPerGroup).map { idx in
+            SlideChannel(
+                id: idx,
+                name: "Ch\(idx)",
+                defaultColor: SIMD3<Float>(0, 1, 0),
+                bitDepth: 16,
+                planeGroup: 0,
+                componentIndex: idx
+            )
+        }
+        self.metadata = SlideMetadata(
+            title: "MockFluo",
+            sourceURL: URL(fileURLWithPath: "/tmp/mock.ome.tif"),
+            format: .omeTiff,
+            colorMode: .fluorescenceMultiChannel,
+            levels: [level],
+            channels: channels,
+            objectiveMagnification: 20,
+            micronsPerPixelX: 0.5,
+            micronsPerPixelY: 0.5
+        )
+    }
+
+    func readTile(level: Int, col: Int, row: Int, planeGroup: Int) async throws -> DecodedTile? {
+        incrementReadCount()
+        if planeCountPerGroup == 1 {
+            return .gray16(width: tileSize, height: tileSize, data: sharedPlaneData)
+        } else {
+            return .planar16(width: tileSize, height: tileSize, planes: Array(repeating: sharedPlaneData, count: planeCountPerGroup))
+        }
+    }
+
+    func readAssociatedImage(_ kind: AssociatedImageKind) async throws -> CGImage? {
+        nil
+    }
 }
 
 // MARK: - Minimal Test-Only Classic TIFF & BigTIFF Builders

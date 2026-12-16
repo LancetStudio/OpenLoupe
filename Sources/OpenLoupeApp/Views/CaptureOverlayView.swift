@@ -6,6 +6,7 @@ import SwiftUI
 
 struct CaptureCanvasOverlayView: View {
     var controller: SlideDocumentController
+    var rightPanelFrame: CGRect = .zero
     @State private var flashOpacity: Double = 0.0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -158,27 +159,25 @@ struct CaptureCanvasOverlayView: View {
 
     @ViewBuilder
     private func dimensionBadge(spec: CaptureTargetSpec, boxRect: CGRect, canvasSize: CGSize, isFixed: Bool) -> some View {
-        let placeInsideTop = boxRect.minY < 38
-        let badgeX = min(max(boxRect.midX, 110), max(110, canvasSize.width - 110))
-        let topBadgeY = placeInsideTop
-            ? min(canvasSize.height - 24, max(20, boxRect.minY + 18))
-            : max(20, boxRect.minY - 18)
-
-        // Avoid obscuring the dimension readout behind the opaque top-right CaptureControlCard
-        let cardLeft = canvasSize.width - (416 + OpenLoupeDesign.pageContentInset + 10)
-        let cardBottom: CGFloat = (capture.mode == .fixedSize ? 210 : 170) + OpenLoupeDesign.pageContentInset
-        let topHitsControlCard = capture.isOverlayActive
-            && (badgeX + 105 > cardLeft)
-            && (topBadgeY - 14 < cardBottom)
-
-        let badgeY: CGFloat = {
-            guard topHitsControlCard else { return topBadgeY }
-            let belowY = boxRect.maxY + 18
-            if belowY <= canvasSize.height - 22 {
-                return belowY
+        let effectiveRightPanel: CGRect? = {
+            guard capture.isOverlayActive else { return nil }
+            if !rightPanelFrame.isEmpty {
+                return rightPanelFrame
             }
-            return min(canvasSize.height - 22, max(cardBottom + 16, boxRect.maxY - 18))
+            let fallbackH: CGFloat = (capture.mode == .fixedSize ? 210 : 170)
+            return CGRect(
+                x: canvasSize.width - (416 + OpenLoupeDesign.pageContentInset),
+                y: OpenLoupeDesign.pageContentInset,
+                width: 416,
+                height: fallbackH
+            )
         }()
+        let pos = SlideCaptureGeometry.dimensionBadgePosition(
+            boxRect: boxRect,
+            canvasSize: canvasSize,
+            badgeSize: CGSize(width: 220, height: 26),
+            rightPanelFrame: effectiveRightPanel
+        )
 
         HStack(spacing: 5) {
             if isFixed {
@@ -200,7 +199,7 @@ struct CaptureCanvasOverlayView: View {
                 .overlay(Capsule().stroke(Color.white.opacity(reduceTransparency ? 0.36 : 0.22), lineWidth: 0.75))
         )
         .shadow(color: .black.opacity(0.28), radius: 4, y: 1)
-        .position(x: badgeX, y: badgeY)
+        .position(x: pos.x, y: pos.y)
     }
 
     private func badgeText(for spec: CaptureTargetSpec) -> String {
@@ -255,19 +254,45 @@ struct CaptureCanvasOverlayView: View {
 
 struct CaptureFloatingControlsLayer: View {
     var controller: SlideDocumentController
+    var topLeftHUDSize: CGSize = .zero
+    var onControlCardFrameChanged: (CGRect) -> Void = { _ in }
+    @State private var rightColumnWidth: CGFloat = 0
+    @State private var controlCardSize: CGSize = .zero
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var capture: SlideCaptureController { controller.capture }
 
+    private var expectedRightPanelWidth: CGFloat {
+        if rightColumnWidth > 1 { return rightColumnWidth }
+        if capture.isOverlayActive { return 416 }
+        if capture.toast != nil { return 376 }
+        return 0
+    }
+
     private var avoidTopLeftHUDOverlapPadding: CGFloat {
-        guard (capture.isOverlayActive || capture.toast != nil),
-              controller.showHUD,
-              controller.canvasPointSize.width > 10,
-              controller.canvasPointSize.width < 660,
-              controller.currentScaleBar != nil else {
-            return 0
+        guard capture.isOverlayActive || capture.toast != nil else { return 0 }
+        return SlideCaptureGeometry.captureTopOverlapOffset(
+            canvasWidth: controller.canvasPointSize.width,
+            scaleBarSize: topLeftHUDSize,
+            rightPanelWidth: expectedRightPanelWidth,
+            inset: OpenLoupeDesign.pageContentInset
+        )
+    }
+
+    private var computedControlCardFrame: CGRect {
+        guard capture.isOverlayActive,
+              controller.canvasPointSize.width > 10 else {
+            return .zero
         }
-        return 46
+        let cardW = controlCardSize.width > 1 ? controlCardSize.width : 416
+        let cardH = controlCardSize.height > 1 ? controlCardSize.height : (capture.mode == .fixedSize ? 210 : 170)
+        let inset = OpenLoupeDesign.pageContentInset
+        return CGRect(
+            x: max(0, controller.canvasPointSize.width - inset - cardW),
+            y: inset + avoidTopLeftHUDOverlapPadding,
+            width: cardW,
+            height: cardH
+        )
     }
 
     private var cardTransition: AnyTransition {
@@ -282,6 +307,11 @@ struct CaptureFloatingControlsLayer: View {
                     VStack(alignment: .trailing, spacing: 10) {
                         if capture.isOverlayActive {
                             CaptureControlCard(controller: controller)
+                                .onGeometryChange(for: CGSize.self) { proxy in
+                                    proxy.size
+                                } action: { newSize in
+                                    controlCardSize = newSize
+                                }
                                 .transition(cardTransition)
                         }
                         if let toast = capture.toast {
@@ -305,6 +335,11 @@ struct CaptureFloatingControlsLayer: View {
                             .transition(cardTransition)
                         }
                     }
+                    .onGeometryChange(for: CGFloat.self) { proxy in
+                        proxy.size.width
+                    } action: { newWidth in
+                        rightColumnWidth = newWidth
+                    }
                     .padding(.top, avoidTopLeftHUDOverlapPadding)
                 }
                 Spacer(minLength: 0)
@@ -322,6 +357,14 @@ struct CaptureFloatingControlsLayer: View {
                 }
                 .buttonStyle(InteractiveIconButtonStyle(minHeight: 34))
                 .floatingGlassCapsule()
+            }
+        }
+        .onChange(of: computedControlCardFrame, initial: true) { _, newFrame in
+            onControlCardFrameChanged(newFrame)
+        }
+        .onChange(of: capture.isOverlayActive) { _, active in
+            if !active {
+                controlCardSize = .zero
             }
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: capture.isOverlayActive)
@@ -521,10 +564,12 @@ private struct CaptureControlCard: View {
         }
         .onChange(of: focusedField) { oldField, newField in
             if let oldField, oldField != newField {
-                _ = capture.commitFixedDimensionDraft(
-                    isWidth: oldField == .width,
-                    clearSnapshotIfAllValid: newField == nil
-                )
+                if !capture.consumeSuppressedFixedDraftCommit() {
+                    _ = capture.commitFixedDimensionDraft(
+                        isWidth: oldField == .width,
+                        clearSnapshotIfAllValid: newField == nil
+                    )
+                }
             }
             if newField != nil {
                 capture.beginEditingFixedDimension()

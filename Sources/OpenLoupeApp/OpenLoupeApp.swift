@@ -42,6 +42,70 @@ private final class PendingWindowActionStore {
     }
 }
 
+private struct WindowCloseObserver: NSViewRepresentable {
+    let onWillClose: @MainActor () -> Void
+
+    func makeNSView(context: Context) -> ObserverNSView {
+        ObserverNSView(onWillClose: onWillClose)
+    }
+
+    func updateNSView(_ nsView: ObserverNSView, context: Context) {
+        nsView.onWillClose = onWillClose
+    }
+
+    static func dismantleNSView(_ nsView: ObserverNSView, coordinator: ()) {
+        nsView.stopObserving()
+    }
+
+    final class ObserverNSView: NSView {
+        var onWillClose: @MainActor () -> Void
+        private weak var observedWindow: NSWindow?
+
+        init(onWillClose: @escaping @MainActor () -> Void) {
+            self.onWillClose = onWillClose
+            super.init(frame: .zero)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard window !== observedWindow else { return }
+            stopObserving()
+            guard let targetWindow = window else { return }
+            observedWindow = targetWindow
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handleWindowWillClose(_:)),
+                name: NSWindow.willCloseNotification,
+                object: targetWindow
+            )
+        }
+
+        @objc private func handleWindowWillClose(_ notification: Notification) {
+            onWillClose()
+        }
+
+        func stopObserving() {
+            if let targetWindow = observedWindow {
+                NotificationCenter.default.removeObserver(
+                    self,
+                    name: NSWindow.willCloseNotification,
+                    object: targetWindow
+                )
+                observedWindow = nil
+            }
+        }
+
+        deinit {
+            NotificationCenter.default.removeObserver(self)
+        }
+    }
+}
+
 private struct SlideWindowRootView: View {
     @State private var controller = SlideDocumentController()
     @Environment(\.undoManager) private var undoManager
@@ -49,6 +113,12 @@ private struct SlideWindowRootView: View {
 
     var body: some View {
         ContentView(controller: controller)
+            .background(
+                WindowCloseObserver {
+                    controller.handleWindowWillClose()
+                }
+                .allowsHitTesting(false)
+            )
             .environment(\.locale, languageStore.effectiveLocale)
             .focusedSceneValue(\.slideController, controller)
             .onOpenURL { url in
@@ -250,7 +320,7 @@ private struct SlideMenuCommands: Commands {
                 controller?.capture.toggleOverlay()
             }
             .keyboardShortcut("e", modifiers: [.command, .shift])
-            .disabled(controller?.metadata == nil)
+            .disabled(controller?.metadata == nil || (controller?.isLoading ?? false))
 
             Button(t("Choose Screenshot Folder…")) {
                 _ = controller?.capture.chooseSaveFolder()
@@ -263,7 +333,7 @@ private struct SlideMenuCommands: Commands {
                 controller?.showExportSheet = true
             }
             .keyboardShortcut("e", modifiers: [.command])
-            .disabled(controller?.metadata == nil)
+            .disabled(controller?.metadata == nil || (controller?.isLoading ?? false))
 
             Divider()
 
@@ -385,9 +455,10 @@ private struct SlideMenuCommands: Commands {
             }
             .disabled(
                 controller?.metadata == nil
+                    || (controller?.isLoading ?? false)
                     || !(controller?.capture.isOverlayActive ?? false)
                     || controller?.capture.mode != .freeRegion
-                    || controller?.capture.freeRegionRectL0 == nil
+                    || !SlideCaptureGeometry.isValidFreeRegion(controller?.capture.freeRegionRectL0)
             )
 
             Button(t("Redraw Capture Region")) {
@@ -395,9 +466,10 @@ private struct SlideMenuCommands: Commands {
             }
             .disabled(
                 controller?.metadata == nil
+                    || (controller?.isLoading ?? false)
                     || !(controller?.capture.isOverlayActive ?? false)
                     || controller?.capture.mode != .freeRegion
-                    || controller?.capture.freeRegionRectL0 == nil
+                    || !SlideCaptureGeometry.isValidFreeRegion(controller?.capture.freeRegionRectL0)
             )
 
             Button(t("Center Capture Frame")) {

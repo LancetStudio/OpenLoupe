@@ -120,19 +120,7 @@ struct ContentView: View {
     // MARK: - Viewer Workspace
 
     private var viewerWorkspace: some View {
-        ZStack {
-            SlideMetalCanvasView(controller: controller)
-                .ignoresSafeArea(.container, edges: .bottom)
-
-            CaptureCanvasOverlayView(controller: controller)
-                .ignoresSafeArea(.container, edges: .bottom)
-
-            if controller.showHUD {
-                ViewerHUDOverlay(controller: controller)
-            }
-
-            CaptureFloatingControlsLayer(controller: controller)
-        }
+        ViewerWorkspaceCanvasStack(controller: controller)
         .toolbar(id: "OpenLoupeViewerToolbar.v2") {
             ToolbarItem(id: "back", placement: .navigation) {
                 Button {
@@ -188,11 +176,13 @@ struct ContentView: View {
                         systemImage: controller.capture.isOverlayActive ? "viewfinder.circle.fill" : "viewfinder"
                     )
                 }
+                .disabled(controller.isLoading)
                 .accessibilityRepresentation {
                     Toggle("Region Capture", isOn: Binding(
                         get: { controller.capture.isOverlayActive },
                         set: { _ in controller.capture.toggleOverlay() }
                     ))
+                    .disabled(controller.isLoading)
                 }
                 .help("Region & Fixed-Size Capture (⇧⌘E / C)")
             }
@@ -207,6 +197,7 @@ struct ContentView: View {
                 } label: {
                     Label("Export…", systemImage: "arrow.down.doc")
                 }
+                .disabled(controller.isLoading)
                 .help("Export Snapshot… (⌘E)")
             }
         }
@@ -371,6 +362,8 @@ struct ContentView: View {
         guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
             return false
         }
+        // Allocate open request ID synchronously so an older drop completing late can never overwrite a newer open/close.
+        let requestID = controller.allocateOpenRequestID()
         provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
             let url: URL?
             if let data = item as? Data {
@@ -382,7 +375,7 @@ struct ContentView: View {
             }
             guard let url else { return }
             Task { @MainActor in
-                controller.openSlide(at: url)
+                controller.openSlide(at: url, requestID: requestID)
             }
         }
         return true
@@ -405,10 +398,167 @@ private struct ToolbarQuickCaptureButton: View {
     }
 }
 
-// MARK: - Isolated HUD Overlay (Prevents 120 Hz Pan/Zoom Re-Evaluation of ContentView)
+// MARK: - Isolated Workspace Stack (Coordinates Measured Top-Left HUD & Top-Right Capture Geometry)
+
+private struct ViewerWorkspaceCanvasStack: View {
+    var controller: SlideDocumentController
+    @State private var topLeftHUDSize: CGSize = .zero
+    @State private var captureRightPanelFrame: CGRect = .zero
+
+    var body: some View {
+        ZStack {
+            SlideMetalCanvasView(controller: controller)
+                .ignoresSafeArea(.container, edges: .bottom)
+
+            CaptureCanvasOverlayView(
+                controller: controller,
+                rightPanelFrame: captureRightPanelFrame
+            )
+            .ignoresSafeArea(.container, edges: .bottom)
+
+            if controller.showHUD {
+                ViewerHUDOverlay(
+                    controller: controller,
+                    onTopLeftHUDSizeChanged: { size in
+                        if abs(topLeftHUDSize.width - size.width) > 0.5 || abs(topLeftHUDSize.height - size.height) > 0.5 {
+                            topLeftHUDSize = size
+                        }
+                    }
+                )
+            }
+
+            CaptureFloatingControlsLayer(
+                controller: controller,
+                topLeftHUDSize: controller.showHUD ? topLeftHUDSize : .zero,
+                onControlCardFrameChanged: { frame in
+                    if abs(captureRightPanelFrame.minX - frame.minX) > 0.5
+                        || abs(captureRightPanelFrame.minY - frame.minY) > 0.5
+                        || abs(captureRightPanelFrame.width - frame.width) > 0.5
+                        || abs(captureRightPanelFrame.height - frame.height) > 0.5 {
+                        captureRightPanelFrame = frame
+                    }
+                }
+            )
+        }
+        .onChange(of: controller.showHUD) { _, shown in
+            if !shown {
+                topLeftHUDSize = .zero
+            }
+        }
+    }
+}
+
+// MARK: - Isolated HUD Overlay (Pan-Free Root; Only Minimap Leaf Tracks Viewport Center)
 
 private struct ViewerHUDOverlay: View {
     var controller: SlideDocumentController
+    var onTopLeftHUDSizeChanged: (CGSize) -> Void
+
+    private var isCompactBottomHUD: Bool {
+        controller.canvasPointSize.width > 10 && controller.canvasPointSize.width < 680
+    }
+
+    private var shouldStackBottomHUD: Bool {
+        controller.showMinimap
+            && controller.canvasPointSize.width > 10
+            && controller.canvasPointSize.width < 470
+    }
+
+    var body: some View {
+        VStack {
+            // Top-left scale-only HUD (never tracks viewport pan)
+            HStack(alignment: .top) {
+                TopLeftHUDLeaf(
+                    controller: controller,
+                    onSizeChanged: onTopLeftHUDSizeChanged
+                )
+                Spacer()
+            }
+
+            Spacer()
+
+            // Bottom floating frosted zoom capsule (scale-only) + bottom-right minimap card (pan+zoom leaf)
+            if shouldStackBottomHUD {
+                VStack(alignment: .trailing, spacing: 10) {
+                    if controller.showMinimap, let meta = controller.metadata {
+                        MinimapNavigatorView(controller: controller, meta: meta)
+                    }
+                    HStack {
+                        BottomZoomCapsuleView(controller: controller, compact: true)
+                        Spacer(minLength: 0)
+                    }
+                }
+            } else {
+                HStack(alignment: .bottom, spacing: 14) {
+                    BottomZoomCapsuleView(controller: controller, compact: isCompactBottomHUD)
+
+                    Spacer(minLength: 8)
+
+                    if controller.showMinimap, let meta = controller.metadata {
+                        MinimapNavigatorView(controller: controller, meta: meta)
+                    }
+                }
+            }
+        }
+        .padding(OpenLoupeDesign.pageContentInset)
+    }
+}
+
+// MARK: - Scale-Only Top-Left HUD Leaf (Scale Bar + Optional Fluorescence GPU Budget Notice)
+
+private struct TopLeftHUDLeaf: View {
+    var controller: SlideDocumentController
+    var onSizeChanged: (CGSize) -> Void
+
+    var body: some View {
+        let scaleBar = controller.currentScaleBar
+        let showBudgetNotice = controller.isGPUViewportBudgetConstrained
+
+        if scaleBar != nil || showBudgetNotice {
+            VStack(alignment: .leading, spacing: 6) {
+                if let scaleBar {
+                    TopSlideScaleHUD(scaleBar: scaleBar)
+                }
+                if showBudgetNotice {
+                    HStack(spacing: 5) {
+                        Image(systemName: "magnifyingglass.circle")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                        Text("Zoom in for full detail")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .floatingGlassCapsule()
+                    .help("Fluorescence viewport exceeds GPU tile memory budget. Zoom in to inspect all tiles at full resolution.")
+                    .accessibilityElement(children: .combine)
+                }
+            }
+            .onGeometryChange(for: CGSize.self) { proxy in
+                proxy.size
+            } action: { newSize in
+                onSizeChanged(newSize)
+            }
+            .onDisappear {
+                onSizeChanged(.zero)
+            }
+        } else {
+            Color.clear
+                .frame(width: 0, height: 0)
+                .onAppear {
+                    onSizeChanged(.zero)
+                }
+        }
+    }
+}
+
+// MARK: - Scale-Only Bottom Zoom Capsule Leaf (Zero Re-Evaluation on 120 Hz Panning)
+
+private struct BottomZoomCapsuleView: View {
+    var controller: SlideDocumentController
+    var compact: Bool
     @State private var isEditingMagnification = false
     @State private var magnificationDraft = ""
     @FocusState private var isMagnificationFieldFocused: Bool
@@ -458,73 +608,7 @@ private struct ViewerHUDOverlay: View {
         abs(controller.physicalPixelsPerLevel0 - 1.0) < 0.025
     }
 
-    private var isCompactBottomHUD: Bool {
-        controller.canvasPointSize.width > 10 && controller.canvasPointSize.width < 680
-    }
-
-    private var shouldStackBottomHUD: Bool {
-        controller.showMinimap
-            && controller.canvasPointSize.width > 10
-            && controller.canvasPointSize.width < 470
-    }
-
     var body: some View {
-        VStack {
-            // Top-left floating calibrated scale bar (only shown when physical µm/px calibration exists)
-            if let scaleBar = controller.currentScaleBar {
-                HStack(alignment: .top) {
-                    TopSlideScaleHUD(scaleBar: scaleBar)
-                    Spacer()
-                }
-            }
-
-            Spacer()
-
-            // Bottom floating frosted zoom capsule + bottom-right minimap card
-            if shouldStackBottomHUD {
-                VStack(alignment: .trailing, spacing: 10) {
-                    if controller.showMinimap, let meta = controller.metadata {
-                        minimapView(meta: meta)
-                    }
-                    HStack {
-                        bottomControlCapsule(compact: true)
-                        Spacer(minLength: 0)
-                    }
-                }
-            } else {
-                HStack(alignment: .bottom, spacing: 14) {
-                    bottomControlCapsule(compact: isCompactBottomHUD)
-
-                    Spacer(minLength: 8)
-
-                    if controller.showMinimap, let meta = controller.metadata {
-                        minimapView(meta: meta)
-                    }
-                }
-            }
-        }
-        .padding(OpenLoupeDesign.pageContentInset)
-        .onChange(of: controller.slideGeneration) { _, _ in
-            cancelMagnificationEdit()
-        }
-    }
-
-    private func minimapView(meta: SlideMetadata) -> some View {
-        MinimapNavigatorView(
-            overviewImage: controller.overviewImage,
-            slideWidth: meta.baseWidth,
-            slideHeight: meta.baseHeight,
-            visibleRect: controller.viewport.visibleLevel0Rect(viewSize: controller.canvasPointSize),
-            onJump: { normPt in
-                controller.jumpToNormalizedPoint(normPt)
-            },
-            onPanByPoints: { delta in
-                controller.pan(deltaViewPoints: delta)
-            }
-        )
-    }
-
-    private func bottomControlCapsule(compact: Bool) -> some View {
         HStack(spacing: 4) {
             Button {
                 cancelMagnificationEdit()
@@ -606,6 +690,9 @@ private struct ViewerHUDOverlay: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
         .floatingGlassCapsule()
+        .onChange(of: controller.slideGeneration) { _, _ in
+            cancelMagnificationEdit()
+        }
     }
 
     @ViewBuilder
@@ -704,18 +791,21 @@ private struct TopSlideScaleHUD: View {
     }
 }
 
-// MARK: - Interactive Minimap Navigator Card
+// MARK: - Interactive Minimap Navigator Card (Pan-Isolated Leaf + Dual-Contrast Box)
 
 private struct MinimapNavigatorView: View {
-    let overviewImage: CGImage?
-    let slideWidth: Int
-    let slideHeight: Int
-    let visibleRect: CGRect
-    let onJump: (CGPoint) -> Void
-    let onPanByPoints: (CGSize) -> Void
+    var controller: SlideDocumentController
+    let meta: SlideMetadata
 
     private let maxBoxWidth: CGFloat = 176
     private let maxBoxHeight: CGFloat = 128
+
+    private var slideWidth: Int { meta.baseWidth }
+    private var slideHeight: Int { meta.baseHeight }
+
+    private var visibleRect: CGRect {
+        controller.viewport.visibleLevel0Rect(viewSize: controller.canvasPointSize)
+    }
 
     private var mapSize: CGSize {
         let aspect = CGFloat(slideWidth) / CGFloat(max(1, slideHeight))
@@ -727,15 +817,23 @@ private struct MinimapNavigatorView: View {
     }
 
     private var normalizedCenterDescription: String {
-        let cx = min(max(Int((visibleRect.midX / Double(max(1, slideWidth)) * 100.0).rounded()), 0), 100)
-        let cy = min(max(Int((visibleRect.midY / Double(max(1, slideHeight)) * 100.0).rounded()), 0), 100)
+        let vis = visibleRect
+        let cx = min(max(Int((vis.midX / Double(max(1, slideWidth)) * 100.0).rounded()), 0), 100)
+        let cy = min(max(Int((vis.midY / Double(max(1, slideHeight)) * 100.0).rounded()), 0), 100)
         return "\(cx)%, \(cy)%"
     }
 
     var body: some View {
         let size = mapSize
+        let viewportBox = SlideCaptureGeometry.minimapViewportBox(
+            visibleRect: visibleRect,
+            slideWidth: slideWidth,
+            slideHeight: slideHeight,
+            mapSize: size
+        )
+
         ZStack(alignment: .topLeading) {
-            if let img = overviewImage {
+            if let img = controller.overviewImage {
                 Image(decorative: img, scale: 1.0)
                     .resizable()
                     .interpolation(.medium)
@@ -747,22 +845,21 @@ private struct MinimapNavigatorView: View {
                     .overlay(ProgressView().controlSize(.small))
             }
 
-            let rx = CGFloat(visibleRect.minX / Double(max(1, slideWidth))) * size.width
-            let ry = CGFloat(visibleRect.minY / Double(max(1, slideHeight))) * size.height
-            let rw = max(8, CGFloat(visibleRect.width / Double(max(1, slideWidth))) * size.width)
-            let rh = max(8, CGFloat(visibleRect.height / Double(max(1, slideHeight))) * size.height)
-
-            RoundedRectangle(cornerRadius: 3, style: .continuous)
-                .stroke(OpenLoupeDesign.primaryTint, lineWidth: 2)
-                .background(
-                    RoundedRectangle(cornerRadius: 3, style: .continuous)
-                        .fill(OpenLoupeDesign.primaryTint.opacity(0.14))
-                )
-                .frame(width: min(rw, size.width), height: min(rh, size.height))
-                .offset(
-                    x: min(max(rx, 0), max(0, size.width - min(rw, size.width))),
-                    y: min(max(ry, 0), max(0, size.height - min(rh, size.height)))
-                )
+            if let box = viewportBox {
+                // Dual-contrast viewport box legible across dark DAPI/fluorescence and bright H&E backgrounds.
+                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                    .fill(OpenLoupeDesign.primaryTint.opacity(0.16))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 3, style: .continuous)
+                            .strokeBorder(Color.black.opacity(0.75), lineWidth: 3.0)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 3, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.95), lineWidth: 1.5)
+                    )
+                    .frame(width: box.width, height: box.height)
+                    .offset(x: box.minX, y: box.minY)
+            }
         }
         .frame(width: size.width, height: size.height)
         // Concentric inner corner radius: outer glass card radius (18) - padding (7) = 11
@@ -774,26 +871,26 @@ private struct MinimapNavigatorView: View {
                 .onChanged { value in
                     let nx = min(max((value.location.x - 7) / size.width, 0), 1)
                     let ny = min(max((value.location.y - 7) / size.height, 0), 1)
-                    onJump(CGPoint(x: nx, y: ny))
+                    controller.jumpToNormalizedPoint(CGPoint(x: nx, y: ny))
                 }
         )
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Minimap Navigator")
         .accessibilityValue(normalizedCenterDescription)
         .accessibilityAction(named: Text("Center Slide")) {
-            onJump(CGPoint(x: 0.5, y: 0.5))
+            controller.jumpToNormalizedPoint(CGPoint(x: 0.5, y: 0.5))
         }
         .accessibilityAction(named: Text("Pan Left")) {
-            onPanByPoints(CGSize(width: 120, height: 0))
+            controller.pan(deltaViewPoints: CGSize(width: 120, height: 0))
         }
         .accessibilityAction(named: Text("Pan Right")) {
-            onPanByPoints(CGSize(width: -120, height: 0))
+            controller.pan(deltaViewPoints: CGSize(width: -120, height: 0))
         }
         .accessibilityAction(named: Text("Pan Up")) {
-            onPanByPoints(CGSize(width: 0, height: 120))
+            controller.pan(deltaViewPoints: CGSize(width: 0, height: 120))
         }
         .accessibilityAction(named: Text("Pan Down")) {
-            onPanByPoints(CGSize(width: 0, height: -120))
+            controller.pan(deltaViewPoints: CGSize(width: 0, height: -120))
         }
     }
 }

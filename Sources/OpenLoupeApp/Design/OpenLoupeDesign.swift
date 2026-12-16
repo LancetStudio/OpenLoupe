@@ -229,6 +229,7 @@ struct InteractiveIconButtonStyle: ButtonStyle {
         @State private var isHovered = false
         @Environment(\.isEnabled) private var isEnabled
         @Environment(\.colorSchemeContrast) private var contrast
+        @Environment(\.accessibilityShowBorders) private var showBorders
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
         private var effectiveHovered: Bool { isEnabled && isHovered }
@@ -247,7 +248,8 @@ struct InteractiveIconButtonStyle: ButtonStyle {
         }
 
         private var borderOpacity: Double {
-            if isActive { return contrast == .increased ? 0.85 : 0.40 }
+            if isActive { return (contrast == .increased || showBorders) ? 0.85 : 0.40 }
+            if showBorders { return effectiveHovered ? 0.50 : 0.32 }
             if contrast == .increased && (effectiveHovered || showsRestingFill) { return 0.35 }
             return 0
         }
@@ -259,7 +261,7 @@ struct InteractiveIconButtonStyle: ButtonStyle {
                 .overlay(
                     Capsule().strokeBorder(
                         isActive ? OpenLoupeDesign.primaryTint.opacity(borderOpacity) : Color.primary.opacity(borderOpacity),
-                        lineWidth: contrast == .increased ? 1.0 : 0.75
+                        lineWidth: (contrast == .increased || showBorders) ? 1.0 : 0.75
                     )
                 )
                 .contentShape(Capsule())
@@ -295,6 +297,7 @@ struct InteractiveRowButtonStyle: ButtonStyle {
         @State private var isHovered = false
         @Environment(\.isEnabled) private var isEnabled
         @Environment(\.colorSchemeContrast) private var contrast
+        @Environment(\.accessibilityShowBorders) private var showBorders
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
         private var shape: RoundedRectangle {
@@ -310,13 +313,20 @@ struct InteractiveRowButtonStyle: ButtonStyle {
             return showsRestingFill ? 0.04 : 0.0
         }
 
+        private var borderOpacity: Double {
+            if contrast == .increased || showBorders {
+                return effectiveHovered ? 0.45 : 0.25
+            }
+            return effectiveHovered ? 0.10 : 0.0
+        }
+
         var body: some View {
             configuration.label
                 .background(shape.fill(Color.primary.opacity(backgroundOpacity)))
                 .overlay(
                     shape.strokeBorder(
-                        Color.primary.opacity(contrast == .increased ? (effectiveHovered ? 0.40 : 0.20) : (effectiveHovered ? 0.10 : 0.0)),
-                        lineWidth: contrast == .increased ? 1.0 : 0.5
+                        Color.primary.opacity(borderOpacity),
+                        lineWidth: (contrast == .increased || showBorders) ? 1.0 : 0.5
                     )
                 )
                 .contentShape(shape)

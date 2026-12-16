@@ -13,9 +13,28 @@ struct ExportSnapshotSheet: View {
     @State private var exportScope: ExportScope = .viewport
     @State private var capturedRegionSpec: CaptureTargetSpec?
     @State private var capturedSlideGeneration: UInt64?
-    @State private var isExporting = false
+    @State private var capturedOpenRequestID: UInt64?
+    @State private var phase: ExportPhase = .idle
+    @State private var activeExportRequestID: UInt64 = 0
     @State private var exportError: String?
     @State private var exportTask: Task<Void, Never>?
+
+    private enum ExportPhase: Equatable {
+        case idle
+        case rendering
+        case encoding
+        case committing
+    }
+
+    private var isExporting: Bool { phase != .idle }
+
+    private var primaryButtonTitle: LocalizedStringKey {
+        switch phase {
+        case .idle: return "Export…"
+        case .rendering, .encoding: return "Rendering…"
+        case .committing: return "Saving…"
+        }
+    }
 
     enum ExportScope: String, CaseIterable, Identifiable {
         case viewport
@@ -109,9 +128,10 @@ struct ExportSnapshotSheet: View {
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .tint(OpenLoupeDesign.enabledSwitchTint)
-                        .disabled(!canUseMicrons)
+                        .disabled(!canUseMicrons || isExporting)
                 }
             }
+            .disabled(isExporting)
             .workspaceSectionCard()
 
             if let exportError {
@@ -123,9 +143,11 @@ struct ExportSnapshotSheet: View {
 
             HStack(spacing: 10) {
                 Button {
+                    guard phase != .committing else { return }
+                    activeExportRequestID &+= 1
                     exportTask?.cancel()
                     exportTask = nil
-                    isExporting = false
+                    phase = .idle
                     dismiss()
                 } label: {
                     Text("Cancel")
@@ -133,35 +155,42 @@ struct ExportSnapshotSheet: View {
                 }
                 .softCapsuleActionButton(controlSize: .large)
                 .keyboardShortcut(.cancelAction)
+                .disabled(phase == .committing)
 
                 Button {
                     performExport()
                 } label: {
-                    Text(isExporting ? "Rendering…" : "Export…")
+                    Text(primaryButtonTitle)
                         .frame(maxWidth: .infinity)
                 }
                 .prominentCapsuleActionButton(controlSize: .large)
                 .keyboardShortcut(.defaultAction)
-                .disabled(isExporting)
+                .disabled(isExporting || controller.isLoading)
             }
         }
         .padding(OpenLoupeDesign.sheetContentInset)
         .frame(width: 440)
         .background(.background)
+        .interactiveDismissDisabled(phase == .committing)
         .onAppear {
             capturedSlideGeneration = controller.slideGeneration
+            capturedOpenRequestID = controller.activeOpenRequestID
             capturedRegionSpec = snapshotCurrentRegionSpec()
             exportScope = capturedRegionSpec != nil ? .selectedRegion : .viewport
         }
         .onChange(of: controller.slideGeneration) { _, newGeneration in
             if let captured = capturedSlideGeneration, newGeneration != captured {
+                guard phase != .committing else { return }
+                activeExportRequestID &+= 1
                 exportTask?.cancel()
                 exportTask = nil
-                isExporting = false
+                phase = .idle
                 dismiss()
             }
         }
         .onDisappear {
+            guard phase != .committing else { return }
+            activeExportRequestID &+= 1
             exportTask?.cancel()
             exportTask = nil
         }
@@ -181,8 +210,11 @@ struct ExportSnapshotSheet: View {
     }
 
     private func performExport() {
-        guard let capturedGen = capturedSlideGeneration,
+        guard phase == .idle,
+              !controller.isLoading,
+              let capturedGen = capturedSlideGeneration,
               capturedGen == controller.slideGeneration,
+              capturedOpenRequestID == controller.activeOpenRequestID,
               let reader = controller.reader,
               let meta = controller.metadata else {
             exportError = AppLanguageStore.shared.string("Selection is no longer valid for this slide.")
@@ -210,72 +242,136 @@ struct ExportSnapshotSheet: View {
             suffix = "snapshot"
         }
 
+        // Freeze immutable export settings before modal NSSavePanel runs.
+        let frozenSettings = controller.channelSettings
+        let frozenAsTIFF = (exportFormat == .tiff)
+        let frozenDrawBar = includeScaleBar && canUseMicrons
+
         let panel = NSSavePanel()
-        panel.allowedContentTypes = [exportFormat == .tiff ? .tiff : .png]
-        let ext = exportFormat == .tiff ? "tiff" : "png"
+        panel.allowedContentTypes = [frozenAsTIFF ? .tiff : .png]
+        let ext = frozenAsTIFF ? "tiff" : "png"
         let safeStem = SlideCaptureGeometry.sanitizeFilenameStem(meta.title)
         panel.nameFieldStringValue = "\(safeStem)_\(suffix).\(ext)"
         guard panel.runModal() == .OK, let destURL = panel.url else { return }
 
-        guard controller.slideGeneration == capturedGen, controller.reader != nil else {
+        guard controller.slideGeneration == capturedGen,
+              !controller.isLoading,
+              controller.reader != nil,
+              controller.activeOpenRequestID == capturedOpenRequestID else {
             exportError = AppLanguageStore.shared.string("Selection is no longer valid for this slide.")
             return
         }
 
-        let settings = controller.channelSettings
-        let asTIFF = (exportFormat == .tiff)
-        let drawBar = includeScaleBar && canUseMicrons
-
-        isExporting = true
+        activeExportRequestID &+= 1
+        let requestID = activeExportRequestID
+        phase = .rendering
         exportError = nil
         exportTask?.cancel()
 
         exportTask = Task {
             do {
-                try await Self.runOffMainExport(
+                // Phase 1 (cancellable): composite region off-main.
+                let cg = try await Self.runCancellableRender(
                     reader: reader,
                     rectL0: rectL0,
                     finalSize: finalSize,
-                    settings: settings,
-                    drawBar: drawBar,
-                    destURL: destURL,
-                    asTIFF: asTIFF
+                    settings: frozenSettings,
+                    drawBar: frozenDrawBar
                 )
-                guard !Task.isCancelled else { return }
-                isExporting = false
+                guard !Task.isCancelled,
+                      requestID == activeExportRequestID,
+                      capturedGen == controller.slideGeneration,
+                      !controller.isLoading else {
+                    if requestID == activeExportRequestID {
+                        phase = .idle
+                        exportTask = nil
+                    }
+                    return
+                }
+
+                // Phase 2 (cancellable): encode lossless PNG/TIFF bytes in memory before touching disk.
+                phase = .encoding
+                let encodedData = try await Self.runCancellableEncode(cg: cg, asTIFF: frozenAsTIFF)
+
+                // Synchronous MainActor commit barrier: once crossed, UI locks out Cancel/Esc and atomic write runs uncancelled.
+                guard !Task.isCancelled,
+                      requestID == activeExportRequestID,
+                      capturedGen == controller.slideGeneration,
+                      !controller.isLoading else {
+                    if requestID == activeExportRequestID {
+                        phase = .idle
+                        exportTask = nil
+                    }
+                    return
+                }
+                phase = .committing
+
+                // Phase 3 (uncancellable atomic commit): closing or switching slides cannot corrupt destination file.
+                let commitTask = Task.detached(priority: .userInitiated) {
+                    try SlideCompositor.writeEncodedImageAtomically(encodedData, to: destURL)
+                }
+                try await commitTask.value
+
+                phase = .idle
                 exportTask = nil
                 dismiss()
             } catch is CancellationError {
-                isExporting = false
-                exportTask = nil
+                if requestID == activeExportRequestID {
+                    phase = .idle
+                    exportTask = nil
+                }
             } catch {
-                isExporting = false
-                exportTask = nil
-                exportError = error.localizedDescription
+                if requestID == activeExportRequestID {
+                    phase = .idle
+                    exportTask = nil
+                    exportError = error.localizedDescription
+                }
             }
         }
     }
 
-    private nonisolated static func runOffMainExport(
+    private nonisolated static func runCancellableRender(
         reader: any SlideReader,
         rectL0: CGRect,
         finalSize: CGSize,
         settings: [ChannelDisplaySetting],
-        drawBar: Bool,
-        destURL: URL,
-        asTIFF: Bool
-    ) async throws {
-        try Task.checkCancellation()
-        guard let cg = try await SlideCompositor.renderRegion(
-            reader: reader,
-            rectInLevel0: rectL0,
-            outputSize: finalSize,
-            channelSettings: settings,
-            includeScaleBar: drawBar
-        ) else {
-            throw SlideError.decodingFailure(OpenLoupeLocalization.string("Could not render export region."))
+        drawBar: Bool
+    ) async throws -> CGImage {
+        let detached = Task.detached(priority: .userInitiated) { () async throws -> CGImage in
+            try Task.checkCancellation()
+            guard let cg = try await SlideCompositor.renderRegion(
+                reader: reader,
+                rectInLevel0: rectL0,
+                outputSize: finalSize,
+                channelSettings: settings,
+                includeScaleBar: drawBar
+            ) else {
+                throw SlideError.decodingFailure(OpenLoupeLocalization.string("Could not render export region."))
+            }
+            try Task.checkCancellation()
+            return cg
         }
-        try Task.checkCancellation()
-        try SlideCompositor.exportImage(cg, to: destURL, asTIFF: asTIFF)
+        return try await withTaskCancellationHandler {
+            try await detached.value
+        } onCancel: {
+            detached.cancel()
+        }
+    }
+
+    private nonisolated static func runCancellableEncode(
+        cg: CGImage,
+        asTIFF: Bool
+    ) async throws -> Data {
+        let detached = Task.detached(priority: .userInitiated) { () async throws -> Data in
+            try Task.checkCancellation()
+            let data = try SlideCompositor.encodeImageData(cg, asTIFF: asTIFF)
+            try Task.checkCancellation()
+            return data
+        }
+        return try await withTaskCancellationHandler {
+            try await detached.value
+        } onCancel: {
+            detached.cancel()
+        }
     }
 }
