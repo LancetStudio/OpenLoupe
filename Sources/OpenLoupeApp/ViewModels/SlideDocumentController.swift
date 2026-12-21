@@ -933,7 +933,8 @@ public final class SlideDocumentController {
     public var currentScaleBar: (pixels: Double, label: String)? {
         guard let mpp0 = metadata?.micronsPerPixelX, mpp0 > 0 else { return nil }
         let screenMPP = mpp0 / max(viewportScale, 1e-6)
-        return SlideCompositor.niceScaleBar(micronsPerPixel: screenMPP, targetPixels: 130.0)
+        let bar = SlideCompositor.niceScaleBar(micronsPerPixel: screenMPP, targetPixels: 130.0)
+        return bar.pixels > 0 ? bar : nil
     }
 
     // MARK: - Fluorescence Channel Controls & Synchronous Undo/Redo

@@ -115,9 +115,8 @@ private enum PurchaseCancellationCheck {
 
 private struct PartialSnapshotOutcome: Sendable {
     let snapshot: StoreEntitlementSnapshot
-    let anyQuerySucceeded: Bool
-    let anyQueryTimedOut: Bool
-    let appTransactionSucceeded: Bool
+    let iapQueryFailed: Bool
+    let hasUnverifiedIAP: Bool
 }
 
 private enum StoreKitObservationAdapter {
@@ -148,12 +147,14 @@ private enum StoreKitObservationAdapter {
             purchaseDate: transaction.purchaseDate,
             originalPurchaseDate: transaction.originalPurchaseDate,
             signedDate: transaction.signedDate,
-            isRevoked: transaction.revocationDate != nil
+            isRevoked: transaction.revocationDate != nil,
+            appTransactionID: transaction.appTransactionID
         )
     }
 
     static func appTransactionObservation(from appTransaction: AppTransaction) -> AppTransactionObservation? {
-        guard appTransaction.bundleID == OpenLoupeStoreConstants.expectedBundleID else {
+        guard appTransaction.bundleID == OpenLoupeStoreConstants.expectedBundleID,
+              OpenLoupeStoreConstants.supportedEnvironments.contains(appTransaction.environment.rawValue) else {
             return nil
         }
         let platform: String
@@ -169,7 +170,8 @@ private enum StoreKitObservationAdapter {
             originalPurchaseDate: appTransaction.originalPurchaseDate,
             originalPlatform: platform,
             revocationDate: appTransaction.revocationDate,
-            signedDate: appTransaction.signedDate
+            signedDate: appTransaction.signedDate,
+            appTransactionID: appTransaction.appTransactionID
         )
     }
 
@@ -227,50 +229,47 @@ private enum StoreKitObservationAdapter {
 
         var observations: [StoreTransactionObservation] = []
         var hasUnverified = false
-        var anySucceeded = false
-        var anyTimedOut = false
-        var appTxSucceeded = false
+        var iapQueryFailed = false
         var appObs: AppTransactionObservation?
 
         switch ent {
         case .success(let (obs, unv)):
-            anySucceeded = true
             observations.append(contentsOf: obs)
             hasUnverified = hasUnverified || unv
         case .failure:
-            anyTimedOut = true
+            iapQueryFailed = true
         }
 
         for latestRes in [latLife, latTrial] {
             switch latestRes {
             case .success(let (obs, unv)):
-                anySucceeded = true
                 if let obs { observations.append(obs) }
                 hasUnverified = hasUnverified || unv
             case .failure:
-                anyTimedOut = true
+                iapQueryFailed = true
             }
         }
 
-        switch appTx {
-        case .success(let (obs, unv)):
-            anySucceeded = true
-            appTxSucceeded = true
+        let hasUnverifiedIAP = hasUnverified
+        if case .success(let (obs, unv)) = appTx {
             appObs = obs
-            hasUnverified = hasUnverified || unv
-        case .failure:
-            anyTimedOut = true
+            hasUnverified = hasUnverified || unv || obs == nil
         }
 
+        var snapshot = StoreEntitlementSnapshot(
+            transactions: observations,
+            appTransaction: appObs,
+            hasUnverifiedRelevantTransaction: hasUnverified
+        )
+        if let scope = snapshot.resolvedEnvironment(), snapshot.filtered(to: scope).hasConflictingOrders {
+            // Account changed between queries. Don't persist the mixed result.
+            snapshot = StoreEntitlementSnapshot(hasUnverifiedRelevantTransaction: true)
+            return PartialSnapshotOutcome(snapshot: snapshot, iapQueryFailed: iapQueryFailed, hasUnverifiedIAP: true)
+        }
         return PartialSnapshotOutcome(
-            snapshot: StoreEntitlementSnapshot(
-                transactions: observations,
-                appTransaction: appObs,
-                hasUnverifiedRelevantTransaction: hasUnverified
-            ),
-            anyQuerySucceeded: anySucceeded,
-            anyQueryTimedOut: anyTimedOut,
-            appTransactionSucceeded: appTxSucceeded
+            snapshot: snapshot,
+            iapQueryFailed: iapQueryFailed,
+            hasUnverifiedIAP: hasUnverifiedIAP
         )
     }
 
@@ -391,6 +390,7 @@ public final class PurchaseManager {
     private var feedbackKey: PurchaseNoticeKey?
     private var productLoadMessageKey: PurchaseNoticeKey?
     private var verificationErrorKey: PurchaseNoticeKey?
+    private var iapVerificationErrorKey: PurchaseNoticeKey?
 
     @ObservationIgnored private let logger = Logger(
         subsystem: OpenLoupeStoreConstants.expectedBundleID,
@@ -403,7 +403,6 @@ public final class PurchaseManager {
     @ObservationIgnored private var unlockStoreLoadedCleanly = false
     @ObservationIgnored private var verifiedStoreEnvironment: String?
     @ObservationIgnored private var retained = InstallationPurchaseRecord()
-    @ObservationIgnored private var lastVerifiedAppTransaction: AppTransactionObservation?
     @ObservationIgnored private var lastPublishedEntitled = false
     @ObservationIgnored private var launchPreparationTask: Task<Void, Never>?
     @ObservationIgnored private var entitlementRefreshTask: Task<Void, Never>?
@@ -421,6 +420,8 @@ public final class PurchaseManager {
     @ObservationIgnored private var activeMainWindowOwner: UUID?
     @ObservationIgnored private var pendingUnlockAction: (@MainActor () -> Void)?
     @ObservationIgnored private var pendingUnlockWindowID: UUID?
+    @ObservationIgnored private var visibleOfferWindows = Set<UUID>()
+    @ObservationIgnored private var actionsAfterDismissal: [UUID: @MainActor () -> Void] = [:]
 
     private init() {
         loadCachedAccessSynchronously()
@@ -569,6 +570,8 @@ public final class PurchaseManager {
     }
 
     public func unregisterMainWindow(_ owner: UUID) {
+        visibleOfferWindows.remove(owner)
+        actionsAfterDismissal[owner] = nil
         mainWindowOwners.removeAll { $0 == owner }
         if activeMainWindowOwner == owner {
             activeMainWindowOwner = mainWindowOwners.last
@@ -588,6 +591,18 @@ public final class PurchaseManager {
 
     public func setMainWindowOffer(_ isPresented: Bool, for owner: UUID) {
         setOfferPresentation(for: .mainWindowOwner(owner), isPresented: isPresented)
+    }
+
+    public func mainWindowOfferDidAppear(for owner: UUID) {
+        visibleOfferWindows.insert(owner)
+    }
+
+    public func mainWindowOfferDidDismiss(for owner: UUID) {
+        visibleOfferWindows.remove(owner)
+        guard let action = actionsAfterDismissal.removeValue(forKey: owner),
+              mainWindowOwners.contains(owner), !isShowingMainWindowOffer(for: owner),
+              checkAccessNow() else { return }
+        action()
     }
 
     public func presentOffer(
@@ -662,10 +677,8 @@ public final class PurchaseManager {
             offerPresentationTarget = target
         } else if offerPresentationTarget == target {
             offerPresentationTarget = nil
-            if !hasFullAccess {
-                pendingUnlockAction = nil
-                pendingUnlockWindowID = nil
-            }
+            pendingUnlockAction = nil
+            pendingUnlockWindowID = nil
         }
     }
 
@@ -677,11 +690,12 @@ public final class PurchaseManager {
         let expectedWindowID = pendingUnlockWindowID
         pendingUnlockAction = nil
         pendingUnlockWindowID = nil
-        // Ensure callback only executes when its owning window matches (or is still open).
         if let expectedWindowID {
-            guard mainWindowOwners.contains(expectedWindowID) else { return }
-            if case .settingsWindow = activeTarget {
-                // Settings purchases should not fire an unrelated window's stale pending action.
+            guard mainWindowOwners.contains(expectedWindowID),
+                  activeTarget == .mainWindowOwner(expectedWindowID) else { return }
+            // File panels and the export sheet must wait until the purchase sheet has left.
+            if visibleOfferWindows.contains(expectedWindowID) {
+                actionsAfterDismissal[expectedWindowID] = action
                 return
             }
         }
@@ -805,35 +819,45 @@ public final class PurchaseManager {
                 self.accept(outcome.snapshot, now: nowAfterAwait)
             }
 
-            if outcome.snapshot.hasUnverifiedRelevantTransaction && !outcome.snapshot.hasAnyVerifiedEvidence {
-                self.verificationErrorKey = .verificationUnverified
-            } else if !outcome.anyQuerySucceeded && !self.retained.hasAnyPersistedEvidence {
-                self.verificationErrorKey = .verificationOffline
-            } else if outcome.anyQueryTimedOut && !outcome.appTransactionSucceeded && !self.retained.hasPermanentAccess {
-                self.verificationErrorKey = .verificationOffline
-            } else {
+            self.iapVerificationErrorKey = outcome.hasUnverifiedIAP ? .verificationUnverified
+                : outcome.iapQueryFailed ? .verificationOffline : nil
+            if self.retained.hasPermanentAccess {
                 self.verificationErrorKey = nil
-            }
-
-            // Only mark resolved if at least one StoreKit source succeeded OR we already have verified local evidence.
-            // If ALL queries timed out with empty cache (e.g. cold launch offline), remain `.verifying` and retry with backoff
-            // so a grandfathered 1.0.x buyer is not immediately pushed into `.locked`.
-            if outcome.anyQuerySucceeded || self.retained.hasAnyPersistedEvidence {
-                self.isAccessResolved = true
-                self.verificationRetryCount = 0
-                self.verificationRetryTask?.cancel()
-                self.verificationRetryTask = nil
+            } else if outcome.snapshot.hasUnverifiedRelevantTransaction {
+                self.verificationErrorKey = .verificationUnverified
+            } else if outcome.snapshot.appTransaction == nil {
+                self.verificationErrorKey = .verificationOffline
             } else {
-                self.scheduleVerificationRetryIfNeeded()
+                self.verificationErrorKey = self.iapVerificationErrorKey
             }
 
-            self.recomputeState(now: nowAfterAwait)
+            self.updateResolution(appTransaction: outcome.snapshot.appTransaction, now: nowAfterAwait)
+            if self.pendingUnlockAction != nil {
+                self.completePendingUnlockIfEntitled()
+            }
         }
         entitlementRefreshTask = task
         await task.value
         if refreshGeneration == generation {
             entitlementRefreshTask = nil
         }
+    }
+
+    private func updateResolution(appTransaction: AppTransactionObservation?, now: Date) {
+        isAccessResolved = PurchaseAccessPolicy.canResolveAccess(
+            record: retained, appTransaction: appTransaction, iapQueriesComplete: iapVerificationErrorKey == nil
+        )
+        if isAccessResolved {
+            if verificationErrorKey == nil, feedbackKey == .verificationUnverified || feedbackKey == .verificationOffline {
+                feedbackKey = nil
+            }
+            verificationRetryCount = 0
+            verificationRetryTask?.cancel()
+            verificationRetryTask = nil
+        } else {
+            scheduleVerificationRetryIfNeeded()
+        }
+        recomputeState(now: now)
     }
 
     private func scheduleVerificationRetryIfNeeded() {
@@ -868,29 +892,6 @@ public final class PurchaseManager {
     }
 
     public func purchaseLifetime() async {
-        guard !isLoading else { return }
-        isLoading = true
-        feedbackKey = nil
-
-        // Pre-purchase legacy buyer guard: if AppTransaction was never verified yet (e.g., slow cold launch),
-        // run a bounded check before charging ¥68 so existing paid 1.0.x buyers are never double-charged.
-        if lastVerifiedAppTransaction == nil {
-            if case .success(let (appObs, _)) = await StoreKitObservationAdapter.fetchSharedAppTransaction(timeout: 5.0),
-               let appObs {
-                let nowAfterCheck = Date()
-                accept(StoreEntitlementSnapshot(appTransaction: appObs), now: nowAfterCheck)
-                isAccessResolved = true
-                recomputeState(now: nowAfterCheck)
-                if accessState.isLifetime {
-                    feedbackKey = .existingBuyerUnlocked
-                    isLoading = false
-                    completePendingUnlockIfEntitled()
-                    return
-                }
-            }
-        }
-
-        isLoading = false
         await purchase(productID: OpenLoupeStoreConstants.lifetimeProductID)
     }
 
@@ -917,14 +918,17 @@ public final class PurchaseManager {
             // Whenever user does not yet have permanent lifetime access (even if currently in 3-day trial!),
             // explicitly refresh AppTransaction during user-initiated Restore Purchases to recover legacy paid buyers.
             if !accessState.isLifetime {
-                if let refreshedApp = try? await PurchaseDeadline.run(timeout: recoveryRequestTimeout, operation: {
+                guard let refreshedApp = try await PurchaseDeadline.run(timeout: recoveryRequestTimeout, operation: {
                     try await StoreKitObservationAdapter.refreshAppTransaction()
-                }) {
-                    let nowAfterRefresh = Date()
-                    accept(StoreEntitlementSnapshot(appTransaction: refreshedApp), now: nowAfterRefresh)
-                    isAccessResolved = true
-                    recomputeState(now: nowAfterRefresh)
+                }) else {
+                    feedbackKey = .verificationUnverified
+                    return
                 }
+                try Task.checkCancellation()
+                let now = Date()
+                accept(StoreEntitlementSnapshot(appTransaction: refreshedApp), now: now)
+                verificationErrorKey = accessState.isLifetime ? nil : iapVerificationErrorKey
+                updateResolution(appTransaction: refreshedApp, now: now)
             }
 
             switch accessState {
@@ -949,15 +953,42 @@ public final class PurchaseManager {
     }
 
     private func purchase(productID: String) async {
-        guard !isLoading else { return }
+        guard !isLoading, !accessState.isLifetime, accessState != .verifying else { return }
         isLoading = true
         feedbackKey = nil
         defer { isLoading = false }
 
+        // Recheck paid-app history and both IAPs before opening a purchase sheet.
+        await refreshEntitlements()
+        guard !Task.isCancelled else { return }
+        if accessState.isLifetime {
+            feedbackKey = .existingBuyerUnlocked
+            completePendingUnlockIfEntitled()
+            return
+        }
+        if let verificationErrorKey {
+            feedbackKey = verificationErrorKey
+            return
+        }
+
         await ensureProductsLoadedForPurchase()
         guard !Task.isCancelled else { return }
 
+        // StoreKit updates may have unlocked the app while the catalog was loading.
+        reconcileClockNow()
+        if accessState.isLifetime {
+            completePendingUnlockIfEntitled()
+            return
+        }
+        guard isAccessResolved, verificationErrorKey == nil else {
+            feedbackKey = verificationErrorKey ?? .verificationOffline
+            return
+        }
         if productID == OpenLoupeStoreConstants.trialProductID {
+            guard accessState == .locked else {
+                completePendingUnlockIfEntitled()
+                return
+            }
             // Re-verify Apple Guideline 3.1.1 terms before purchasing trial:
             // Trial MUST be zero-priced AND lifetime price MUST be loaded and disclosed.
             guard canStartTrialWithDisclosedTerms else {
@@ -1085,10 +1116,6 @@ public final class PurchaseManager {
     }
 
     private func accept(_ rawSnapshot: StoreEntitlementSnapshot, now: Date) {
-        if let appTx = rawSnapshot.appTransaction {
-            lastVerifiedAppTransaction = appTx
-        }
-
         // Resolve authoritative environment BEFORE merging so cross-environment transactions
         // (e.g., Sandbox IAP during a Production session) can never mix into memory or Keychain.
         guard let resolvedScope = rawSnapshot.resolvedEnvironment(preferred: verifiedStoreEnvironment) else {
@@ -1103,6 +1130,7 @@ public final class PurchaseManager {
 
         if unlockStore?.scope != resolvedScope {
             retained = retained.scoped(to: resolvedScope)
+            unlockStore = nil
             unlockStoreLoadedCleanly = false
             let shouldCreate = snapshot.hasAnyVerifiedEvidence || retained.hasAnyPersistedEvidence
             if let dir = try? InstallationPurchaseStore.liveDirectory() {
@@ -1116,9 +1144,10 @@ public final class PurchaseManager {
             }
         }
 
+        retained.merge(snapshot)
         if let store = unlockStore {
             do {
-                retained.merge(try store.load())
+                retained.merge(try store.load(appTransactionID: retained.appTransactionID))
                 unlockStoreLoadedCleanly = true
             } catch is DecodingError {
                 unlockStoreLoadedCleanly = true
@@ -1130,12 +1159,12 @@ public final class PurchaseManager {
             }
         }
 
-        retained.merge(snapshot)
         mergeMatchingTrialAnchors(for: resolvedScope)
         retained.observeClock(now: now)
 
-        let hasRelevantRevocation = snapshot.lifetimeRevocations.contains(where: { $0.environment == resolvedScope })
-            || (resolvedScope == "Production" && snapshot.appTransaction?.revocationDate != nil)
+        let hasRelevantRevocation = !snapshot.lifetimeRevocations.isEmpty
+            || (retained.legacyPaidRevoked && snapshot.appTransaction?.revocationDate != nil)
+            || (!retained.hasPermanentAccess && snapshot.trialTransactions.contains(where: \.isRevoked))
 
         if retained.hasAnyPersistedEvidence, let store = unlockStore {
             if unlockStoreLoadedCleanly {
@@ -1167,7 +1196,7 @@ public final class PurchaseManager {
                 if !unlockStoreLoadedCleanly {
                     // Retry loading cleanly before ever writing back to Keychain.
                     do {
-                        retained.merge(try store.load())
+                        retained.merge(try store.load(appTransactionID: retained.appTransactionID))
                         unlockStoreLoadedCleanly = true
                         retained.observeClock(now: now)
                     } catch is DecodingError {
@@ -1239,6 +1268,13 @@ public final class PurchaseManager {
                     // Reject cross-environment updates if authoritative store environment is already established.
                     if let established = self.verifiedStoreEnvironment, observation.environment != established {
                         await transaction.finish()
+                        continue
+                    }
+                    if let current = self.retained.appTransactionID, let owner = observation.appTransactionID,
+                       !owner.isEmpty, current != owner {
+                        // A delayed update alone cannot select the current account.
+                        await self.refreshEntitlements()
+                        if self.retained.appTransactionID == owner { await transaction.finish() }
                         continue
                     }
                     let now = Date()

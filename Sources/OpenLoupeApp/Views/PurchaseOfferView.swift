@@ -241,8 +241,11 @@ struct PurchaseOfferView: View {
                 .prominentCapsuleActionButton(controlSize: .large, expandWidth: true)
                 .disabled(purchase.isLoading || purchase.isLoadingProducts || !purchase.canStartTrialWithDisclosedTerms)
                 .accessibilityIdentifier("purchase.trial")
+            }
 
-                if !purchase.isLoadingProducts && !purchase.canStartTrialWithDisclosedTerms {
+            if !purchase.accessState.isLifetime && purchase.accessState != .verifying {
+                if !purchase.isLoadingProducts && (purchase.lifetimeProduct == nil
+                    || (purchase.accessState == .locked && !purchase.canStartTrialWithDisclosedTerms)) {
                     Button {
                         Task { await purchase.loadProducts() }
                     } label: {
@@ -253,9 +256,6 @@ struct PurchaseOfferView: View {
                     .softCapsuleActionButton(controlSize: .regular, expandWidth: true)
                     .disabled(purchase.isLoading)
                 }
-            }
-
-            if !purchase.accessState.isLifetime && purchase.accessState != .verifying {
                 if purchase.accessState == .locked {
                     Button {
                         Task { await purchase.purchaseLifetime() }

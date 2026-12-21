@@ -263,6 +263,7 @@
 
 /* Errors */
 "Unsupported slide format: %@" = "不支持的切片格式：%@";
+"TIFF pixel data must use unsigned 8-bit or 16-bit samples." = "仅支持 8 位或 16 位无符号整数的 TIFF 像素数据。";
 "File not found: %@" = "未找到文件：%@";
 "Missing companion MRXS data folder '%@'. Keep the .mrxs file and its same-name folder in the same directory." = "缺少配套 MRXS 数据文件夹「%@」。请将 .mrxs 文件与其同名文件夹放在同一目录下。";
 "OpenLoupe needs permission to read the companion MRXS folder '%@'." = "OpenLoupe 需要访问权限才能读取配套 MRXS 文件夹「%@」。";

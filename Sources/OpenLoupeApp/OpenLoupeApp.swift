@@ -180,8 +180,11 @@ private struct SlideWindowRootView: View {
                 controller.showAccessEndedBanner = false
             }
             #if OPENLOUPE_APPSTORE
-            .sheet(isPresented: purchaseOfferPresentedBinding) {
+            .sheet(isPresented: purchaseOfferPresentedBinding, onDismiss: {
+                purchase.mainWindowOfferDidDismiss(for: controller.windowID)
+            }) {
                 PurchaseOfferView()
+                    .onAppear { purchase.mainWindowOfferDidAppear(for: controller.windowID) }
             }
             #endif
             .handlesExternalEvents(preferring: Set(["*"]), allowing: Set(["*"]))

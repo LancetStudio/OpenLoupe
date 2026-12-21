@@ -63,7 +63,8 @@ final class PurchaseAccessTests: XCTestCase {
         originalPlatform: String? = "macOS",
         revocationDate: Date? = nil,
         originalPurchaseDate: Date = Date(timeIntervalSince1970: 1_797_000_000),
-        signedDate: Date = Date(timeIntervalSince1970: 1_798_000_000)
+        signedDate: Date = Date(timeIntervalSince1970: 1_798_000_000),
+        owner: String? = nil
     ) -> AppTransactionObservation {
         AppTransactionObservation(
             bundleID: bundleID,
@@ -72,7 +73,8 @@ final class PurchaseAccessTests: XCTestCase {
             originalPurchaseDate: originalPurchaseDate,
             originalPlatform: originalPlatform,
             revocationDate: revocationDate,
-            signedDate: signedDate
+            signedDate: signedDate,
+            appTransactionID: owner
         )
     }
 
@@ -82,7 +84,8 @@ final class PurchaseAccessTests: XCTestCase {
         environment: String = "Production",
         originalPurchaseDate: Date,
         signedDate: Date? = nil,
-        isRevoked: Bool = false
+        isRevoked: Bool = false,
+        owner: String? = nil
     ) -> StoreTransactionObservation {
         StoreTransactionObservation(
             kind: .trial3Days,
@@ -92,7 +95,8 @@ final class PurchaseAccessTests: XCTestCase {
             purchaseDate: originalPurchaseDate,
             originalPurchaseDate: originalPurchaseDate,
             signedDate: signedDate ?? originalPurchaseDate,
-            isRevoked: isRevoked
+            isRevoked: isRevoked,
+            appTransactionID: owner
         )
     }
 
@@ -102,7 +106,8 @@ final class PurchaseAccessTests: XCTestCase {
         environment: String = "Production",
         purchaseDate: Date = Date(timeIntervalSince1970: 1_798_000_000),
         signedDate: Date? = nil,
-        isRevoked: Bool = false
+        isRevoked: Bool = false,
+        owner: String? = nil
     ) -> StoreTransactionObservation {
         StoreTransactionObservation(
             kind: .lifetime,
@@ -112,7 +117,8 @@ final class PurchaseAccessTests: XCTestCase {
             purchaseDate: purchaseDate,
             originalPurchaseDate: purchaseDate,
             signedDate: signedDate ?? purchaseDate,
-            isRevoked: isRevoked
+            isRevoked: isRevoked,
+            appTransactionID: owner
         )
     }
 
@@ -250,6 +256,38 @@ final class PurchaseAccessTests: XCTestCase {
         )
     }
 
+    func testStaleLegacyRefundCannotUndoNewerGrant() {
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        let grant = StoreEntitlementSnapshot(appTransaction: makeAppTx(signedDate: date))
+        let older = date.addingTimeInterval(-60)
+        let refund = StoreEntitlementSnapshot(appTransaction: makeAppTx(revocationDate: older, signedDate: older))
+        var record = InstallationPurchaseRecord()
+        record.merge(grant)
+        record.merge(refund)
+        XCTAssertTrue(record.hasActiveLegacyPaidGrant)
+        XCTAssertFalse(record.trialBlockedByRefund)
+
+        // At equal signing times a revocation must still win, in either order.
+        record.merge(StoreEntitlementSnapshot(appTransaction: makeAppTx(revocationDate: older, signedDate: date)))
+        record.merge(grant)
+        XCTAssertEqual(PurchaseAccessPolicy.state(record: record, isAccessResolved: true), .revoked)
+    }
+
+    func testTrialRevocationWinsAcrossStoreKitSourcesRegardlessOfOrder() throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let active = makeTrialTx(originalPurchaseDate: start)
+        let revoked = makeTrialTx(originalPurchaseDate: start, signedDate: start.addingTimeInterval(10), isRevoked: true)
+        for transactions in [[active, revoked], [revoked, active]] {
+            let snapshot = StoreEntitlementSnapshot(transactions: transactions).filtered(to: active.environment)
+            var record = InstallationPurchaseRecord()
+            record.merge(snapshot)
+            let state = PurchaseAccessPolicy.state(record: record, isAccessResolved: true, now: start.addingTimeInterval(30))
+            XCTAssertEqual(state, .trialExpired(endDate: nil))
+            let anchor = try XCTUnwrap(TrialAnchorRecord.anchors(from: record, environment: active.environment).first)
+            XCTAssertTrue(anchor.trialRevoked)
+        }
+    }
+
     // MARK: - 2. 72-Hour Trial Lifecycle, Clock Skew, Clamping & Clock Rollback Protection
 
     func testThreeDayTrialExact72HourBoundaryAndClockTampering() {
@@ -368,6 +406,27 @@ final class PurchaseAccessTests: XCTestCase {
         XCTAssertFalse(PurchaseAccessPolicy.state(record: empty, isAccessResolved: true).hasFullAccess)
     }
 
+    func testEmptyIAPQueriesMustWaitForVerifiedAppTransaction() {
+        var record = InstallationPurchaseRecord()
+        for snapshot in [StoreEntitlementSnapshot(), StoreEntitlementSnapshot(hasUnverifiedRelevantTransaction: true)] {
+            record.merge(snapshot)
+            let resolved = PurchaseAccessPolicy.canResolveAccess(record: record, appTransaction: snapshot.appTransaction, iapQueriesComplete: true)
+            XCTAssertEqual(PurchaseAccessPolicy.state(record: record, isAccessResolved: resolved), .verifying)
+        }
+        XCTAssertFalse(PurchaseAccessPolicy.canResolveAccess(record: record, appTransaction: makeAppTx(bundleID: "other"), iapQueriesComplete: true))
+        XCTAssertFalse(PurchaseAccessPolicy.canResolveAccess(record: record, appTransaction: makeAppTx(environment: "unknown"), iapQueriesComplete: true))
+        for app in [makeAppTx(originalAppVersion: "1.1.0"), makeAppTx(environment: "Sandbox")] {
+            let partial = PurchaseAccessPolicy.canResolveAccess(record: record, appTransaction: app, iapQueriesComplete: false)
+            XCTAssertEqual(PurchaseAccessPolicy.state(record: record, isAccessResolved: partial), .verifying)
+            let resolved = PurchaseAccessPolicy.canResolveAccess(record: record, appTransaction: app, iapQueriesComplete: true)
+            XCTAssertEqual(PurchaseAccessPolicy.state(record: record, isAccessResolved: resolved), .locked)
+        }
+        record.merge(StoreEntitlementSnapshot(appTransaction: makeAppTx()))
+        let offline = PurchaseAccessPolicy.canResolveAccess(record: record, appTransaction: nil, iapQueriesComplete: false)
+        XCTAssertTrue(offline)
+        XCTAssertEqual(PurchaseAccessPolicy.state(record: record, isAccessResolved: offline), .lifetime(source: .legacyPaidApp))
+    }
+
     // MARK: - 4. Cross-Environment Snapshot Filtering & Order-Bound Trial Anchors
 
     func testCrossEnvironmentSnapshotFilteringRejectsSandboxIAPInProductionSession() {
@@ -434,6 +493,107 @@ final class PurchaseAccessTests: XCTestCase {
             PurchaseAccessPolicy.state(record: acct1Reinstall, isAccessResolved: true, now: t0.addingTimeInterval(600)),
             .trialExpired(endDate: t0.addingTimeInterval(OpenLoupeStoreConstants.trialDuration))
         )
+    }
+
+    func testDistinctTrialOrdersOnOneInstallationKeepSeparateClocks() throws {
+        let memory = InMemoryStorage()
+        let anchors = TrialAnchorStore(storage: memory.secureStorage)
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let next = start.addingTimeInterval(10 * 86_400)
+        let trialA = makeTrialTx(id: "a", originalID: "A", environment: "Sandbox", originalPurchaseDate: start)
+        let trialB = makeTrialTx(id: "b", originalID: "B", environment: "Sandbox", originalPurchaseDate: next)
+        var record = InstallationPurchaseRecord()
+        record.merge(StoreEntitlementSnapshot(transactions: [trialA]))
+        record.observeClock(now: next)
+        let stale = record
+        for anchor in TrialAnchorRecord.anchors(from: record, environment: "Sandbox") { try anchors.save(anchor) }
+
+        record.merge(StoreEntitlementSnapshot(transactions: [trialB]))
+        record.merge(stale)
+        record.observeClock(now: next.addingTimeInterval(60))
+        let active = PurchaseAccessState.trial(startDate: next, endDate: next.addingTimeInterval(OpenLoupeStoreConstants.trialDuration))
+        XCTAssertEqual(PurchaseAccessPolicy.state(record: record, isAccessResolved: true, now: next.addingTimeInterval(60)), active)
+        for anchor in TrialAnchorRecord.anchors(from: record, environment: "Sandbox") { try anchors.save(anchor) }
+
+        for trial in [trialA, trialB] {
+            var reopened = InstallationPurchaseRecord()
+            reopened.merge(StoreEntitlementSnapshot(transactions: [trial]))
+            let anchor = try XCTUnwrap(anchors.load(scope: "Sandbox", trialOriginalID: trial.originalTransactionID))
+            reopened.mergeTrialAnchor(anchor)
+            XCTAssertEqual(anchor.trialStartDate, trial.originalPurchaseDate)
+            let state = PurchaseAccessPolicy.state(record: reopened, isAccessResolved: true, now: trial.originalPurchaseDate.addingTimeInterval(60))
+            XCTAssertEqual(state.hasFullAccess(at: trial.originalPurchaseDate.addingTimeInterval(60)), trial == trialB)
+        }
+    }
+
+    func testNewOrderForSameVerifiedAccountDoesNotRestartTrial() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let later = start.addingTimeInterval(4 * 86_400)
+        let first = makeTrialTx(originalID: "first", originalPurchaseDate: start, owner: "A")
+        let second = makeTrialTx(originalID: "second", originalPurchaseDate: later, owner: "A")
+        var old = InstallationPurchaseRecord()
+        old.merge(StoreEntitlementSnapshot(transactions: [first]))
+        old.observeClock(now: later)
+        var live = old
+        live.merge(StoreEntitlementSnapshot(transactions: [second]))
+        var restored = InstallationPurchaseRecord()
+        restored.merge(StoreEntitlementSnapshot(transactions: [second]))
+        restored.merge(old)
+        for record in [live, restored] {
+            XCTAssertEqual(record.allTrialOriginalIDs, ["second"])
+            XCTAssertEqual(PurchaseAccessPolicy.state(record: record, isAccessResolved: true, now: later),
+                           .trialExpired(endDate: start.addingTimeInterval(OpenLoupeStoreConstants.trialDuration)))
+        }
+    }
+
+    func testVerifiedAccountSwitchRetainsOnlyTheMatchingRefund() throws {
+        let memory = InMemoryStorage()
+        let store = try InstallationPurchaseStore(directory: tempDir, scope: "Production", storage: memory.secureStorage)
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let trialA = makeTrialTx(originalID: "trialA", originalPurchaseDate: start, owner: "A")
+        let refund = makeLifetimeTx(isRevoked: true, owner: "A")
+        let trialB = makeTrialTx(originalID: "trialB", originalPurchaseDate: start, owner: "B")
+        var record = InstallationPurchaseRecord()
+        record.merge(StoreEntitlementSnapshot(transactions: [trialA, refund]))
+        try store.save(record)
+        record.merge(StoreEntitlementSnapshot(transactions: [trialB]))
+        record.merge(try store.load(appTransactionID: record.appTransactionID))
+        XCTAssertTrue(PurchaseAccessPolicy.state(record: record, isAccessResolved: true, now: start).hasFullAccess(at: start))
+        let anchorB = try XCTUnwrap(TrialAnchorRecord.anchors(from: record, environment: "Production").first)
+        XCTAssertEqual(anchorB.trialOriginalTransactionID, "trialB")
+        XCTAssertFalse(anchorB.blockedByRefund)
+        try store.save(record)
+        XCTAssertEqual(try store.load().appTransactionID, "B")
+
+        // A stale grant for A cannot erase its previous refund after switching back.
+        record.merge(StoreEntitlementSnapshot(transactions: [trialA, makeLifetimeTx(owner: "A")]))
+        record.merge(try store.load(appTransactionID: record.appTransactionID))
+        XCTAssertEqual(PurchaseAccessPolicy.state(record: record, isAccessResolved: true, now: start), .revoked)
+        try store.save(record)
+        XCTAssertEqual(try store.load(appTransactionID: "B").primaryTrialOriginalID, "trialB")
+        XCTAssertNil(try store.load(appTransactionID: "C").primaryTrialOriginalID)
+        memory.failReadsWithStatus = errSecInteractionNotAllowed
+        XCTAssertThrowsError(try store.save(record))
+    }
+
+    func testConflictingPurchaseResultsAndEmptyReceiptDoNotReplaceVerifiedAccess() {
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        var verified = InstallationPurchaseRecord()
+        verified.merge(StoreEntitlementSnapshot(transactions: [makeLifetimeTx(owner: "A")]))
+        let trial = makeTrialTx(originalPurchaseDate: date, owner: "B")
+        for mixed in [
+            StoreEntitlementSnapshot(transactions: [trial, makeLifetimeTx(owner: "A")]),
+            StoreEntitlementSnapshot(transactions: [trial], appTransaction: makeAppTx(owner: "A")),
+            StoreEntitlementSnapshot(transactions: [trial, makeTrialTx(originalID: "another", originalPurchaseDate: date)])
+        ] {
+            XCTAssertTrue(mixed.hasConflictingOrders)
+            var record = verified
+            record.merge(mixed)
+            XCTAssertEqual(record, verified)
+        }
+        var offline = verified
+        offline.merge(StoreEntitlementSnapshot(appTransaction: makeAppTx(originalAppVersion: "1.1.0", owner: "B")))
+        XCTAssertEqual(offline, verified)
     }
 
     func testTrialAnchorPreservesPostRefundBlockAcrossMarkerLoss() throws {

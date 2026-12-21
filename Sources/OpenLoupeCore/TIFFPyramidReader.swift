@@ -168,6 +168,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         let width: Int
         let height: Int
         let bitsPerSample: Int
+        let hasUniformUnsignedSamples: Bool
         let samplesPerPixel: Int
         let compression: UInt16
         let photometric: UInt16
@@ -207,6 +208,10 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             tileWidth > 0 && tileHeight > 0 && !tileOffsets.isEmpty
         }
 
+        var usesByteStreamCodec: Bool {
+            [1, 5, 8, 32946, 32773].contains(compression)
+        }
+
         var virtualTileWidth: Int {
             if isTiled { return tileWidth }
             return min(width, 512)
@@ -233,6 +238,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
     private struct OMEXMLInfo: Sendable {
         struct Channel: Sendable {
             let name: String
+            let samplesPerPixel: Int
             let color: SIMD3<Float>?
             let excitationNm: Double?
             let emissionNm: Double?
@@ -345,7 +351,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
 
         // Detect specific slide format (OME-TIFF, Aperio SVS, Hamamatsu NDPI, or generic TIFF)
         let firstDesc = topIFDs[0].imageDescription ?? ""
-        let omeInfo = Self.parseOMEXML(from: firstDesc, topIFDCount: topIFDs.count)
+        let omeInfo = try Self.parseOMEXML(from: firstDesc, topIFDCount: topIFDs.count, filename: url.lastPathComponent)
         let isNDPI = (ext == "ndpi") || topIFDs.contains { $0.hamamatsuSourceLens != nil || $0.ndpiFormatFlag }
         let isSVS = !isNDPI && omeInfo == nil && ((ext == "svs") || firstDesc.localizedCaseInsensitiveContains("Aperio"))
 
@@ -430,6 +436,12 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
 
             if isFluo && isMultiChannelSeparateIFDs {
                 let channelCount = ome.hasExplicitTiffData ? ome.sizeC : min(ome.sizeC, baseIFDs.count)
+                if ome.hasExplicitTiffData {
+                    guard ome.explicitChannelIFDs.count == channelCount,
+                          Set(ome.explicitChannelIFDs.values).count == channelCount else {
+                        throw SlideError.corruptMetadata("OME-TIFF requires a distinct Z=0, T=0 image plane for each separate channel.")
+                    }
+                }
                 let rawStride = ome.channelStride
                 let effectiveStride = (baseIFDs.count >= (channelCount - 1) * rawStride + 1) ? rawStride : 1
 
@@ -658,6 +670,15 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         let baseW = baseIFD.width
         for (idx, map) in levelMaps.enumerated() {
             guard let refIFD = map[0] ?? map.values.first else { continue }
+            // Only the byte-stream path unpacks samples directly. Container codecs
+            // decode their own bit depths. Unrelated label/preview IFDs are not slide planes.
+            for ifd in map.values where ifd.usesByteStreamCodec {
+                guard ifd.hasUniformUnsignedSamples, ifd.bitsPerSample == 8 || ifd.bitsPerSample == 16 else {
+                    throw SlideError.unsupportedFormat(OpenLoupeLocalization.string(
+                        "TIFF pixel data must use unsigned 8-bit or 16-bit samples."
+                    ))
+                }
+            }
             let ds = max(1.0, Double(baseW) / Double(max(1, refIFD.width)))
             levels.append(PyramidLevel(
                 index: idx,
@@ -1128,7 +1149,10 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             let isJPEG = (ifd.compression == 6 || ifd.compression == 7)
             let bytesPerSample = max(1, (ifd.bitsPerSample + 7) / 8)
             let estBytes = Int64(ifd.width) * Int64(stripH) * Int64(max(4, spp * bytesPerSample))
-            let isGiantStrip = ifd.width > 16384 || stripH > 16384 || estBytes > 96 * 1024 * 1024
+            // Long, shallow scanlines can fit comfortably in memory. Only image
+            // decoders need a dimension limit in addition to the byte budget.
+            let isGiantStrip = estBytes > 96 * 1024 * 1024 ||
+                (!ifd.usesByteStreamCodec && (ifd.width > 16384 || stripH > 16384))
             let hasExplicitNDPIStarts = (stripIdx == 0 && ifd.mcuStarts.count > 1)
 
             if isJPEG && ifd.planarConfiguration == 1 && (isGiantStrip || hasExplicitNDPIStarts) {
@@ -2017,6 +2041,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         var width = 0
         var height = 0
         var bitsPerSample = 8
+        var hasUniformUnsignedSamples = true
         var samplesPerPixel = 1
         var compression: UInt16 = 1
         var photometric: UInt16 = 2
@@ -2138,7 +2163,11 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             case 257:
                 if let v = try readUIntArray().first { height = try checkedDimension(v, label: "ImageLength", maxValue: 10_000_000) }
             case 258:
-                if let v = try readUIntArray().first { bitsPerSample = try checkedDimension(v, label: "BitsPerSample", maxValue: 64) }
+                let depths = try readUIntArray()
+                if let v = depths.first {
+                    bitsPerSample = try checkedDimension(v, label: "BitsPerSample", maxValue: 64)
+                    if !depths.allSatisfy({ $0 == v }) { hasUniformUnsignedSamples = false }
+                }
             case 259:
                 if let v = try readUIntArray().first { compression = UInt16(clamping: v) }
             case 262:
@@ -2186,6 +2215,8 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 tileByteCounts = try readUIntArray()
             case 330:
                 subIFDOffsets = try readUIntArray()
+            case 339: // SampleFormat defaults to unsigned integers when absent.
+                if try readUIntArray().contains(where: { $0 != 1 }) { hasUniformUnsignedSamples = false }
             case 347:
                 if totalBytes <= 1024 * 1024 {
                     jpegTables = try loadRawValueData()
@@ -2245,6 +2276,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             width: width,
             height: height,
             bitsPerSample: bitsPerSample,
+            hasUniformUnsignedSamples: hasUniformUnsignedSamples,
             samplesPerPixel: samplesPerPixel,
             compression: compression,
             photometric: photometric,
@@ -2317,16 +2349,16 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             guard let eq = trimmed.firstIndex(of: "=") else { continue }
             let key = trimmed[..<eq].trimmingCharacters(in: .whitespaces).lowercased()
             let val = trimmed[trimmed.index(after: eq)...].trimmingCharacters(in: .whitespaces)
-            if key == "mpp", let v = Double(val), v > 0 {
+            if key == "mpp", let v = Double(val), v.isFinite, v > 0 {
                 mpp = v
-            } else if key == "appmag", let v = Double(val), v > 0 {
+            } else if key == "appmag", let v = Double(val), v.isFinite, v > 0 {
                 appMag = v
             }
         }
         return (mpp, appMag)
     }
 
-    private static func parseOMEXML(from desc: String, topIFDCount: Int) -> OMEXMLInfo? {
+    private static func parseOMEXML(from desc: String, topIFDCount: Int, filename: String) throws -> OMEXMLInfo? {
         guard desc.contains("<OME") || desc.contains(":OME") else { return nil }
         guard let data = desc.data(using: .utf8) else { return nil }
 
@@ -2340,6 +2372,17 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         }
 
         final class Delegate: NSObject, XMLParserDelegate {
+            let ifdCount: Int
+            let filename: String
+            var rootUUID: String?
+            var referencedUUID: String?
+            var referencedFilename: String?
+
+            init(ifdCount: Int, filename: String) {
+                self.ifdCount = ifdCount
+                self.filename = filename
+            }
+
             var sizeX = 0
             var sizeY = 0
             var sizeC = 1
@@ -2366,7 +2409,9 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 attributes attributeDict: [String: String]
             ) {
                 let local = elementName.components(separatedBy: ":").last ?? elementName
-                if local == "Image" {
+                if local == "OME" {
+                    rootUUID = attributeDict["UUID"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+                } else if local == "Image" {
                     imageCount += 1
                     if !finishedFirstImage {
                         inFirstImage = true
@@ -2374,18 +2419,14 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 } else if local == "Pixels" && (inFirstImage || !finishedFirstImage) {
                     sizeX = Int(attributeDict["SizeX"] ?? "") ?? sizeX
                     sizeY = Int(attributeDict["SizeY"] ?? "") ?? sizeY
-                    sizeC = Int(attributeDict["SizeC"] ?? "") ?? sizeC
-                    sizeZ = Int(attributeDict["SizeZ"] ?? "") ?? sizeZ
-                    sizeT = Int(attributeDict["SizeT"] ?? "") ?? sizeT
+                    sizeC = Int(attributeDict["SizeC"] ?? "1") ?? 0
+                    sizeZ = Int(attributeDict["SizeZ"] ?? "1") ?? 0
+                    sizeT = Int(attributeDict["SizeT"] ?? "1") ?? 0
                     if let dimOrder = attributeDict["DimensionOrder"], !dimOrder.isEmpty {
                         dimensionOrder = dimOrder
                     }
-                    if let px = Double(attributeDict["PhysicalSizeX"] ?? "") {
-                        physX = convertUnitToMicrons(px, unit: attributeDict["PhysicalSizeXUnit"])
-                    }
-                    if let py = Double(attributeDict["PhysicalSizeY"] ?? "") {
-                        physY = convertUnitToMicrons(py, unit: attributeDict["PhysicalSizeYUnit"])
-                    }
+                    physX = lengthInMicrons("PhysicalSizeX", attributes: attributeDict)
+                    physY = lengthInMicrons("PhysicalSizeY", attributes: attributeDict)
                 } else if local == "TiffData" {
                     let rawIFDStr = attributeDict["IFD"]
                     let hasExplicitIFD = (rawIFDStr != nil)
@@ -2430,25 +2471,19 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                             firstT: parsedFirstT,
                             planeCount: parsedPlaneCount
                         ))
-                    } else if hasExplicitIFD {
+                    } else if hasExplicitIFD && parsedIFD < ifdCount {
                         let count = parsedPlaneCount ?? 1
-                        if count > 0 {
-                            for offset in 0..<min(count, 4096) {
-                                otherImageIFDs.insert(parsedIFD + offset)
-                            }
+                        for offset in 0..<min(count, ifdCount - parsedIFD) {
+                            otherImageIFDs.insert(parsedIFD + offset)
                         }
                     }
                 } else if local == "UUID" && inFirstImageTiffData {
-                    // External TIFF file reference inside Image 0's TiffData (FileName attribute pointing to another file)
-                    if let fileName = attributeDict["FileName"], !fileName.isEmpty {
-                        hasExternalUUID = true
-                    }
+                    referencedUUID = ""
+                    referencedFilename = attributeDict["FileName"]
                 } else if local == "Channel" && (inFirstImage || !finishedFirstImage) {
                     let name = attributeDict["Name"] ?? ""
-                    let rawEx = Double(attributeDict["ExcitationWavelength"] ?? "")
-                    let rawEm = Double(attributeDict["EmissionWavelength"] ?? "")
-                    let ex = rawEx.flatMap { ($0.isFinite && $0 > 0 && $0 <= 100_000) ? $0 : nil }
-                    let em = rawEm.flatMap { ($0.isFinite && $0 > 0 && $0 <= 100_000) ? $0 : nil }
+                    let ex = wavelengthInNanometers("ExcitationWavelength", attributes: attributeDict)
+                    let em = wavelengthInNanometers("EmissionWavelength", attributes: attributeDict)
                     var color: SIMD3<Float>? = nil
                     if let colorStr = attributeDict["Color"], let signed = Int64(colorStr) {
                         let u = UInt32(truncatingIfNeeded: signed)
@@ -2459,13 +2494,31 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                             color = SIMD3<Float>(r, g, b)
                         }
                     }
-                    channels.append(OMEXMLInfo.Channel(name: name, color: color, excitationNm: ex, emissionNm: em))
+                    let samples = Int(attributeDict["SamplesPerPixel"] ?? "1") ?? 1
+                    channels.append(OMEXMLInfo.Channel(name: name, samplesPerPixel: samples, color: color, excitationNm: ex, emissionNm: em))
                 }
+            }
+
+            func parser(_ parser: XMLParser, foundCharacters string: String) {
+                referencedUUID?.append(string)
+            }
+
+            func parser(_ parser: XMLParser, foundCDATA data: Data) {
+                referencedUUID?.append(String(decoding: data, as: UTF8.self))
             }
 
             func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
                 let local = elementName.components(separatedBy: ":").last ?? elementName
-                if local == "TiffData" {
+                if local == "UUID", let reference = referencedUUID?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                    // A self-reference remains local after a rename. Never follow an XML path.
+                    if let rootUUID, !rootUUID.isEmpty, !reference.isEmpty {
+                        if rootUUID.caseInsensitiveCompare(reference) != .orderedSame { hasExternalUUID = true }
+                    } else if referencedFilename != filename {
+                        hasExternalUUID = true
+                    }
+                    referencedUUID = nil
+                    referencedFilename = nil
+                } else if local == "TiffData" {
                     inFirstImageTiffData = false
                 } else if local == "Image" && inFirstImage {
                     inFirstImage = false
@@ -2473,41 +2526,64 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 }
             }
 
-            private func convertUnitToMicrons(_ value: Double, unit: String?) -> Double {
-                switch (unit ?? "µm").lowercased() {
-                case "nm": return value / 1000.0
-                case "mm": return value * 1000.0
-                case "cm": return value * 10_000.0
-                case "m": return value * 1_000_000.0
-                default: return value // µm / um
+            private func lengthInMicrons(_ key: String, attributes: [String: String], defaultUnit: String = "µm") -> Double? {
+                guard let raw = attributes[key], let value = Double(raw), value.isFinite, value > 0 else { return nil }
+                let unit = attributes[key + "Unit"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? defaultUnit
+                let factor: Double
+                switch unit {
+                case "fm": factor = 1e-9
+                case "pm": factor = 1e-6
+                case "Å": factor = 1e-4
+                case "nm": factor = 1e-3
+                case "µm", "μm", "um": factor = 1
+                case "mm": factor = 1e3
+                case "cm": factor = 1e4
+                case "dm": factor = 1e5
+                case "m": factor = 1e6
+                case "in": factor = 25_400
+                default: return nil // A pixel or reference-frame unit has no physical calibration.
                 }
+                let microns = value * factor
+                return microns.isFinite && microns > 0 ? microns : nil
+            }
+
+            private func wavelengthInNanometers(_ key: String, attributes: [String: String]) -> Double? {
+                guard let microns = lengthInMicrons(key, attributes: attributes, defaultUnit: "nm") else { return nil }
+                let nm = microns * 1000
+                return nm <= 100_000 ? nm : nil
             }
         }
 
-        let delegate = Delegate()
+        let delegate = Delegate(ifdCount: topIFDCount, filename: filename)
         let parser = XMLParser(data: data)
         parser.delegate = delegate
         guard parser.parse(), delegate.sizeX > 0, delegate.sizeY > 0 else { return nil }
 
-        let safeSizeC = max(1, delegate.sizeC)
-        let safeSizeZ = max(1, delegate.sizeZ)
-        let safeSizeT = max(1, delegate.sizeT)
+        let safeSizeC = delegate.sizeC
+        let safeSizeZ = delegate.sizeZ
+        let safeSizeT = delegate.sizeT
+        guard safeSizeC > 0, safeSizeZ > 0, safeSizeT > 0 else {
+            throw SlideError.corruptMetadata("Invalid OME-TIFF plane dimensions.")
+        }
         let safeTopIFDCount = max(0, topIFDCount)
 
         // Expand OME-TIFF TiffData blocks strictly according to DimensionOrder and OME-TIFF specification:
         // - If PlaneCount is omitted: default is 1 when IFD attribute is present, otherwise topIFDCount.
         // - Traverse slow axes in DimensionOrder (handling cross-axis carry such as FirstZ=1, PlaneCount=2).
         // - Reject out-of-range IFDs or conflicting channel assignments rather than silently swapping channels.
-        let orderSuffix = delegate.dimensionOrder.uppercased().hasPrefix("XY")
-            ? Array(delegate.dimensionOrder.uppercased().dropFirst(2))
-            : ["C", "Z", "T"]
-        let axes: [Character] = (orderSuffix.count == 3 && Set(orderSuffix) == Set(["C", "Z", "T"]))
-            ? orderSuffix
-            : ["C", "Z", "T"]
+        let order = delegate.dimensionOrder.uppercased()
+        let axes = Array(order.dropFirst(2))
+        guard order.hasPrefix("XY"), axes.count == 3, Set(axes) == Set(["C", "Z", "T"]) else {
+            throw SlideError.corruptMetadata("Invalid OME-TIFF DimensionOrder.")
+        }
 
+        // A single packed RGB channel contributes three samples to SizeC, but
+        // advances only one IFD per focal plane/time point.
+        let packed = delegate.channels.count == 1 && delegate.channels[0].samplesPerPixel == safeSizeC
+        let channelPlanes = packed ? 1 : safeSizeC
         func dimSize(_ axis: Character) -> Int {
             switch axis {
-            case "C": return safeSizeC
+            case "C": return channelPlanes
             case "Z": return safeSizeZ
             case "T": return safeSizeT
             default: return 1
@@ -2519,7 +2595,11 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         let d2 = dimSize(axes[2])
         let (p01, ov1) = d0.multipliedReportingOverflow(by: d1)
         let (totalLogicalPlanes, ov2) = p01.multipliedReportingOverflow(by: d2)
-        let logicalSpaceCap = (ov1 || ov2 || totalLogicalPlanes <= 0) ? safeTopIFDCount : totalLogicalPlanes
+        // A representable plane count bounds every in-range linear index and channel stride.
+        guard !ov1, !ov2, totalLogicalPlanes > 0 else {
+            throw SlideError.corruptMetadata("OME-TIFF plane dimensions are too large.")
+        }
+        let logicalSpaceCap = totalLogicalPlanes
 
         var explicitChannelIFDs: [Int: Int] = [:]
         var explicitAllFirstImageIFDs: Set<Int> = []
@@ -2527,7 +2607,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
 
         if !delegate.rawFirstImageTiffData.isEmpty && !hasInvalidExplicit {
             for entry in delegate.rawFirstImageTiffData {
-                if entry.firstC >= safeSizeC || entry.firstZ >= safeSizeZ || entry.firstT >= safeSizeT {
+                if entry.firstC >= channelPlanes || entry.firstZ >= safeSizeZ || entry.firstT >= safeSizeT {
                     hasInvalidExplicit = true
                     break
                 }
@@ -2562,7 +2642,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                     hasInvalidExplicit = true
                     break
                 }
-                if !isUnboundedDefault && (entry.ifd + rawCount > safeTopIFDCount) {
+                if !isUnboundedDefault && rawCount > maxAvailableIFDs {
                     hasInvalidExplicit = true
                     break
                 }
@@ -2605,7 +2685,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             sizeC: safeSizeC,
             sizeZ: safeSizeZ,
             sizeT: safeSizeT,
-            dimensionOrder: delegate.dimensionOrder,
+            dimensionOrder: order,
             hasExplicitTiffData: !delegate.rawFirstImageTiffData.isEmpty,
             hasExternalUUID: delegate.hasExternalUUID,
             hasInvalidExplicitTiffData: hasInvalidExplicit,

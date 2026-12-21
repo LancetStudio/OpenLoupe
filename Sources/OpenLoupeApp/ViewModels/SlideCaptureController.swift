@@ -1764,7 +1764,7 @@ public final class SlideCaptureController {
             height: dstH,
             bitsPerComponent: 8,
             bytesPerRow: dstW * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
+            space: SlideCompositor.outputColorSpace,
             bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
         ) else { return nil }
         ctx.interpolationQuality = .medium

@@ -144,6 +144,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         super.init(frame: frameRect, device: device)
 
         self.colorPixelFormat = .bgra8Unorm
+        self.colorspace = SlideCompositor.outputColorSpace
         self.framebufferOnly = true
         self.isPaused = true
         self.enableSetNeedsDisplay = true
@@ -1143,7 +1144,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         guard w > 0, h > 0 else { return nil }
         let bytesPerRow = w * 4
         var rgba = Data(count: bytesPerRow * h)
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let colorSpace = SlideCompositor.outputColorSpace
         let drew: Bool = rgba.withUnsafeMutableBytes { rawBuf in
             guard let base = rawBuf.baseAddress,
                   let ctx = CGContext(

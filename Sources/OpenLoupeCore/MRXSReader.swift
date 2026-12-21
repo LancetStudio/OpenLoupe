@@ -548,31 +548,37 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                     baseStep: baseStep
                 ) {
                     cameraPositions = decodedPos
-                    if decodedPos.count == ceilCamCols * ceilCamRows && ceilCamCols != floorCamCols {
+                    // The last camera row may be partial even when every column is complete.
+                    if decodedPos.count == ceilCamCols * ceilCamRows {
                         camCols = ceilCamCols
                         camRows = ceilCamRows
                     }
                 }
             }
 
+            // An implicit grid may be very sparse. Compute its coordinates only
+            // for indexed tiles instead of allocating one entry per camera.
+            var advanceX: Int64 = 0
+            var advanceY: Int64 = 0
             if cameraPositions.isEmpty {
                 camCols = ceilCamCols
                 camRows = ceilCamRows
-                let advance0X = Int64((Double(baseZoom.tileWidth * div) - ini.overlapX * Double(baseStep)).rounded())
-                let advance0Y = Int64((Double(baseZoom.tileHeight * div) - ini.overlapY * Double(baseStep)).rounded())
-                cameraPositions.reserveCapacity(camCols * camRows)
-                for yp in 0..<camRows {
-                    for xp in 0..<camCols {
-                        cameraPositions.append(CameraPosition(
-                            flag: 1,
-                            pos0X: Int64(xp) * advance0X,
-                            pos0Y: Int64(yp) * advance0Y
-                        ))
-                    }
+                guard let dx = Int32(exactly: (Double(baseZoom.tileWidth * div) - ini.overlapX * Double(baseStep)).rounded()),
+                      let dy = Int32(exactly: (Double(baseZoom.tileHeight * div) - ini.overlapY * Double(baseStep)).rounded()) else {
+                    throw SlideError.corruptMetadata("Invalid OVERLAP_X/Y")
                 }
+                advanceX = Int64(dx)
+                advanceY = Int64(dy)
             }
 
-            let hasExplicitFlags = cameraPositions.contains { $0.flag != 0 }
+            func position(x: Int, y: Int) -> CameraPosition? {
+                if cameraPositions.isEmpty {
+                    return CameraPosition(flag: 1, pos0X: Int64(x) * advanceX, pos0Y: Int64(y) * advanceY)
+                }
+                let index = y * camCols + x
+                return cameraPositions.indices.contains(index) ? cameraPositions[index] : nil
+            }
+            let hasExplicitFlags = cameraPositions.isEmpty || cameraPositions.contains { $0.flag != 0 }
             let l0PositionsPerImage = max(1, baseStep / div)
             let subSpan0W = Int64(baseZoom.tileWidth * min(baseStep, div))
             let subSpan0H = Int64(baseZoom.tileHeight * min(baseStep, div))
@@ -597,8 +603,7 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                         let xp = xx / div
                         guard xp >= 0, xp < camCols else { continue }
                         let cp = yp * camCols + xp
-                        guard cp >= 0, cp < cameraPositions.count else { continue }
-                        let cam = cameraPositions[cp]
+                        guard let cam = position(x: xp, y: yp) else { continue }
                         if hasExplicitFlags {
                             guard cam.flag != 0 else { continue }
                         } else if cam.pos0X == 0 && cam.pos0Y == 0 && (xp != 0 || yp != 0) {
@@ -690,9 +695,7 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                                 let xp = xx / div
                                 guard xp >= 0, xp < camCols else { continue }
                                 let cp = yp * camCols + xp
-                                guard cp >= 0, cp < cameraPositions.count, activeCameras.contains(cp) else { continue }
-
-                                let cam = cameraPositions[cp]
+                                guard activeCameras.contains(cp), let cam = position(x: xp, y: yp) else { continue }
                                 let pos0X = cam.pos0X + Int64(baseZoom.tileWidth) * Int64(xx - xp * div)
                                 let pos0Y = cam.pos0Y + Int64(baseZoom.tileHeight) * Int64(yy - yp * div)
                                 let dstX = Double(pos0X - origin0X) / Double(concat)
@@ -1072,8 +1075,10 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         guard let slideID = general["SLIDE_ID"], !slideID.isEmpty else {
             throw SlideError.corruptMetadata("Missing GENERAL.SLIDE_ID")
         }
+        // Index.dat stores the flattened image index as a signed 32-bit integer.
         guard let tileCountX = Int(general["IMAGENUMBER_X"] ?? ""), tileCountX > 0,
-              let tileCountY = Int(general["IMAGENUMBER_Y"] ?? ""), tileCountY > 0 else {
+              let tileCountY = Int(general["IMAGENUMBER_Y"] ?? ""), tileCountY > 0,
+              tileCountX <= (Int(Int32.max) + 1) / tileCountY else {
             throw SlideError.corruptMetadata("Missing or invalid GENERAL.IMAGENUMBER_X/Y")
         }
 
@@ -1175,8 +1180,12 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             let concat = Int(sec["IMAGE_CONCAT_FACTOR"] ?? "") ?? (lvl == 0 ? 0 : 1)
             let ovX = Double(sec["OVERLAP_X"] ?? "") ?? 0
             let ovY = Double(sec["OVERLAP_Y"] ?? "") ?? 0
-            let mppX = Double(sec["MICROMETER_PER_PIXEL_X"] ?? "")
-            let mppY = Double(sec["MICROMETER_PER_PIXEL_Y"] ?? "")
+            guard (1...32_768).contains(w), (1...32_768).contains(h),
+                  (0...28).contains(concat), ovX.isFinite, ovY.isFinite else {
+                throw SlideError.corruptMetadata("Invalid MRXS geometry in [\(secName)]")
+            }
+            let mppX = Double(sec["MICROMETER_PER_PIXEL_X"] ?? "").flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+            let mppY = Double(sec["MICROMETER_PER_PIXEL_Y"] ?? "").flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
             let fmt = sec["IMAGE_FORMAT"] ?? general["COMPRESSION"] ?? "JPEG"
             let fillBGR = Int(sec["IMAGE_FILL_COLOR_BGR"] ?? "") ?? (isFluoHint ? 0 : 0xFFFFFF)
             let fillRGB = SIMD3<Float>(
@@ -1186,9 +1195,9 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             )
             zoomLevels.append(MRXSZoomLevel(
                 index: lvl,
-                tileWidth: max(1, w),
-                tileHeight: max(1, h),
-                concatFactor: max(0, concat),
+                tileWidth: w,
+                tileHeight: h,
+                concatFactor: concat,
                 overlapX: ovX,
                 overlapY: ovY,
                 mppX: mppX,
@@ -1410,7 +1419,8 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             cumulativeBases[layer.index] = runningCount
             productStrides[layer.index] = runningProduct
             runningCount += layer.count
-            runningProduct *= max(1, layer.count)
+            // A stride beyond the pointer table cannot reference a record.
+            runningProduct = min(data.count / 4 + 1, runningProduct * max(1, layer.count))
         }
 
         let zoomBase = hierBases[ini.zoomHierIndex] ?? 0
@@ -1464,7 +1474,7 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                         candidates.append(slot)
                     }
                 }
-                if let k = exactValIdx {
+                if let k = exactValIdx, k <= data.count / 4 / filterStride {
                     addCandidate(zoomBase + k * filterStride)
                 }
                 addCandidate(zoomBase + groupIdx * filterStride)

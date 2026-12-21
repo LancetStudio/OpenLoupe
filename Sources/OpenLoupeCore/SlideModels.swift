@@ -410,7 +410,7 @@ public enum SlideMagnification {
         if let obj = objectiveMagnification, obj.isFinite, obj > 0 {
             return obj
         }
-        if let mpp = micronsPerPixelX, mpp.isFinite, mpp > 0, mpp <= 20.0 {
+        if let mpp = micronsPerPixelX, mpp.isFinite, mpp > 0, mpp <= 20.0, (10.0 / mpp).isFinite {
             return 10.0 / mpp
         }
         return 20.0
@@ -437,7 +437,7 @@ public enum SlideMagnification {
             return formatted
         }
         if abs(magnification - magnification.rounded()) < 0.05 {
-            return "\(Int(magnification.rounded()))"
+            return String(format: "%.0f", magnification.rounded())
         }
         return String(format: "%.1f", magnification)
     }

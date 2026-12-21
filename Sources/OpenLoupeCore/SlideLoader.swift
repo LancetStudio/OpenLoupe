@@ -1,3 +1,4 @@
+import Accelerate
 import CoreGraphics
 import CoreText
 import Foundation
@@ -83,6 +84,11 @@ public enum OpenLoupeLoader {
 /// High-resolution region compositor & overview renderer used for minimap thumbnails,
 /// auto-contrast histogram sampling, and calibrated PNG/TIFF snapshot exports.
 public enum SlideCompositor {
+    /// Canvas and saved images share the same interpretation of composited RGB values.
+    public static var outputColorSpace: CGColorSpace {
+        CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    }
+
     /// Renders an overview image (for the minimap navigator or quick preview) from the coarsest suitable pyramid level.
     public static func renderOverview(
         reader: any SlideReader,
@@ -880,7 +886,7 @@ public enum SlideCompositor {
                   bitsPerComponent: 8,
                   bitsPerPixel: 32,
                   bytesPerRow: outW * 4,
-                  space: CGColorSpaceCreateDeviceRGB(),
+                  space: outputColorSpace,
                   bitmapInfo: CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.noneSkipLast.rawValue),
                   provider: provider,
                   decode: nil,
@@ -943,11 +949,13 @@ public enum SlideCompositor {
     }
 
     /// Computes a physically exact human-readable scale bar length (nm / µm / mm)
-    /// guaranteed to stay within `[0.5 * targetPixels, 1.25 * targetPixels]` for any positive `micronsPerPixel`.
+    /// Returns a zero-width bar for missing or unrepresentable calibration.
     public static func niceScaleBar(micronsPerPixel: Double, targetPixels: Double = 140.0) -> (pixels: Double, label: String) {
-        let safeMPP = max(micronsPerPixel, 1e-9)
+        guard micronsPerPixel.isFinite, micronsPerPixel > 0,
+              targetPixels.isFinite, targetPixels > 0 else { return (0, "") }
         let safeTarget = max(targetPixels, 20.0)
-        let rawMicrons = safeMPP * safeTarget
+        let rawMicrons = micronsPerPixel * safeTarget
+        guard rawMicrons.isFinite, rawMicrons > 0 else { return (0, "") }
         let exp10 = floor(log10(rawMicrons))
         let base = pow(10.0, exp10)
         let multipliers: [Double] = [0.5, 1.0, 2.0, 2.5, 5.0, 10.0]
@@ -960,12 +968,14 @@ public enum SlideCompositor {
             }
         }
 
-        let pixels = best / safeMPP
+        let pixels = best / micronsPerPixel
+        guard pixels.isFinite, pixels > 0 else { return (0, "") }
         let label: String
         if best >= 1000.0 {
             let mm = best / 1000.0
             if abs(mm - mm.rounded()) < 1e-6 {
-                label = "\(Int(mm.rounded())) mm"
+                guard let rounded = Int(exactly: mm.rounded()) else { return (0, "") }
+                label = "\(rounded) mm"
             } else {
                 label = String(format: "%.1f mm", mm)
             }
@@ -982,13 +992,44 @@ public enum SlideCompositor {
             } else if nm >= 1.0 {
                 label = String(format: "%.1f nm", nm)
             } else {
-                label = String(format: "%.2f nm", nm)
+                label = String(format: "%.3g nm", nm)
             }
         }
         return (pixels, label)
     }
 
-    // MARK: - Private Pixel Blitters (Bilinear with Edge-Tile Clipping)
+    // MARK: - Private Pixel Blitters
+
+    /// Reduce only minified axes before bilinear sampling. Keep the original tile's
+    /// footprint so rounded dimensions cannot move shared edges or include TIFF padding.
+    private static func samplingBuffer(
+        _ bytes: Data, stride: Int, validW: Int, validH: Int, bytesPerPixel: Int,
+        scaleX: Double, scaleY: Double
+    ) -> (bytes: Data, stride: Int, width: Int, height: Int) {
+        let original = (bytes, stride, validW, validH)
+        guard scaleX >= 2 || scaleY >= 2 else { return original }
+        let w = scaleX >= 2 ? max(1, Int((Double(validW) / scaleX).rounded())) : validW
+        let h = scaleY >= 2 ? max(1, Int((Double(validH) / scaleY).rounded())) : validH
+        guard w < validW || h < validH else { return original }
+
+        var reduced = Data(count: w * h * bytesPerPixel)
+        let status = bytes.withUnsafeBytes { (input: UnsafeRawBufferPointer) in
+            reduced.withUnsafeMutableBytes { (output: UnsafeMutableRawBufferPointer) in
+                var src = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: input.baseAddress),
+                                        height: vImagePixelCount(validH), width: vImagePixelCount(validW),
+                                        rowBytes: stride * bytesPerPixel)
+                var dst = vImage_Buffer(data: output.baseAddress, height: vImagePixelCount(h),
+                                        width: vImagePixelCount(w), rowBytes: w * bytesPerPixel)
+                let flags = vImage_Flags(kvImageNoFlags)
+                switch bytesPerPixel {
+                case 1: return vImageScale_Planar8(&src, &dst, nil, flags)
+                case 2: return vImageScale_Planar16U(&src, &dst, nil, flags)
+                default: return vImageScale_ARGB8888(&src, &dst, nil, flags)
+                }
+            }
+        }
+        return status == kvImageNoError ? (reduced, w, w, h) : original
+    }
 
     private static func blitRGBATile(
         tileData: Data, tileW: Int, tileH: Int,
@@ -1005,28 +1046,32 @@ public enum SlideCompositor {
         guard validW > 0, validH > 0, tileW > 0, tileH > 0 else { return }
         guard tileData.count >= ((validH - 1) * tileW + validW) * 4 else { return }
 
-        tileData.withUnsafeBytes { sRaw in
+        let samples = samplingBuffer(tileData, stride: tileW, validW: validW, validH: validH,
+                                     bytesPerPixel: 4, scaleX: scaleX, scaleY: scaleY)
+        let ratioX = Double(samples.width) / Double(validW)
+        let ratioY = Double(samples.height) / Double(validH)
+        samples.bytes.withUnsafeBytes { sRaw in
             outRGBA.withUnsafeMutableBytes { dRaw in
                 guard let s = sRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
                       let d = dRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                let maxX = validW - 1
-                let maxY = validH - 1
+                let maxX = samples.width - 1
+                let maxY = samples.height - 1
                 for oy in oyStart...oyEnd {
                     let cy = (ly0 + (Double(oy) + 0.5) * scaleY) - tileOriginY
                     guard cy >= 0.0, cy < Double(validH) else { continue }
-                    let fy = cy - 0.5
+                    let fy = cy * ratioY - 0.5
                     let yFloor = floor(fy)
                     let y0 = max(0, min(maxY, Int(yFloor)))
                     let y1 = min(maxY, y0 + 1)
                     let ty = Float(max(0.0, min(1.0, fy - Double(y0))))
                     let ity = 1.0 - ty
-                    let row0 = y0 * tileW
-                    let row1 = y1 * tileW
+                    let row0 = y0 * samples.stride
+                    let row1 = y1 * samples.stride
 
                     for ox in oxStart...oxEnd {
                         let cx = (lx0 + (Double(ox) + 0.5) * scaleX) - tileOriginX
                         guard cx >= 0.0, cx < Double(validW) else { continue }
-                        let fx = cx - 0.5
+                        let fx = cx * ratioX - 0.5
                         let xFloor = floor(fx)
                         let x0 = max(0, min(maxX, Int(xFloor)))
                         let x1 = min(maxX, x0 + 1)
@@ -1080,29 +1125,34 @@ public enum SlideCompositor {
         let is16 = bitDepth > 8
         let minNeededBytes = ((validH - 1) * tileW + validW) * (is16 ? 2 : 1)
         guard planeData.count >= minNeededBytes else { return }
-        let maxX = validW - 1
-        let maxY = validH - 1
+        // Filter raw intensities before applying black/white levels and gamma.
+        let samples = samplingBuffer(planeData, stride: tileW, validW: validW, validH: validH,
+                                     bytesPerPixel: is16 ? 2 : 1, scaleX: scaleX, scaleY: scaleY)
+        let ratioX = Double(samples.width) / Double(validW)
+        let ratioY = Double(samples.height) / Double(validH)
+        let maxX = samples.width - 1
+        let maxY = samples.height - 1
 
-        planeData.withUnsafeBytes { sRaw in
+        samples.bytes.withUnsafeBytes { sRaw in
             if is16 {
                 guard let s16 = sRaw.baseAddress?.assumingMemoryBound(to: UInt16.self) else { return }
                 let scale16: Float = 1.0 / 65535.0
                 for oy in oyStart...oyEnd {
                     let cy = (ly0 + (Double(oy) + 0.5) * scaleY) - tileOriginY
                     guard cy >= 0.0, cy < Double(validH) else { continue }
-                    let fy = cy - 0.5
+                    let fy = cy * ratioY - 0.5
                     let y0 = max(0, min(maxY, Int(floor(fy))))
                     let y1 = min(maxY, y0 + 1)
                     let ty = Float(max(0.0, min(1.0, fy - Double(y0))))
                     let ity = 1.0 - ty
-                    let row0 = y0 * tileW
-                    let row1 = y1 * tileW
+                    let row0 = y0 * samples.stride
+                    let row1 = y1 * samples.stride
                     let dstRow = (oy - bandY0) * outW
 
                     for ox in oxStart...oxEnd {
                         let cx = (lx0 + (Double(ox) + 0.5) * scaleX) - tileOriginX
                         guard cx >= 0.0, cx < Double(validW) else { continue }
-                        let fx = cx - 0.5
+                        let fx = cx * ratioX - 0.5
                         let x0 = max(0, min(maxX, Int(floor(fx))))
                         let x1 = min(maxX, x0 + 1)
                         let tx = Float(max(0.0, min(1.0, fx - Double(x0))))
@@ -1129,19 +1179,19 @@ public enum SlideCompositor {
                 for oy in oyStart...oyEnd {
                     let cy = (ly0 + (Double(oy) + 0.5) * scaleY) - tileOriginY
                     guard cy >= 0.0, cy < Double(validH) else { continue }
-                    let fy = cy - 0.5
+                    let fy = cy * ratioY - 0.5
                     let y0 = max(0, min(maxY, Int(floor(fy))))
                     let y1 = min(maxY, y0 + 1)
                     let ty = Float(max(0.0, min(1.0, fy - Double(y0))))
                     let ity = 1.0 - ty
-                    let row0 = y0 * tileW
-                    let row1 = y1 * tileW
+                    let row0 = y0 * samples.stride
+                    let row1 = y1 * samples.stride
                     let dstRow = (oy - bandY0) * outW
 
                     for ox in oxStart...oxEnd {
                         let cx = (lx0 + (Double(ox) + 0.5) * scaleX) - tileOriginX
                         guard cx >= 0.0, cx < Double(validW) else { continue }
-                        let fx = cx - 0.5
+                        let fx = cx * ratioX - 0.5
                         let x0 = max(0, min(maxX, Int(floor(fx))))
                         let x1 = min(maxX, x0 + 1)
                         let tx = Float(max(0.0, min(1.0, fx - Double(x0))))
@@ -1169,7 +1219,7 @@ public enum SlideCompositor {
     private static func drawScaleBar(on image: CGImage, micronsPerPixel: Double, darkBackground: Bool) -> CGImage? {
         let w = image.width
         let h = image.height
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let colorSpace = outputColorSpace
         guard let ctx = CGContext(
             data: nil,
             width: w,
@@ -1190,6 +1240,7 @@ public enum SlideCompositor {
             targetBarPx = max(60.0, Double(w) * 0.14)
         }
         let bar = niceScaleBar(micronsPerPixel: micronsPerPixel, targetPixels: targetBarPx)
+        guard bar.pixels > 0 else { return nil }
         let fgGray: CGFloat = darkBackground ? 1.0 : 0.08
         let fgColor = CGColor(red: fgGray, green: fgGray, blue: fgGray, alpha: 1.0)
 

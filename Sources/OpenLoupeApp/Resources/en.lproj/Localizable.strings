@@ -263,6 +263,7 @@
 
 /* Errors */
 "Unsupported slide format: %@" = "Unsupported slide format: %@";
+"TIFF pixel data must use unsigned 8-bit or 16-bit samples." = "TIFF pixel data must use unsigned 8-bit or 16-bit samples.";
 "File not found: %@" = "File not found: %@";
 "Missing companion MRXS data folder '%@'. Keep the .mrxs file and its same-name folder in the same directory." = "Missing companion MRXS data folder '%@'. Keep the .mrxs file and its same-name folder in the same directory.";
 "OpenLoupe needs permission to read the companion MRXS folder '%@'." = "OpenLoupe needs permission to read the companion MRXS folder '%@'.";
