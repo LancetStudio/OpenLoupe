@@ -115,8 +115,11 @@ public final class SlideDocumentController {
     public var showMinimap = true
     public var showHUD = true
     public var showExportSheet = false
+    public var showAccessEndedBanner = false
+    public var isExportCommitting = false
     public var inspectorTab: InspectorTab = .channels
     public let capture = SlideCaptureController()
+    public let windowID = UUID()
 
     public var recentSlides: [RecentSlideEntry] {
         RecentSlidesStore.shared.entries
@@ -136,6 +139,8 @@ public final class SlideDocumentController {
     @ObservationIgnored public private(set) var activeOpenRequestID: UInt64 = 0
     @ObservationIgnored private var isFittedToWindow = false
     @ObservationIgnored private var isWindowClosing = false
+    @ObservationIgnored private var openIntentSerial: UInt64 = 0
+    @ObservationIgnored private var pendingAccessOpenTask: Task<Void, Never>?
     @ObservationIgnored private var openTask: Task<Void, Never>?
     @ObservationIgnored private var overviewTask: Task<Void, Never>?
     @ObservationIgnored private var associatedImagesTask: Task<Void, Never>?
@@ -284,12 +289,25 @@ public final class SlideDocumentController {
         return activeOpenRequestID
     }
 
+    public func allocateDropAttemptID() -> UInt64 {
+        openIntentSerial &+= 1
+        return openIntentSerial
+    }
+
+    public func openDroppedSlide(at url: URL, dropAttemptID: UInt64) {
+        guard !isWindowClosing, dropAttemptID == openIntentSerial else { return }
+        openSlide(at: url)
+    }
+
     /// Idempotent window-close cleanup canceling all cancellable background work while preserving
     /// any already-committed atomic Save As disk write.
     public func handleWindowWillClose() {
         guard !isWindowClosing else { return }
         isWindowClosing = true
+        openIntentSerial &+= 1
         activeOpenRequestID &+= 1
+        pendingAccessOpenTask?.cancel()
+        pendingAccessOpenTask = nil
         openTask?.cancel()
         openTask = nil
         overviewTask?.cancel()
@@ -302,11 +320,47 @@ public final class SlideDocumentController {
         undoManager?.removeAllActions(withTarget: self)
         isLoading = false
         showExportSheet = false
+        showAccessEndedBanner = false
         isGPUViewportBudgetConstrained = false
         capture.handleWindowWillClose()
         let oldCache = tileCache
         tileCache = TileCache(maxBytes: 64 * 1024 * 1024)
         Task { await oldCache.removeAll() }
+    }
+
+    public func handleAccessRevoked() {
+        pendingAccessOpenTask?.cancel()
+        pendingAccessOpenTask = nil
+        if isLoading {
+            activeOpenRequestID &+= 1
+            openTask?.cancel()
+            openTask = nil
+            isLoading = false
+        }
+        capture.handleAccessRevoked()
+        if !isExportCommitting {
+            showExportSheet = false
+        }
+        if metadata != nil {
+            showAccessEndedBanner = true
+        }
+    }
+
+    public func requestExportSheet() {
+        guard metadata != nil, !isLoading else { return }
+        #if OPENLOUPE_APPSTORE
+        guard PurchaseManager.shared.requireFullAccess(
+            in: .mainWindowOwner(windowID),
+            onUnlocked: { [weak self] in
+                guard let self, self.metadata != nil, !self.isLoading else { return }
+                self.showAccessEndedBanner = false
+                self.showExportSheet = true
+            }
+        ) else {
+            return
+        }
+        #endif
+        showExportSheet = true
     }
 
     private nonisolated static func runCancellableDetached<T: Sendable>(
@@ -326,6 +380,44 @@ public final class SlideDocumentController {
     // MARK: - Open & Sandbox Companion Folder Grant
 
     public func openPanelForFile() {
+        guard !isWindowClosing else { return }
+        openIntentSerial &+= 1
+        #if OPENLOUPE_APPSTORE
+        let intentID = openIntentSerial
+        let purchase = PurchaseManager.shared
+        if !purchase.isAccessResolved {
+            pendingAccessOpenTask?.cancel()
+            pendingAccessOpenTask = Task { @MainActor [weak self] in
+                await purchase.ensureAccessResolved()
+                guard let self, !Task.isCancelled, !self.isWindowClosing, intentID == self.openIntentSerial else { return }
+                self.pendingAccessOpenTask = nil
+                guard purchase.requireFullAccess(
+                    in: .mainWindowOwner(self.windowID),
+                    onUnlocked: { [weak self] in
+                        guard let self, intentID == self.openIntentSerial else { return }
+                        self.showAccessEndedBanner = false
+                        self.presentOpenPanelForFile()
+                    }
+                ) else { return }
+                self.presentOpenPanelForFile()
+            }
+            return
+        }
+        guard purchase.requireFullAccess(
+            in: .mainWindowOwner(windowID),
+            onUnlocked: { [weak self] in
+                guard let self, intentID == self.openIntentSerial else { return }
+                self.showAccessEndedBanner = false
+                self.presentOpenPanelForFile()
+            }
+        ) else {
+            return
+        }
+        #endif
+        presentOpenPanelForFile()
+    }
+
+    private func presentOpenPanelForFile() {
         let panel = NSOpenPanel()
         panel.title = OpenLoupeLocalization.string("Open Whole-Slide Image")
         panel.message = OpenLoupeLocalization.string("Select a .mrxs, .svs, .ndpi, .ome.tif, .tif file, or an MRXS data folder.")
@@ -339,6 +431,44 @@ public final class SlideDocumentController {
     }
 
     public func openPanelForFolder() {
+        guard !isWindowClosing else { return }
+        openIntentSerial &+= 1
+        #if OPENLOUPE_APPSTORE
+        let intentID = openIntentSerial
+        let purchase = PurchaseManager.shared
+        if !purchase.isAccessResolved {
+            pendingAccessOpenTask?.cancel()
+            pendingAccessOpenTask = Task { @MainActor [weak self] in
+                await purchase.ensureAccessResolved()
+                guard let self, !Task.isCancelled, !self.isWindowClosing, intentID == self.openIntentSerial else { return }
+                self.pendingAccessOpenTask = nil
+                guard purchase.requireFullAccess(
+                    in: .mainWindowOwner(self.windowID),
+                    onUnlocked: { [weak self] in
+                        guard let self, intentID == self.openIntentSerial else { return }
+                        self.showAccessEndedBanner = false
+                        self.presentOpenPanelForFolder()
+                    }
+                ) else { return }
+                self.presentOpenPanelForFolder()
+            }
+            return
+        }
+        guard purchase.requireFullAccess(
+            in: .mainWindowOwner(windowID),
+            onUnlocked: { [weak self] in
+                guard let self, intentID == self.openIntentSerial else { return }
+                self.showAccessEndedBanner = false
+                self.presentOpenPanelForFolder()
+            }
+        ) else {
+            return
+        }
+        #endif
+        presentOpenPanelForFolder()
+    }
+
+    private func presentOpenPanelForFolder() {
         let panel = NSOpenPanel()
         panel.title = OpenLoupeLocalization.string("Open MRXS Slide Folder")
         panel.message = OpenLoupeLocalization.string("Select the folder containing Slidedat.ini (or the parent folder containing both .mrxs and its data folder).")
@@ -352,6 +482,51 @@ public final class SlideDocumentController {
 
     public func openSlide(at url: URL, companionDirectoryURL: URL? = nil, requestID: UInt64? = nil) {
         guard !isWindowClosing else { return }
+        if let requestID, requestID != activeOpenRequestID {
+            return
+        }
+        openIntentSerial &+= 1
+
+        // Gate BEFORE cancelling active tasks or mutating any existing open slide state.
+        #if OPENLOUPE_APPSTORE
+        let intentID = openIntentSerial
+        let purchase = PurchaseManager.shared
+        if !purchase.isAccessResolved {
+            let pendingURL = url
+            let pendingCompanion = companionDirectoryURL
+            let pendingRequestID = requestID
+            pendingAccessOpenTask?.cancel()
+            pendingAccessOpenTask = Task { @MainActor [weak self] in
+                await purchase.ensureAccessResolved()
+                guard let self, !Task.isCancelled, !self.isWindowClosing, intentID == self.openIntentSerial else { return }
+                self.pendingAccessOpenTask = nil
+                if let pendingRequestID, pendingRequestID != self.activeOpenRequestID {
+                    return
+                }
+                guard purchase.requireFullAccess(
+                    in: .mainWindowOwner(self.windowID),
+                    onUnlocked: { [weak self] in
+                        guard let self, intentID == self.openIntentSerial else { return }
+                        self.showAccessEndedBanner = false
+                        self.openSlide(at: pendingURL, companionDirectoryURL: pendingCompanion)
+                    }
+                ) else { return }
+                self.openSlide(at: pendingURL, companionDirectoryURL: pendingCompanion, requestID: pendingRequestID)
+            }
+            return
+        }
+        guard purchase.requireFullAccess(
+            in: .mainWindowOwner(windowID),
+            onUnlocked: { [weak self] in
+                guard let self, intentID == self.openIntentSerial else { return }
+                self.showAccessEndedBanner = false
+                self.openSlide(at: url, companionDirectoryURL: companionDirectoryURL)
+            }
+        ) else {
+            return
+        }
+        #endif
+
         let effectiveRequestID: UInt64
         if let requestID {
             guard requestID == activeOpenRequestID else { return }
@@ -361,6 +536,9 @@ public final class SlideDocumentController {
             effectiveRequestID = activeOpenRequestID
         }
 
+        pendingAccessOpenTask?.cancel()
+        pendingAccessOpenTask = nil
+        showAccessEndedBanner = false
         openTask?.cancel()
         cancelActiveAutoContrast()
         errorMessage = nil
@@ -376,6 +554,20 @@ public final class SlideDocumentController {
                 }
 
                 guard !Task.isCancelled, !self.isWindowClosing, effectiveRequestID == self.activeOpenRequestID else { return }
+                #if OPENLOUPE_APPSTORE
+                guard PurchaseManager.shared.checkAccessNow() else {
+                    self.isLoading = false
+                    weak let weakController = self
+                    PurchaseManager.shared.presentOffer(
+                        in: .mainWindowOwner(self.windowID),
+                        onUnlocked: {
+                            weakController?.showAccessEndedBanner = false
+                            weakController?.openSlide(at: targetURL, companionDirectoryURL: companionURL)
+                        }
+                    )
+                    return
+                }
+                #endif
                 self.overviewTask?.cancel()
                 self.associatedImagesTask?.cancel()
                 self.cancelActiveAutoContrast()
@@ -481,7 +673,10 @@ public final class SlideDocumentController {
     }
 
     public func closeSlide() {
+        openIntentSerial &+= 1
         activeOpenRequestID &+= 1
+        pendingAccessOpenTask?.cancel()
+        pendingAccessOpenTask = nil
         openTask?.cancel()
         overviewTask?.cancel()
         associatedImagesTask?.cancel()
@@ -493,6 +688,7 @@ public final class SlideDocumentController {
         isGPUViewportBudgetConstrained = false
         cancelAutoFit()
         showExportSheet = false
+        showAccessEndedBanner = false
         capture.handleSlideClosed()
         canvasPointSize = .zero
         viewport = SlideViewportState()

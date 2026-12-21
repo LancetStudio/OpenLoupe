@@ -1,0 +1,65 @@
+{
+  "identifier" : "A6B29E44-7F31-4C5E-9A1D-28E0E45C2002",
+  "nonRenewingSubscriptions" : [
+
+  ],
+  "products" : [
+    {
+      "displayPrice" : "0",
+      "familyShareable" : false,
+      "internalID" : "8F4E29A1-6C10-4D32-9B8A-11E502000001",
+      "localizations" : [
+        {
+          "description" : "免费试用 OpenLoupe 全部功能 3 天，不自动扣费。",
+          "displayName" : "3 天试用",
+          "locale" : "zh_CN"
+        },
+        {
+          "description" : "Try all OpenLoupe features free for 3 days on Mac.",
+          "displayName" : "3-day Trial",
+          "locale" : "en_US"
+        }
+      ],
+      "productID" : "com.siweili.product0002.trial3days",
+      "referenceName" : "OpenLoupe 3-day Trial",
+      "type" : "NonConsumable"
+    },
+    {
+      "displayPrice" : "68.00",
+      "familyShareable" : false,
+      "internalID" : "8F4E29A1-6C10-4D32-9B8A-11E502000002",
+      "localizations" : [
+        {
+          "description" : "一次购买，永久解锁 OpenLoupe 全部功能。",
+          "displayName" : "永久解锁",
+          "locale" : "zh_CN"
+        },
+        {
+          "description" : "One-time purchase to unlock all features on Mac.",
+          "displayName" : "Lifetime Unlock",
+          "locale" : "en_US"
+        }
+      ],
+      "productID" : "com.siweili.product0002.lifetime",
+      "referenceName" : "OpenLoupe Lifetime",
+      "type" : "NonConsumable"
+    }
+  ],
+  "settings" : {
+    "_applicationInternalID" : "6807307810",
+    "_failTransactionsEnabled" : false,
+    "_lastSynchronizedDate" : 0,
+    "_locale" : "zh_CN",
+    "_storefront" : "CHN",
+    "_storeKitErrors" : [
+
+    ]
+  },
+  "subscriptionGroups" : [
+
+  ],
+  "version" : {
+    "major" : 3,
+    "minor" : 0
+  }
+}

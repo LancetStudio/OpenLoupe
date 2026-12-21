@@ -42,14 +42,16 @@ private final class PendingWindowActionStore {
     }
 }
 
-private struct WindowCloseObserver: NSViewRepresentable {
+private struct WindowLifecycleObserver: NSViewRepresentable {
+    let onDidBecomeKey: @MainActor () -> Void
     let onWillClose: @MainActor () -> Void
 
     func makeNSView(context: Context) -> ObserverNSView {
-        ObserverNSView(onWillClose: onWillClose)
+        ObserverNSView(onDidBecomeKey: onDidBecomeKey, onWillClose: onWillClose)
     }
 
     func updateNSView(_ nsView: ObserverNSView, context: Context) {
+        nsView.onDidBecomeKey = onDidBecomeKey
         nsView.onWillClose = onWillClose
     }
 
@@ -58,10 +60,15 @@ private struct WindowCloseObserver: NSViewRepresentable {
     }
 
     final class ObserverNSView: NSView {
+        var onDidBecomeKey: @MainActor () -> Void
         var onWillClose: @MainActor () -> Void
         private weak var observedWindow: NSWindow?
 
-        init(onWillClose: @escaping @MainActor () -> Void) {
+        init(
+            onDidBecomeKey: @escaping @MainActor () -> Void,
+            onWillClose: @escaping @MainActor () -> Void
+        ) {
+            self.onDidBecomeKey = onDidBecomeKey
             self.onWillClose = onWillClose
             super.init(frame: .zero)
         }
@@ -79,10 +86,23 @@ private struct WindowCloseObserver: NSViewRepresentable {
             observedWindow = targetWindow
             NotificationCenter.default.addObserver(
                 self,
+                selector: #selector(handleWindowDidBecomeKey(_:)),
+                name: NSWindow.didBecomeKeyNotification,
+                object: targetWindow
+            )
+            NotificationCenter.default.addObserver(
+                self,
                 selector: #selector(handleWindowWillClose(_:)),
                 name: NSWindow.willCloseNotification,
                 object: targetWindow
             )
+            if targetWindow.isKeyWindow {
+                onDidBecomeKey()
+            }
+        }
+
+        @objc private func handleWindowDidBecomeKey(_ notification: Notification) {
+            onDidBecomeKey()
         }
 
         @objc private func handleWindowWillClose(_ notification: Notification) {
@@ -91,6 +111,11 @@ private struct WindowCloseObserver: NSViewRepresentable {
 
         func stopObserving() {
             if let targetWindow = observedWindow {
+                NotificationCenter.default.removeObserver(
+                    self,
+                    name: NSWindow.didBecomeKeyNotification,
+                    object: targetWindow
+                )
                 NotificationCenter.default.removeObserver(
                     self,
                     name: NSWindow.willCloseNotification,
@@ -110,13 +135,29 @@ private struct SlideWindowRootView: View {
     @State private var controller = SlideDocumentController()
     @Environment(\.undoManager) private var undoManager
     private var languageStore = AppLanguageStore.shared
+    private var purchase = PurchaseManager.shared
+
+    #if OPENLOUPE_APPSTORE
+    private var purchaseOfferPresentedBinding: Binding<Bool> {
+        Binding(
+            get: { purchase.isShowingMainWindowOffer(for: controller.windowID) },
+            set: { purchase.setMainWindowOffer($0, for: controller.windowID) }
+        )
+    }
+    #endif
 
     var body: some View {
         ContentView(controller: controller)
             .background(
-                WindowCloseObserver {
-                    controller.handleWindowWillClose()
-                }
+                WindowLifecycleObserver(
+                    onDidBecomeKey: {
+                        purchase.activateMainWindow(controller.windowID)
+                    },
+                    onWillClose: {
+                        controller.handleWindowWillClose()
+                        purchase.unregisterMainWindow(controller.windowID)
+                    }
+                )
                 .allowsHitTesting(false)
             )
             .environment(\.locale, languageStore.effectiveLocale)
@@ -126,11 +167,23 @@ private struct SlideWindowRootView: View {
             }
             .onAppear {
                 controller.undoManager = undoManager
+                purchase.registerMainWindow(controller.windowID)
                 PendingWindowActionStore.shared.drain(into: controller)
             }
             .onChange(of: undoManager) { _, newValue in
                 controller.undoManager = newValue
             }
+            .onChange(of: purchase.accessRevocationTick) { _, _ in
+                controller.handleAccessRevoked()
+            }
+            .onChange(of: purchase.accessRestoredTick) { _, _ in
+                controller.showAccessEndedBanner = false
+            }
+            #if OPENLOUPE_APPSTORE
+            .sheet(isPresented: purchaseOfferPresentedBinding) {
+                PurchaseOfferView()
+            }
+            #endif
             .handlesExternalEvents(preferring: Set(["*"]), allowing: Set(["*"]))
     }
 }
@@ -138,7 +191,17 @@ private struct SlideWindowRootView: View {
 private struct OpenLoupeSettingsView: View {
     private var languageStore = AppLanguageStore.shared
     private var capturePrefs = SharedCapturePreferences.shared
+    private var purchase = PurchaseManager.shared
     @State private var folderErrorMessage: String?
+
+    #if OPENLOUPE_APPSTORE
+    private var settingsOfferPresentedBinding: Binding<Bool> {
+        Binding(
+            get: { purchase.isShowingSettingsWindowOffer },
+            set: { purchase.isShowingSettingsWindowOffer = $0 }
+        )
+    }
+    #endif
 
     private var languageBinding: Binding<AppLanguage> {
         Binding(
@@ -170,6 +233,55 @@ private struct OpenLoupeSettingsView: View {
 
     var body: some View {
         Form {
+            #if OPENLOUPE_APPSTORE
+            Section {
+                LabeledContent("Status") {
+                    if case .trial = purchase.accessState {
+                        TimelineView(.periodic(from: .now, by: 60)) { context in
+                            Text(purchase.statusLabel(at: context.date))
+                                .foregroundStyle(.green)
+                                .fontWeight(.medium)
+                        }
+                    } else {
+                        Text(purchase.statusLabel)
+                            .foregroundStyle(purchase.hasFullAccess ? .green : .secondary)
+                            .fontWeight(.medium)
+                    }
+                }
+
+                if case .trial(_, let endDate) = purchase.accessState {
+                    LabeledContent("Trial Ends") {
+                        Text(purchase.formattedExpirationDate(endDate))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                HStack(spacing: 10) {
+                    Button("Purchase & Trial…") {
+                        purchase.presentOffer(in: .settingsWindow)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.regular)
+
+                    Button("Restore Purchases") {
+                        Task { await purchase.restorePurchases() }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .disabled(purchase.isLoading)
+                }
+
+                if let message = purchase.displayedMessage {
+                    Text(message)
+                        .font(OpenLoupeDesign.rowDetailFont)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } header: {
+                Text("Purchase & Trial")
+            }
+            #endif
+
             Section {
                 Picker("App Language", selection: languageBinding) {
                     Text("System Default").tag(AppLanguage.system)
@@ -234,6 +346,11 @@ private struct OpenLoupeSettingsView: View {
         .frame(width: 460)
         .fixedSize(horizontal: false, vertical: true)
         .environment(\.locale, languageStore.effectiveLocale)
+        #if OPENLOUPE_APPSTORE
+        .sheet(isPresented: settingsOfferPresentedBinding) {
+            PurchaseOfferView()
+        }
+        #endif
     }
 }
 
@@ -252,6 +369,29 @@ private struct SlideMenuCommands: Commands {
     }
 
     var body: some Commands {
+        #if OPENLOUPE_APPSTORE
+        CommandGroup(after: .appInfo) {
+            Divider()
+            Button(t("Purchase & Trial…")) {
+                if let controller {
+                    PurchaseManager.shared.presentOffer(in: .mainWindowOwner(controller.windowID))
+                } else {
+                    PurchaseManager.shared.presentOffer(in: .mainWindow)
+                    openWindow(id: "viewer")
+                }
+            }
+            Button(t("Restore Purchases")) {
+                if let controller {
+                    PurchaseManager.shared.presentOffer(in: .mainWindowOwner(controller.windowID))
+                } else {
+                    PurchaseManager.shared.presentOffer(in: .mainWindow)
+                    openWindow(id: "viewer")
+                }
+                Task { await PurchaseManager.shared.restorePurchases() }
+            }
+        }
+        #endif
+
         // MARK: File Menu
         CommandGroup(replacing: .newItem) {
             Button(t("New Window")) {
@@ -330,7 +470,7 @@ private struct SlideMenuCommands: Commands {
             Divider()
 
             Button(t("Export Snapshot…")) {
-                controller?.showExportSheet = true
+                controller?.requestExportSheet()
             }
             .keyboardShortcut("e", modifiers: [.command])
             .disabled(controller?.metadata == nil || (controller?.isLoading ?? false))

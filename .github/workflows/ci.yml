@@ -23,6 +23,8 @@ jobs:
             -scheme OpenLoupe \
             -configuration Release \
             -destination 'generic/platform=macOS' \
+            OPENLOUPE_CHANNEL=github \
+            PRODUCT_BUNDLE_IDENTIFIER=org.openloupe.OpenLoupe \
             CODE_SIGNING_ALLOWED=NO \
             $ICON_ARG \
             build

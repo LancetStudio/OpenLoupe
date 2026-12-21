@@ -38,7 +38,7 @@ A lightweight, native macOS whole-slide pathology & multiplex fluorescence micro
     ```bash
     xattr -dr com.apple.quarantine /Applications/OpenLoupe.app
     ```
-- **Mac App Store / TestFlight (Signed):** Official Apple-signed edition with automatic updates (coming soon).
+- **Mac App Store / TestFlight (Signed):** Official Apple-signed edition with automatic updates, a 3-day full-feature free trial, and a one-time lifetime unlock (existing paid 1.0.x Mac App Store buyers remain permanently unlocked automatically).
 
 ## Architecture
 

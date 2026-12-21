@@ -193,7 +193,7 @@ struct ContentView: View {
 
             ToolbarItem(id: "export", placement: .automatic) {
                 Button {
-                    controller.showExportSheet = true
+                    controller.requestExportSheet()
                 } label: {
                     Label("Export…", systemImage: "arrow.down.doc")
                 }
@@ -263,6 +263,10 @@ struct ContentView: View {
                 .padding(.vertical, 12)
                 .workspaceSectionCard(padding: 24)
 
+                #if OPENLOUPE_APPSTORE
+                WelcomePurchaseStatusCard(windowID: controller.windowID)
+                #endif
+
                 // Recent Slides Card
                 if !controller.recentSlides.isEmpty {
                     VStack(alignment: .leading, spacing: 12) {
@@ -319,11 +323,19 @@ struct ContentView: View {
                     .workspaceSectionCard()
                 }
 
+                #if OPENLOUPE_APPSTORE
+                Text("Research & educational use only — not for clinical diagnosis.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.top, 4)
+                #else
                 Text("Open-source MIT microscopy viewer · Research & educational use only — not for clinical diagnosis.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .padding(.top, 4)
+                #endif
             }
             .frame(maxWidth: OpenLoupeDesign.formMaxWidth)
             .padding(28)
@@ -362,8 +374,9 @@ struct ContentView: View {
         guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
             return false
         }
-        // Allocate open request ID synchronously so an older drop completing late can never overwrite a newer open/close.
-        let requestID = controller.allocateOpenRequestID()
+        // Track drop ordering without mutating `activeOpenRequestID` before access checks,
+        // so a blocked drop never strands an already-running slide load in `isLoading`.
+        let dropID = controller.allocateDropAttemptID()
         provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
             let url: URL?
             if let data = item as? Data {
@@ -375,7 +388,7 @@ struct ContentView: View {
             }
             guard let url else { return }
             Task { @MainActor in
-                controller.openSlide(at: url, requestID: requestID)
+                controller.openDroppedSlide(at: url, dropAttemptID: dropID)
             }
         }
         return true
@@ -439,6 +452,20 @@ private struct ViewerWorkspaceCanvasStack: View {
                     }
                 }
             )
+
+            #if OPENLOUPE_APPSTORE
+            if controller.showAccessEndedBanner {
+                VStack {
+                    ViewerAccessEndedBanner(
+                        windowID: controller.windowID,
+                        onDismiss: { controller.showAccessEndedBanner = false }
+                    )
+                    .padding(.top, OpenLoupeDesign.pageContentInset)
+                    .padding(.horizontal, OpenLoupeDesign.pageContentInset)
+                    Spacer()
+                }
+            }
+            #endif
         }
         .onChange(of: controller.showHUD) { _, shown in
             if !shown {
@@ -894,3 +921,150 @@ private struct MinimapNavigatorView: View {
         }
     }
 }
+
+#if OPENLOUPE_APPSTORE
+private struct WelcomePurchaseStatusCard: View {
+    let windowID: UUID
+    private var purchase = PurchaseManager.shared
+    private var languageStore = AppLanguageStore.shared
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: statusSymbol)
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(statusColor)
+                .frame(width: 28, height: 28)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                if case .trial = purchase.accessState {
+                    TimelineView(.periodic(from: .now, by: 60)) { context in
+                        Text(purchase.statusLabel(at: context.date))
+                            .font(OpenLoupeDesign.rowTitleFont.weight(.semibold))
+                            .foregroundStyle(.primary)
+                    }
+                } else {
+                    Text(purchase.statusLabel)
+                        .font(OpenLoupeDesign.rowTitleFont.weight(.semibold))
+                        .foregroundStyle(.primary)
+                }
+
+                Text(statusDetail)
+                    .font(OpenLoupeDesign.rowDetailFont)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 8)
+
+            if purchase.accessState == .verifying {
+                ProgressView()
+                    .controlSize(.small)
+            } else if purchase.accessState.isLifetime {
+                Button("Details…") {
+                    purchase.presentOffer(in: .mainWindowOwner(windowID))
+                }
+                .softCapsuleActionButton(controlSize: .regular)
+            } else if purchase.accessState == .locked {
+                Button("Start Free Trial…") {
+                    purchase.presentOffer(in: .mainWindowOwner(windowID))
+                }
+                .prominentCapsuleActionButton(controlSize: .regular)
+            } else {
+                Button("Unlock…") {
+                    purchase.presentOffer(in: .mainWindowOwner(windowID))
+                }
+                .prominentCapsuleActionButton(controlSize: .regular)
+            }
+        }
+        .workspaceSectionCard(padding: 14)
+    }
+
+    private var statusSymbol: String {
+        switch purchase.accessState {
+        case .lifetime:
+            return "checkmark.seal.fill"
+        case .trial:
+            return "clock.badge.checkmark"
+        case .trialExpired, .revoked:
+            return "lock.circle.fill"
+        case .locked, .verifying:
+            return "sparkles"
+        }
+    }
+
+    private var statusColor: Color {
+        switch purchase.accessState {
+        case .lifetime, .trial:
+            return .green
+        case .trialExpired, .revoked:
+            return .orange
+        case .locked, .verifying:
+            return OpenLoupeDesign.primaryTint
+        }
+    }
+
+    private var statusDetail: String {
+        switch purchase.accessState {
+        case .verifying:
+            return languageStore.string("Checking App Store purchase status…")
+        case .locked:
+            return languageStore.string("3-day full-feature trial with no automatic charge, then one-time lifetime unlock.")
+        case .trial(_, let endDate):
+            return languageStore.format(
+                "Ends %@ · No automatic charge",
+                purchase.formattedExpirationDate(endDate)
+            )
+        case .trialExpired:
+            return languageStore.string("Unlock permanently with a one-time purchase to continue opening slides and exporting.")
+        case .revoked:
+            return languageStore.string("Purchase refunded or revoked. Unlock or restore to continue.")
+        case .lifetime:
+            return languageStore.string("One-time purchase active · All features unlocked")
+        }
+    }
+}
+
+private struct ViewerAccessEndedBanner: View {
+    let windowID: UUID
+    let onDismiss: () -> Void
+    private var purchase = PurchaseManager.shared
+    private var languageStore = AppLanguageStore.shared
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "lock.circle.fill")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.orange)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(purchase.statusLabel)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.primary)
+                Text("Opening new slides, screenshots, and exports are paused.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Button("Unlock…") {
+                purchase.presentOffer(in: .mainWindowOwner(windowID))
+            }
+            .prominentCapsuleActionButton(controlSize: .small)
+
+            Button {
+                onDismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(InteractiveIconButtonStyle(minWidth: 24, minHeight: 24))
+            .accessibilityLabel("Dismiss")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .floatingGlassCard(cornerRadius: 14)
+    }
+}
+#endif

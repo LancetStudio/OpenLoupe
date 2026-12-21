@@ -234,6 +234,7 @@ public final class SlideCaptureController {
     @ObservationIgnored private var isToastHovered: Bool = false
     @ObservationIgnored private var activeCaptureTask: Task<Void, Never>?
     @ObservationIgnored private var activeCaptureRequestID: UInt64 = 0
+    @ObservationIgnored private var isCaptureCommitting: Bool = false
     @ObservationIgnored private var activeClipboardFileTask: Task<Void, Never>?
     @ObservationIgnored private var activeClipboardFileRequestID: UInt64 = 0
     @ObservationIgnored private var suppressNextFixedDraftCommit: Bool = false
@@ -425,6 +426,41 @@ public final class SlideCaptureController {
         dismissToast()
     }
 
+    public func handleAccessRevoked() {
+        closeOverlay()
+        if !isCaptureCommitting {
+            activeCaptureRequestID &+= 1
+            activeCaptureTask?.cancel()
+            activeCaptureTask = nil
+            isCapturing = false
+        }
+        activeClipboardFileRequestID &+= 1
+        activeClipboardFileTask?.cancel()
+        activeClipboardFileTask = nil
+    }
+
+    private func requireCaptureAccess(onUnlocked: (@MainActor () -> Void)? = nil) -> Bool {
+        #if OPENLOUPE_APPSTORE
+        guard let doc = document else { return false }
+        let capturedGen = doc.slideGeneration
+        let guardedCallback: (@MainActor () -> Void)?
+        if let onUnlocked {
+            guardedCallback = { [weak self] in
+                guard let self, self.document?.slideGeneration == capturedGen else { return }
+                onUnlocked()
+            }
+        } else {
+            guardedCallback = nil
+        }
+        return PurchaseManager.shared.requireFullAccess(
+            in: .mainWindowOwner(doc.windowID),
+            onUnlocked: guardedCallback
+        )
+        #else
+        return true
+        #endif
+    }
+
     // MARK: - Overlay Visibility & Mode Management
 
     public func toggleOverlay(preferredMode: SlideCaptureMode? = nil) {
@@ -436,6 +472,11 @@ public final class SlideCaptureController {
                 closeOverlay()
             }
         } else {
+            guard requireCaptureAccess(onUnlocked: { [weak self] in
+                self?.toggleOverlay(preferredMode: preferredMode)
+            }) else {
+                return
+            }
             if let preferredMode {
                 mode = preferredMode
             }
@@ -1170,9 +1211,17 @@ public final class SlideCaptureController {
 
     public func captureNow(forceViewport: Bool = false) {
         guard !isCapturing,
-              flagInvalidFixedDraftsIfNeeded(forceViewport: forceViewport),
               let doc = document,
               !doc.isLoading,
+              doc.metadata != nil else {
+            return
+        }
+        guard requireCaptureAccess(onUnlocked: { [weak self] in
+            self?.captureNow(forceViewport: forceViewport)
+        }) else {
+            return
+        }
+        guard flagInvalidFixedDraftsIfNeeded(forceViewport: forceViewport),
               let reader = doc.reader,
               let meta = doc.metadata,
               let spec = resolvedTargetSpec(forceViewport: forceViewport) else {
@@ -1236,21 +1285,62 @@ public final class SlideCaptureController {
         activeCaptureTask?.cancel()
         activeCaptureTask = Task {
             do {
-                let result = try await Self.runOffMainCaptureNow(
-                    targetFolder: targetFolder,
+                // Phase 1 & 2 (cancellable): render & encode in memory before reserving or writing any file.
+                let encoded = try await Self.runOffMainRenderAndEncode(
                     reader: reader,
                     spec: spec,
                     settings: frozenSettings,
                     drawBar: frozenDrawBar,
-                    slideTitle: frozenSlideTitle,
-                    ext: frozenExt,
                     asTIFF: frozenAsTIFF
                 )
+
+                // Synchronous MainActor commit barrier: re-check access before touching disk.
+                guard !Task.isCancelled,
+                      requestID == self.activeCaptureRequestID,
+                      frozenGen == self.document?.slideGeneration,
+                      !(self.document?.isLoading ?? true) else {
+                    if requestID == self.activeCaptureRequestID {
+                        self.isCapturing = false
+                        self.activeCaptureTask = nil
+                    }
+                    return
+                }
+                #if OPENLOUPE_APPSTORE
+                guard PurchaseManager.shared.checkAccessNow() else {
+                    self.isCapturing = false
+                    self.activeCaptureTask = nil
+                    if let docID = self.document?.windowID {
+                        PurchaseManager.shared.presentOffer(in: .mainWindowOwner(docID))
+                    }
+                    return
+                }
+                #endif
+
+                // Phase 3 (uncancellable atomic commit): once started, finish writing atomically.
+                self.isCaptureCommitting = true
+                defer { self.isCaptureCommitting = false }
+                let commitTask = Task.detached(priority: .userInitiated) { () throws -> URL in
+                    let token = SecurityScopedToken(url: targetFolder)
+                    defer { token.release() }
+                    let destURL = try SlideCaptureGeometry.reserveUniqueSequentialFileURL(
+                        in: targetFolder,
+                        stem: frozenSlideTitle,
+                        descriptor: spec.descriptor,
+                        fileExtension: frozenExt
+                    )
+                    do {
+                        try SlideCompositor.writeEncodedImageAtomically(encoded.data, to: destURL)
+                    } catch {
+                        try? FileManager.default.removeItem(at: destURL)
+                        throw error
+                    }
+                    return destURL
+                }
+                let savedURL = try await commitTask.value
 
                 guard requestID == self.activeCaptureRequestID else { return }
                 self.isCapturing = false
                 self.activeCaptureTask = nil
-                guard !Task.isCancelled else { return }
                 if folderVersionAtStart == self.sharedPrefs.saveFolderVersion {
                     if self.savedCountFolderVersion != folderVersionAtStart {
                         self.rawSavedCountThisSession = 0
@@ -1261,11 +1351,11 @@ public final class SlideCaptureController {
                 guard frozenGen == self.document?.slideGeneration, !(self.document?.isLoading ?? true) else { return }
                 self.triggerShutterFlash(viewRect: spec.viewRectForFlash)
                 self.showToast(
-                    title: OpenLoupeLocalization.format("Saved %@", result.url.lastPathComponent),
+                    title: OpenLoupeLocalization.format("Saved %@", savedURL.lastPathComponent),
                     subtitle: self.formatSpecSummary(spec),
-                    savedFileURL: result.url,
+                    savedFileURL: savedURL,
                     folderScopeBookmarkData: folderBookmarkSnapshot,
-                    previewImage: result.thumb,
+                    previewImage: encoded.thumb,
                     isError: false
                 )
             } catch is CancellationError {
@@ -1291,9 +1381,17 @@ public final class SlideCaptureController {
 
     public func captureSaveAs(forceViewport: Bool = false) {
         guard !isCapturing,
-              flagInvalidFixedDraftsIfNeeded(forceViewport: forceViewport),
               let doc = document,
               !doc.isLoading,
+              doc.metadata != nil else {
+            return
+        }
+        guard requireCaptureAccess(onUnlocked: { [weak self] in
+            self?.captureSaveAs(forceViewport: forceViewport)
+        }) else {
+            return
+        }
+        guard flagInvalidFixedDraftsIfNeeded(forceViewport: forceViewport),
               let reader = doc.reader,
               let meta = doc.metadata,
               let spec = resolvedTargetSpec(forceViewport: forceViewport) else {
@@ -1366,8 +1464,20 @@ public final class SlideCaptureController {
                     }
                     return
                 }
+                #if OPENLOUPE_APPSTORE
+                guard PurchaseManager.shared.checkAccessNow() else {
+                    self.isCapturing = false
+                    self.activeCaptureTask = nil
+                    if let docID = self.document?.windowID {
+                        PurchaseManager.shared.presentOffer(in: .mainWindowOwner(docID))
+                    }
+                    return
+                }
+                #endif
 
                 // Phase 3 (uncancellable atomic commit): closing/switching slides cannot corrupt destination file.
+                self.isCaptureCommitting = true
+                defer { self.isCaptureCommitting = false }
                 let commitTask = Task.detached(priority: .userInitiated) {
                     try SlideCompositor.writeEncodedImageAtomically(encoded.data, to: destURL)
                 }
@@ -1409,11 +1519,18 @@ public final class SlideCaptureController {
 
     public func captureToClipboard(forceViewport: Bool = false) {
         guard !isCapturing,
-              flagInvalidFixedDraftsIfNeeded(forceViewport: forceViewport),
               let doc = document,
               !doc.isLoading,
+              doc.metadata != nil else {
+            return
+        }
+        guard requireCaptureAccess(onUnlocked: { [weak self] in
+            self?.captureToClipboard(forceViewport: forceViewport)
+        }) else {
+            return
+        }
+        guard flagInvalidFixedDraftsIfNeeded(forceViewport: forceViewport),
               let reader = doc.reader,
-              doc.metadata != nil,
               let spec = resolvedTargetSpec(forceViewport: forceViewport) else {
             return
         }
@@ -1442,6 +1559,14 @@ public final class SlideCaptureController {
                 guard !Task.isCancelled,
                       gen == self.document?.slideGeneration,
                       !(self.document?.isLoading ?? true) else { return }
+                #if OPENLOUPE_APPSTORE
+                guard PurchaseManager.shared.checkAccessNow() else {
+                    if let docID = self.document?.windowID {
+                        PurchaseManager.shared.presentOffer(in: .mainWindowOwner(docID))
+                    }
+                    return
+                }
+                #endif
 
                 let pb = NSPasteboard.general
                 // Do not clobber newer clipboard contents copied by the user while rendering ran.
@@ -1484,6 +1609,11 @@ public final class SlideCaptureController {
     }
 
     public func copySavedFileToClipboard(_ fileURL: URL, folderScopeBookmarkData: Data? = nil) {
+        guard requireCaptureAccess(onUnlocked: { [weak self] in
+            self?.copySavedFileToClipboard(fileURL, folderScopeBookmarkData: folderScopeBookmarkData)
+        }) else {
+            return
+        }
         let folderScopeURL = (folderScopeBookmarkData.flatMap { Self.resolveBookmarkURL($0) } ?? resolveSaveFolderURL())?.url
         let initialPasteboardChangeCount = NSPasteboard.general.changeCount
         let gen = document?.slideGeneration
@@ -1500,6 +1630,14 @@ public final class SlideCaptureController {
                 guard requestID == self.activeClipboardFileRequestID else { return }
                 self.activeClipboardFileTask = nil
                 guard !Task.isCancelled, gen == self.document?.slideGeneration else { return }
+                #if OPENLOUPE_APPSTORE
+                guard PurchaseManager.shared.checkAccessNow() else {
+                    if let docID = self.document?.windowID {
+                        PurchaseManager.shared.presentOffer(in: .mainWindowOwner(docID))
+                    }
+                    return
+                }
+                #endif
 
                 let pb = NSPasteboard.general
                 guard pb.changeCount == initialPasteboardChangeCount else { return }
@@ -1535,46 +1673,6 @@ public final class SlideCaptureController {
                 )
             }
         }
-    }
-
-    private nonisolated static func runOffMainCaptureNow(
-        targetFolder: URL,
-        reader: any SlideReader,
-        spec: CaptureTargetSpec,
-        settings: [ChannelDisplaySetting],
-        drawBar: Bool,
-        slideTitle: String,
-        ext: String,
-        asTIFF: Bool
-    ) async throws -> (url: URL, thumb: CGImage?) {
-        try Task.checkCancellation()
-        let token = SecurityScopedToken(url: targetFolder)
-        defer { token.release() }
-
-        guard let cg = try await SlideCompositor.renderRegion(
-            reader: reader,
-            rectInLevel0: spec.level0Rect,
-            outputSize: CGSize(width: spec.outputWidth, height: spec.outputHeight),
-            channelSettings: settings,
-            includeScaleBar: drawBar
-        ) else {
-            throw SlideError.decodingFailure(OpenLoupeLocalization.string("Could not render capture region."))
-        }
-
-        try Task.checkCancellation()
-        let destURL = try SlideCaptureGeometry.reserveUniqueSequentialFileURL(
-            in: targetFolder,
-            stem: slideTitle,
-            descriptor: spec.descriptor,
-            fileExtension: ext
-        )
-        do {
-            try SlideCompositor.exportImage(cg, to: destURL, asTIFF: asTIFF)
-        } catch {
-            try? FileManager.default.removeItem(at: destURL)
-            throw error
-        }
-        return (destURL, makeThumbnail(from: cg, maxDimension: 144))
     }
 
     private nonisolated static func runOffMainRenderAndEncode(

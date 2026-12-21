@@ -38,7 +38,7 @@
     ```bash
     xattr -dr com.apple.quarantine /Applications/OpenLoupe.app
     ```
-- **Mac App Store / TestFlight（官方签名版）：** 提供苹果官方签名与自动更新支持（即将上线）。
+- **Mac App Store / TestFlight（官方签名版）：** 提供苹果官方签名与自动更新支持，支持 3 天全功能免费试用与一次性永久买断（此前付费购买 1.0.x 版本的老用户自动保留永久买断权益）。
 
 ## 工程架构
 

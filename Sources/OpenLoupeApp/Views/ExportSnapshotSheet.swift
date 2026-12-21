@@ -18,6 +18,7 @@ struct ExportSnapshotSheet: View {
     @State private var activeExportRequestID: UInt64 = 0
     @State private var exportError: String?
     @State private var exportTask: Task<Void, Never>?
+    @State private var shouldPresentPurchaseOfferOnDisappear = false
 
     private enum ExportPhase: Equatable {
         case idle
@@ -189,6 +190,15 @@ struct ExportSnapshotSheet: View {
             }
         }
         .onDisappear {
+            #if OPENLOUPE_APPSTORE
+            if shouldPresentPurchaseOfferOnDisappear {
+                shouldPresentPurchaseOfferOnDisappear = false
+                let targetWindowID = controller.windowID
+                DispatchQueue.main.async {
+                    PurchaseManager.shared.presentOffer(in: .mainWindowOwner(targetWindowID))
+                }
+            }
+            #endif
             guard phase != .committing else { return }
             activeExportRequestID &+= 1
             exportTask?.cancel()
@@ -220,6 +230,14 @@ struct ExportSnapshotSheet: View {
             exportError = AppLanguageStore.shared.string("Selection is no longer valid for this slide.")
             return
         }
+
+        #if OPENLOUPE_APPSTORE
+        guard PurchaseManager.shared.checkAccessNow() else {
+            shouldPresentPurchaseOfferOnDisappear = true
+            dismiss()
+            return
+        }
+        #endif
 
         let rectL0: CGRect
         let finalSize: CGSize
@@ -304,11 +322,24 @@ struct ExportSnapshotSheet: View {
                     }
                     return
                 }
+                #if OPENLOUPE_APPSTORE
+                guard PurchaseManager.shared.checkAccessNow() else {
+                    phase = .idle
+                    exportTask = nil
+                    shouldPresentPurchaseOfferOnDisappear = true
+                    dismiss()
+                    return
+                }
+                #endif
                 phase = .committing
+                controller.isExportCommitting = true
 
                 // Phase 3 (uncancellable atomic commit): closing or switching slides cannot corrupt destination file.
                 let commitTask = Task.detached(priority: .userInitiated) {
                     try SlideCompositor.writeEncodedImageAtomically(encodedData, to: destURL)
+                }
+                defer {
+                    controller.isExportCommitting = false
                 }
                 try await commitTask.value
 

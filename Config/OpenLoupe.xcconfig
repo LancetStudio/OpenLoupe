@@ -1,12 +1,23 @@
 // Shared build settings for OpenLoupe (public MIT repository defaults).
 // Override signing locally by creating Config/LocalSigning.xcconfig (gitignored).
 
-MARKETING_VERSION = 1.0.7
-CURRENT_PROJECT_VERSION = 19
+MARKETING_VERSION = 1.1.0
+CURRENT_PROJECT_VERSION = 20
 PRODUCT_BUNDLE_IDENTIFIER = org.openloupe.OpenLoupe
 DEVELOPMENT_TEAM =
 CODE_SIGN_STYLE = Automatic
 MACOSX_DEPLOYMENT_TARGET = 14.0
 SWIFT_VERSION = 6.0
+
+// Distribution channel isolation:
+// - Public MIT / GitHub builds default to `github` (zero StoreKit code or linkage).
+// - Official Mac App Store / TestFlight builds set `OPENLOUPE_CHANNEL = appstore`
+//   together with `PRODUCT_BUNDLE_IDENTIFIER = com.siweili.product0002`.
+OPENLOUPE_CHANNEL = github
+OPENLOUPE_ENTITLEMENTS = Sources/OpenLoupeApp/Resources/OpenLoupe.entitlements
+OPENLOUPE_SWIFT_FLAGS_github =
+OPENLOUPE_SWIFT_FLAGS_appstore = OPENLOUPE_APPSTORE
+OPENLOUPE_SWIFT_FLAGS = $(OPENLOUPE_SWIFT_FLAGS_$(OPENLOUPE_CHANNEL))
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(OPENLOUPE_SWIFT_FLAGS)
 
 #include? "LocalSigning.xcconfig"
