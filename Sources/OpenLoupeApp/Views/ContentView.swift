@@ -925,8 +925,8 @@ private struct MinimapNavigatorView: View {
 #if OPENLOUPE_APPSTORE
 private struct WelcomePurchaseStatusCard: View {
     let windowID: UUID
-    private var purchase = PurchaseManager.shared
-    private var languageStore = AppLanguageStore.shared
+    private var purchase: PurchaseManager { .shared }
+    private var languageStore: AppLanguageStore { .shared }
 
     var body: some View {
         HStack(spacing: 12) {
@@ -1028,8 +1028,8 @@ private struct WelcomePurchaseStatusCard: View {
 private struct ViewerAccessEndedBanner: View {
     let windowID: UUID
     let onDismiss: () -> Void
-    private var purchase = PurchaseManager.shared
-    private var languageStore = AppLanguageStore.shared
+    private var purchase: PurchaseManager { .shared }
+    private var languageStore: AppLanguageStore { .shared }
 
     var body: some View {
         HStack(spacing: 10) {

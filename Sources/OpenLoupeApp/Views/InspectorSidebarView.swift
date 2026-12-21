@@ -5,7 +5,7 @@ import simd
 
 struct InspectorSidebarView: View {
     @Bindable var controller: SlideDocumentController
-    private var languageStore = AppLanguageStore.shared
+    private var languageStore: AppLanguageStore { .shared }
 
     var body: some View {
         VStack(spacing: 0) {
