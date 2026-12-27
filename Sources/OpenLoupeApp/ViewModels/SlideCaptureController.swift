@@ -62,7 +62,7 @@ public enum SaveFolderSelectionResult: Sendable {
 }
 
 private struct PersistedCapturePreferences: Codable {
-    var mode: SlideCaptureMode = .freeRegion
+    var mode: SlideCaptureMode = .viewport
     var fixedUnit: FixedCaptureUnit = .pixels
     var fixedWidthPx: Int = 1024
     var fixedHeightPx: Int = 1024
@@ -85,10 +85,9 @@ final class SharedCapturePreferences {
 
     @ObservationIgnored private static let preferencesDefaultsKey = "OpenLoupe.CapturePreferences.v1"
     @ObservationIgnored private var isLoading = false
-    @ObservationIgnored private var lastPersistedFolderPath: String?
 
     /// Default templates persisted for newly opened windows (not live-bound across already-open windows).
-    @ObservationIgnored var defaultMode: SlideCaptureMode = .freeRegion
+    @ObservationIgnored var defaultMode: SlideCaptureMode = .viewport
     @ObservationIgnored var defaultFixedUnit: FixedCaptureUnit = .pixels
     @ObservationIgnored var defaultFixedWidthPx: Int = 1024
     @ObservationIgnored var defaultFixedHeightPx: Int = 1024
@@ -108,9 +107,17 @@ final class SharedCapturePreferences {
     var includeScaleBar: Bool = true { didSet { persistIfNeeded() } }
     var alwaysAskSaveLocation: Bool = false { didSet { persistIfNeeded() } }
     var saveFolderName: String? { didSet { persistIfNeeded() } }
+    var saveFolderPath: String?
     /// Incremented only when the user selects a genuinely different save folder (not on stale bookmark refresh).
     var saveFolderVersion: UInt64 = 0
     @ObservationIgnored var saveFolderBookmarkData: Data?
+
+    var saveFolderDisplayPath: String? {
+        if let path = saveFolderPath, !path.isEmpty {
+            return SlideCaptureGeometry.abbreviateUserHomePath(path)
+        }
+        return saveFolderName
+    }
 
     private init() {
         load()
@@ -163,7 +170,7 @@ final class SharedCapturePreferences {
         let normalizedPath = folderPath.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
         let didChangeFolder: Bool
         if isUserFolderSelection {
-            if let normalizedPath, let previousPath = lastPersistedFolderPath {
+            if let normalizedPath, let previousPath = saveFolderPath {
                 didChangeFolder = (normalizedPath != previousPath)
             } else {
                 didChangeFolder = (folderName != saveFolderName) || (saveFolderBookmarkData == nil)
@@ -176,7 +183,7 @@ final class SharedCapturePreferences {
         saveFolderBookmarkData = data
         saveFolderName = folderName
         if normalizedPath != nil || data == nil {
-            lastPersistedFolderPath = normalizedPath
+            saveFolderPath = normalizedPath
         }
         if let alwaysAsk {
             alwaysAskSaveLocation = alwaysAsk
@@ -217,7 +224,7 @@ final class SharedCapturePreferences {
                 relativeTo: nil,
                 bookmarkDataIsStale: &stale
             ) {
-                lastPersistedFolderPath = resolved.standardizedFileURL.path
+                saveFolderPath = resolved.standardizedFileURL.path
             }
         }
     }
@@ -263,6 +270,8 @@ public final class SlideCaptureController {
     @ObservationIgnored private var activeClipboardFileTask: Task<Void, Never>?
     @ObservationIgnored private var activeClipboardFileRequestID: UInt64 = 0
     @ObservationIgnored private var suppressNextFixedDraftCommit: Bool = false
+    @ObservationIgnored private var preEditFilenameSnapshot: String?
+    @ObservationIgnored private var suppressNextFilenameCommit: Bool = false
     @ObservationIgnored private var preEditFixedSnapshot: (
         widthPx: Int,
         heightPx: Int,
@@ -355,6 +364,14 @@ public final class SlideCaptureController {
     }
 
     public var saveFolderName: String? { sharedPrefs.saveFolderName }
+    public var saveFolderFullPath: String? { sharedPrefs.saveFolderPath }
+    public var saveFolderDisplayPath: String? { sharedPrefs.saveFolderDisplayPath }
+    public var hasConfiguredSaveFolder: Bool {
+        sharedPrefs.saveFolderBookmarkData != nil && sharedPrefs.saveFolderName != nil
+    }
+    public var usesDirectFolderSave: Bool {
+        !alwaysAskSaveLocation && hasConfiguredSaveFolder
+    }
     private var rawSavedCountThisSession: Int = 0
     private var savedCountFolderVersion: UInt64 = 0
     public var savedCountThisSession: Int {
@@ -364,6 +381,105 @@ public final class SlideCaptureController {
     public private(set) var shutterFlashTick: UInt64 = 0
     public private(set) var lastFlashViewRect: CGRect?
     public private(set) var toast: CaptureToast?
+
+    /// Optional per-slide custom filename stem (without extension) edited in the unified capture panel.
+    /// Empty falls back to auto-generated `<slideTitle>_<descriptor>` naming.
+    public var customFilenameStem: String = ""
+
+    /// Trimmed custom filename stem with any redundant trailing `.png` / `.tiff` / `.tif` stripped, or `nil` when empty.
+    public var normalizedCustomFilenameStem: String? {
+        Self.normalizeFilenameStem(customFilenameStem)
+    }
+
+    private static func normalizeFilenameStem(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        for ext in [".png", ".tiff", ".tif"] {
+            if lower.hasSuffix(ext), trimmed.count > ext.count {
+                let stripped = String(trimmed.dropLast(ext.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                return stripped.isEmpty ? nil : stripped
+            }
+        }
+        return trimmed
+    }
+
+    public func beginEditingFilename() {
+        suppressNextFilenameCommit = false
+        if preEditFilenameSnapshot == nil {
+            preEditFilenameSnapshot = customFilenameStem
+        }
+    }
+
+    public func consumeSuppressedFilenameCommit() -> Bool {
+        guard suppressNextFilenameCommit else { return false }
+        suppressNextFilenameCommit = false
+        return true
+    }
+
+    public func commitFilenameDraft() {
+        preEditFilenameSnapshot = nil
+        customFilenameStem = Self.normalizeFilenameStem(customFilenameStem) ?? ""
+    }
+
+    public func cancelFilenameEditing() {
+        if let snap = preEditFilenameSnapshot {
+            customFilenameStem = snap
+            preEditFilenameSnapshot = nil
+        }
+        suppressNextFilenameCommit = true
+    }
+
+    /// Only apply the panel's custom filename when the panel is visibly open and capturing its active scope,
+    /// preventing closed-panel `⌘S` shortcuts from silently reusing a stale region filename.
+    private func effectiveCustomFilenameStem(forceViewport: Bool) -> String? {
+        guard isOverlayActive, !forceViewport else { return nil }
+        return normalizedCustomFilenameStem
+    }
+
+    /// Auto-generated default filename stem (without extension) shown as the Filename field placeholder.
+    public var defaultFilenameStem: String {
+        guard let title = document?.metadata?.title else { return "Slide" }
+        let descriptor = resolvedTargetSpec(requireValidDrafts: false)?.descriptor ?? "View"
+        let ext = format.fileExtension
+        let suffix = "_\(descriptor).\(ext)"
+        return SlideCaptureGeometry.sanitizeFilenameStem(title, reserving: suffix) + "_\(descriptor)"
+    }
+
+    /// True when the requested resolution exceeds `CaptureStorage.limit` (8192 px on macOS) and is scaled down.
+    public var isCurrentTargetScaledDownToLimit: Bool {
+        guard let doc = document, let meta = doc.metadata else { return false }
+        let maxEdge = Double(CaptureStorage.limit)
+        let canvas = effectiveCanvasSize
+        let backing = max(1.0, doc.backingScaleFactor.isFinite ? doc.backingScaleFactor : 1.0)
+        let effectiveMode: SlideCaptureMode = isOverlayActive ? mode : .viewport
+        let requestedLongEdge: Double
+        switch effectiveMode {
+        case .viewport:
+            requestedLongEdge = max(Double(canvas.width), Double(canvas.height)) * backing * viewportScaleMultiplier
+        case .freeRegion:
+            guard let rectL0 = freeRegionRectL0, SlideCaptureGeometry.isValidFreeRegion(rectL0) else { return false }
+            let std = rectL0.standardized
+            let basePx = max(Double(std.width), Double(std.height))
+            let screenScale = max(doc.viewport.scale, 1e-6) * backing
+            switch regionResolution {
+            case .screen1x: requestedLongEdge = basePx * screenScale
+            case .screen2x: requestedLongEdge = basePx * screenScale * 2.0
+            case .screen4x: requestedLongEdge = basePx * screenScale * 4.0
+            case .native1to1: requestedLongEdge = basePx
+            }
+        case .fixedSize:
+            guard effectiveFixedUnit == .microns,
+                  let mppX = meta.micronsPerPixelX, mppX > 0 else { return false }
+            if let targetLong = micronsResolution.targetLongEdge {
+                requestedLongEdge = Double(targetLong)
+            } else {
+                let mppY = meta.micronsPerPixelY ?? mppX
+                requestedLongEdge = max(fixedWidthMicrons / mppX, fixedHeightMicrons / max(mppY, 1e-6))
+            }
+        }
+        return requestedLongEdge > maxEdge + 0.5
+    }
 
     /// Shared fixed-size dimension drafts & validation state so all capture entry points enforce the same validity rules.
     public var fixedWidthDraft: String = ""
@@ -492,6 +608,9 @@ public final class SlideCaptureController {
         // Clear per-slide selection state, stale toasts, and any transient input validation errors.
         freeRegionRectL0 = nil
         fixedMicronsCenterL0 = nil
+        customFilenameStem = ""
+        preEditFilenameSnapshot = nil
+        suppressNextFilenameCommit = false
         isDraggingSelection = false
         preEditFixedSnapshot = nil
         dismissToast()
@@ -515,6 +634,9 @@ public final class SlideCaptureController {
         isCapturing = false
         freeRegionRectL0 = nil
         fixedMicronsCenterL0 = nil
+        customFilenameStem = ""
+        preEditFilenameSnapshot = nil
+        suppressNextFilenameCommit = false
         isDraggingSelection = false
         isOverlayActive = false
         preEditFixedSnapshot = nil
@@ -1101,6 +1223,41 @@ public final class SlideCaptureController {
         isDraggingSelection = false
     }
 
+    public func previewLockFreeRegionToFixedPixels() -> (width: Int, height: Int)? {
+        guard let doc = document,
+              let meta = doc.metadata,
+              let rectL0 = freeRegionRectL0,
+              SlideCaptureGeometry.isValidFreeRegion(rectL0),
+              let plan = SlideCaptureGeometry.planLockFreeRegionToFixedPixels(
+                  rectL0: rectL0,
+                  currentCenterL0: CGPoint(x: doc.viewport.centerX, y: doc.viewport.centerY),
+                  currentViewportScale: doc.viewport.scale,
+                  scaleBounds: doc.scaleBounds,
+                  slideBaseSize: CGSize(width: meta.baseWidth, height: meta.baseHeight),
+                  canvasPointSize: effectiveCanvasSize,
+                  backingScaleFactor: max(1.0, doc.backingScaleFactor),
+                  maxEdge: CaptureStorage.limit
+              ) else {
+            return nil
+        }
+        return (plan.widthPx, plan.heightPx)
+    }
+
+    public func previewLockFreeRegionToFixedMicrons() -> (width: Double, height: Double)? {
+        guard canUseMicrons,
+              let mppX = document?.metadata?.micronsPerPixelX,
+              let rectL0 = freeRegionRectL0,
+              SlideCaptureGeometry.isValidFreeRegion(rectL0),
+              let plan = SlideCaptureGeometry.planLockFreeRegionToFixedMicrons(
+                  rectL0: rectL0,
+                  micronsPerPixelX: mppX,
+                  micronsPerPixelY: document?.metadata?.micronsPerPixelY
+              ) else {
+            return nil
+        }
+        return (plan.widthMicrons, plan.heightMicrons)
+    }
+
     /// Locks the currently drawn freehand region's dimensions into `.fixedSize` mode in-place for consistent capture.
     /// Runs a pure-geometry pre-simulation first so invalid aspect ratios, zoom-limit violations, or excessive
     /// clamping expansion never silently crop the tissue selection or mutate viewport/preferences on failure.
@@ -1235,7 +1392,7 @@ public final class SlideCaptureController {
     #if os(macOS)
 
     @discardableResult
-    static func selectAndPersistSaveFolder() -> SaveFolderSelectionResult {
+    static func selectAndPersistSaveFolder(preserveAlwaysAsk: Bool = false) -> SaveFolderSelectionResult {
         let panel = NSOpenPanel()
         panel.title = OpenLoupeLocalization.string("Choose Screenshot Folder")
         panel.message = OpenLoupeLocalization.string("Select a folder where OpenLoupe will automatically save consecutive screenshots with sequential filenames.")
@@ -1253,11 +1410,11 @@ public final class SlideCaptureController {
             return .cancelled
         }
 
-        return persistSaveFolder(folderURL)
+        return persistSaveFolder(folderURL, preserveAlwaysAsk: preserveAlwaysAsk)
     }
     #endif
 
-    static func persistSaveFolder(_ folderURL: URL) -> SaveFolderSelectionResult {
+    static func persistSaveFolder(_ folderURL: URL, preserveAlwaysAsk: Bool = false) -> SaveFolderSelectionResult {
         let access = SecurityScopedToken(url: folderURL)
         defer { access.release() }
         var isDirectory: ObjCBool = false
@@ -1276,7 +1433,7 @@ public final class SlideCaptureController {
                 data: bookmark,
                 folderName: folderURL.lastPathComponent,
                 folderPath: folderURL.path,
-                alwaysAsk: false,
+                alwaysAsk: preserveAlwaysAsk ? nil : false,
                 isUserFolderSelection: true
             )
             return .selected(folderURL)
@@ -1291,8 +1448,8 @@ public final class SlideCaptureController {
     }
     #else
     @discardableResult
-    public func chooseSaveFolder() -> URL? {
-        switch Self.selectAndPersistSaveFolder() {
+    public func chooseSaveFolder(preserveAlwaysAsk: Bool = false) -> URL? {
+        switch Self.selectAndPersistSaveFolder(preserveAlwaysAsk: preserveAlwaysAsk) {
         case .selected(let folderURL):
             rawSavedCountThisSession = 0
             savedCountFolderVersion = sharedPrefs.saveFolderVersion
@@ -1322,7 +1479,7 @@ public final class SlideCaptureController {
 
     public func revealSaveFolderInFinder() {
         guard let resolved = resolveSaveFolderURL() else {
-            _ = chooseSaveFolder()
+            _ = chooseSaveFolder(preserveAlwaysAsk: true)
             return
         }
         let token = SecurityScopedToken(url: resolved.url)
@@ -1383,7 +1540,7 @@ public final class SlideCaptureController {
 
     // MARK: - Capture Actions (Auto-Save, Save As, Clipboard)
 
-    public func captureNow(forceViewport: Bool = false) {
+    public func captureNow(forceViewport: Bool = false, ignoreAlwaysAsk: Bool = false) {
         guard !isCapturing,
               let doc = document,
               !doc.isLoading,
@@ -1391,7 +1548,7 @@ public final class SlideCaptureController {
             return
         }
         guard requireCaptureAccess(onUnlocked: { [weak self] in
-            self?.captureNow(forceViewport: forceViewport)
+            self?.captureNow(forceViewport: forceViewport, ignoreAlwaysAsk: ignoreAlwaysAsk)
         }) else {
             return
         }
@@ -1408,11 +1565,12 @@ public final class SlideCaptureController {
         let frozenExt = format.fileExtension
         let frozenDrawBar = includeScaleBar && canUseMicrons
         let frozenSlideTitle = meta.title
+        let frozenCustomStem = effectiveCustomFilenameStem(forceViewport: forceViewport)
         let frozenGen = doc.slideGeneration
         let frozenOpenRequestID = doc.activeOpenRequestID
 
         #if os(macOS)
-        if alwaysAskSaveLocation {
+        if !ignoreAlwaysAsk && (alwaysAskSaveLocation || sharedPrefs.saveFolderBookmarkData == nil) {
             performSaveAs(
                 reader: reader,
                 meta: meta,
@@ -1421,6 +1579,7 @@ public final class SlideCaptureController {
                 asTIFF: frozenAsTIFF,
                 fileExtension: frozenExt,
                 drawBar: frozenDrawBar,
+                preferredCustomStem: frozenCustomStem,
                 frozenGen: frozenGen,
                 frozenOpenRequestID: frozenOpenRequestID,
                 doc: doc
@@ -1450,7 +1609,7 @@ public final class SlideCaptureController {
             )
             return
             #else
-            folderURL = chooseSaveFolder()
+            folderURL = chooseSaveFolder(preserveAlwaysAsk: ignoreAlwaysAsk)
             guard doc.slideGeneration == frozenGen,
                   !doc.isLoading,
                   doc.metadata != nil,
@@ -1510,6 +1669,15 @@ public final class SlideCaptureController {
                     let token = SecurityScopedToken(url: targetFolder)
                     defer { token.release() }
                     do {
+                        if let customStem = frozenCustomStem {
+                            return try SlideCaptureGeometry.writeSafeExportImageData(
+                                encoded.data,
+                                in: targetFolder,
+                                preferredStem: customStem,
+                                fileExtension: frozenExt,
+                                sourceSlideURL: sourceURL
+                            )
+                        }
                         return try SlideCaptureGeometry.writeUniqueSequentialImageData(
                             encoded.data,
                             in: targetFolder,
@@ -1594,6 +1762,7 @@ public final class SlideCaptureController {
             asTIFF: format.isTIFF,
             fileExtension: format.fileExtension,
             drawBar: includeScaleBar && canUseMicrons,
+            preferredCustomStem: effectiveCustomFilenameStem(forceViewport: forceViewport),
             frozenGen: doc.slideGeneration,
             frozenOpenRequestID: doc.activeOpenRequestID,
             doc: doc
@@ -1608,14 +1777,23 @@ public final class SlideCaptureController {
         asTIFF: Bool,
         fileExtension: String,
         drawBar: Bool,
+        preferredCustomStem: String? = nil,
         frozenGen: UInt64,
         frozenOpenRequestID: UInt64,
         doc: SlideDocumentController
     ) {
         let panel = NSSavePanel()
+        panel.canCreateDirectories = true
         panel.allowedContentTypes = [asTIFF ? .tiff : .png]
-        let suffix = "_\(spec.descriptor).\(fileExtension)"
-        panel.nameFieldStringValue = SlideCaptureGeometry.sanitizeFilenameStem(meta.title, reserving: suffix) + suffix
+        let defaultFilename: String
+        if let customStem = preferredCustomStem {
+            let extSuffix = ".\(fileExtension)"
+            defaultFilename = SlideCaptureGeometry.sanitizeFilenameStem(customStem, reserving: extSuffix) + extSuffix
+        } else {
+            let suffix = "_\(spec.descriptor).\(fileExtension)"
+            defaultFilename = SlideCaptureGeometry.sanitizeFilenameStem(meta.title, reserving: suffix) + suffix
+        }
+        panel.nameFieldStringValue = defaultFilename
         if let resolved = resolveSaveFolderURL() {
             panel.directoryURL = resolved.url
         }

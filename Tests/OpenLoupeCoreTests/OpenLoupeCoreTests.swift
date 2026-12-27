@@ -4859,6 +4859,29 @@ final class OpenLoupeCoreTests: XCTestCase {
             XCTAssertNotNil(tile)
         }
     }
+
+    func testAbbreviateUserHomePathOnlyMatchesCurrentUser() {
+        XCTAssertEqual(
+            SlideCaptureGeometry.abbreviateUserHomePath("/Users/alice/Desktop/Figures", username: "alice"),
+            "~/Desktop/Figures"
+        )
+        XCTAssertEqual(
+            SlideCaptureGeometry.abbreviateUserHomePath("/Users/alice", username: "alice"),
+            "~"
+        )
+        XCTAssertEqual(
+            SlideCaptureGeometry.abbreviateUserHomePath("/Users/Shared/Figures", username: "alice"),
+            "/Users/Shared/Figures"
+        )
+        XCTAssertEqual(
+            SlideCaptureGeometry.abbreviateUserHomePath("/Users/bob/Desktop", username: "alice"),
+            "/Users/bob/Desktop"
+        )
+        XCTAssertEqual(
+            SlideCaptureGeometry.abbreviateUserHomePath("/Volumes/SSD/Slides", username: "alice"),
+            "/Volumes/SSD/Slides"
+        )
+    }
 }
 
 private final class CountingMockFluorescenceReader: SlideReader, @unchecked Sendable {

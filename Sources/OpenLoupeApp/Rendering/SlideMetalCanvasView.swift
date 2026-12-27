@@ -42,7 +42,8 @@ struct SlideMetalCanvasView: NSViewRepresentable {
     func updateNSView(_ nsView: SlideMetalMTKView, context: Context) {
         nsView.syncWithController(
             slideGeneration: controller.slideGeneration,
-            tileDecodeRetryTick: controller.tileDecodeRetryTick
+            tileDecodeRetryTick: controller.tileDecodeRetryTick,
+            canvasFocusRequestTick: controller.canvasFocusRequestTick
         )
     }
 
@@ -181,6 +182,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
     private var pointerTrackingArea: NSTrackingArea?
     private var accessibilityNotifyTask: Task<Void, Never>?
     private var lastAnnouncedAccessibilityValue: String?
+    private var lastCanvasFocusRequestTick: UInt64 = 0
     #endif
 
     init(frame frameRect: CGRect, device: MTLDevice?, controller: SlideDocumentController) {
@@ -295,7 +297,11 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         self.linearSampler = device.makeSamplerState(descriptor: sampDesc)
     }
 
-    func syncWithController(slideGeneration: UInt64, tileDecodeRetryTick: UInt64) {
+    func syncWithController(
+        slideGeneration: UInt64,
+        tileDecodeRetryTick: UInt64,
+        canvasFocusRequestTick: UInt64 = 0
+    ) {
         controller.attachCanvasRenderHook { [weak self] in
             self?.invalidateCanvas()
         }
@@ -310,6 +316,17 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
             permanentlyFailedKeys.removeAll()
             invalidateCanvas()
         }
+        #if os(macOS)
+        if canvasFocusRequestTick != lastCanvasFocusRequestTick {
+            lastCanvasFocusRequestTick = canvasFocusRequestTick
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let win = self.window, win.isKeyWindow else { return }
+                if !(win.firstResponder is NSTextView) {
+                    win.makeFirstResponder(self)
+                }
+            }
+        }
+        #endif
     }
 
     func dismantle() {
@@ -599,7 +616,60 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         let mag = SlideMagnification.formatMagnification(controller.currentDisplayMagnification)
         let cx = min(max(Int((controller.viewport.centerX / Double(max(1, meta.baseWidth)) * 100.0).rounded()), 0), 100)
         let cy = min(max(Int((controller.viewport.centerY / Double(max(1, meta.baseHeight)) * 100.0).rounded()), 0), 100)
+        if controller.capture.isOverlayActive,
+           controller.capture.mode != .viewport,
+           let spec = controller.capture.resolvedTargetSpec(requireValidDrafts: false) {
+            return "\(mag), \(cx)%, \(cy)%, \(spec.outputWidth) × \(spec.outputHeight) px"
+        }
         return "\(mag), \(cx)%, \(cy)%"
+    }
+
+    override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
+        guard controller.metadata != nil,
+              controller.capture.isOverlayActive,
+              controller.capture.mode != .viewport else {
+            return nil
+        }
+        let store = AppLanguageStore.shared
+        var actions: [NSAccessibilityCustomAction] = []
+        if controller.capture.mode == .freeRegion && controller.capture.freeRegionRectL0 == nil {
+            actions.append(NSAccessibilityCustomAction(name: store.string("Create Centered Capture Region")) { [weak self] in
+                guard let self else { return false }
+                self.controller.capture.createCenteredFreeRegion()
+                self.scheduleAccessibilityValueChanged()
+                return true
+            })
+            return actions
+        }
+        if controller.capture.mode == .freeRegion {
+            actions.append(NSAccessibilityCustomAction(name: store.string("Expand Capture Frame")) { [weak self] in
+                guard let self else { return false }
+                self.controller.capture.resizeFreeRegion(scaleFactor: 1.15)
+                self.scheduleAccessibilityValueChanged()
+                return true
+            })
+            actions.append(NSAccessibilityCustomAction(name: store.string("Shrink Capture Frame")) { [weak self] in
+                guard let self else { return false }
+                self.controller.capture.resizeFreeRegion(scaleFactor: 1.0 / 1.15)
+                self.scheduleAccessibilityValueChanged()
+                return true
+            })
+        }
+        let moveItems: [(String, Double, Double)] = [
+            ("Move Capture Frame Left", -0.05, 0),
+            ("Move Capture Frame Right", 0.05, 0),
+            ("Move Capture Frame Up", 0, -0.05),
+            ("Move Capture Frame Down", 0, 0.05)
+        ]
+        for (key, dx, dy) in moveItems {
+            actions.append(NSAccessibilityCustomAction(name: store.string(key)) { [weak self] in
+                guard let self else { return false }
+                self.controller.capture.nudgeActiveSelection(dxFraction: dx, dyFraction: dy)
+                self.scheduleAccessibilityValueChanged()
+                return true
+            })
+        }
+        return actions
     }
 
     private func scheduleAccessibilityValueChanged() {

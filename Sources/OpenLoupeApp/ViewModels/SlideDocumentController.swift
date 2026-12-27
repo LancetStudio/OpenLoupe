@@ -188,8 +188,14 @@ public final class SlideDocumentController {
     }
     /// Incremented whenever the active slide changes so Metal view discards old GPU textures.
     public private(set) var slideGeneration: UInt64 = 0
+    /// Incremented when floating controls finish text editing so macOS restores keyboard focus to the canvas.
+    public private(set) var canvasFocusRequestTick: UInt64 = 0
     /// Currently soloed channel ID, if any (observable so UI & VoiceOver reflect solo state).
     public private(set) var soloedChannelID: Int?
+
+    public func focusCanvas() {
+        canvasFocusRequestTick &+= 1
+    }
 
     public enum InspectorTab: String, CaseIterable, Identifiable {
         case channels

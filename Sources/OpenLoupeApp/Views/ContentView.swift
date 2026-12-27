@@ -75,10 +75,6 @@ struct ContentView: View {
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleDrop(providers: providers)
         }
-        .sheet(isPresented: $controller.showExportSheet) {
-            ExportSnapshotSheet(controller: controller)
-                .environment(\.locale, AppLanguageStore.shared.effectiveLocale)
-        }
         .alert(
             controller.errorTitle ?? AppLanguageStore.shared.string("OpenLoupe"),
             isPresented: Binding(
@@ -123,7 +119,7 @@ struct ContentView: View {
 
     private var viewerWorkspace: some View {
         ViewerWorkspaceCanvasStack(controller: controller)
-        .toolbar(id: "OpenLoupeViewerToolbar.v2") {
+        .toolbar(id: "OpenLoupeViewerToolbar.v3") {
             ToolbarItem(id: "back", placement: .navigation) {
                 Button {
                     controller.closeSlide()
@@ -169,38 +165,8 @@ struct ContentView: View {
             }
             #endif
 
-            ToolbarItem(id: "regionCapture", placement: .automatic) {
-                Button {
-                    controller.capture.toggleOverlay()
-                } label: {
-                    Label(
-                        "Region Capture",
-                        systemImage: controller.capture.isOverlayActive ? "viewfinder.circle.fill" : "viewfinder"
-                    )
-                }
-                .disabled(controller.isLoading)
-                .accessibilityRepresentation {
-                    Toggle("Region Capture", isOn: Binding(
-                        get: { controller.capture.isOverlayActive },
-                        set: { _ in controller.capture.toggleOverlay() }
-                    ))
-                    .disabled(controller.isLoading)
-                }
-                .help("Region & Fixed-Size Capture (⇧⌘E / C)")
-            }
-
-            ToolbarItem(id: "screenshot", placement: .automatic) {
-                ToolbarQuickCaptureButton(capture: controller.capture)
-            }
-
-            ToolbarItem(id: "export", placement: .automatic) {
-                Button {
-                    controller.requestExportSheet()
-                } label: {
-                    Label("Export…", systemImage: "arrow.down.doc")
-                }
-                .disabled(controller.isLoading)
-                .help("Export Snapshot… (⌘E)")
+            ToolbarItem(id: "capture", placement: .automatic) {
+                ToolbarCaptureButton(capture: controller.capture, isLoading: controller.isLoading)
             }
         }
     }
@@ -263,19 +229,30 @@ struct ContentView: View {
     }
 }
 
-// MARK: - Isolated Toolbar Quick Capture Button (Avoids Tracking Selection Drag in ContentView)
+// MARK: - Isolated Unified Toolbar Capture Button (Avoids Tracking Selection Drag in ContentView)
 
-private struct ToolbarQuickCaptureButton: View {
+private struct ToolbarCaptureButton: View {
     var capture: SlideCaptureController
+    var isLoading: Bool
 
     var body: some View {
         Button {
-            capture.captureNow()
+            capture.toggleOverlay()
         } label: {
-            Label("Screenshot", systemImage: "camera")
+            Label(
+                "Capture & Export",
+                systemImage: capture.isOverlayActive ? "camera.fill" : "camera"
+            )
         }
-        .disabled(!capture.canCaptureCurrentSelection)
-        .help((capture.isOverlayActive && capture.mode != .viewport) ? "Capture Active Selection (⌘S)" : "Capture Current View (⌘S)")
+        .disabled(isLoading)
+        .accessibilityRepresentation {
+            Toggle("Capture & Export", isOn: Binding(
+                get: { capture.isOverlayActive },
+                set: { _ in capture.toggleOverlay() }
+            ))
+            .disabled(isLoading)
+        }
+        .help("Capture & Export (⌘E / C)")
     }
 }
 

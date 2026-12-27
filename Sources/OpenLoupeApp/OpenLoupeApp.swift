@@ -360,10 +360,11 @@ private struct OpenLoupeSettingsView: View {
                 if !capturePrefs.alwaysAskSaveLocation {
                     LabeledContent("Save Folder") {
                         HStack(spacing: 8) {
-                            Text(capturePrefs.saveFolderName ?? languageStore.string("Not Set"))
+                            Text(capturePrefs.saveFolderDisplayPath ?? languageStore.string("Not Set"))
                                 .foregroundStyle(capturePrefs.saveFolderName == nil ? .secondary : .primary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
+                                .help(capturePrefs.saveFolderPath ?? "")
                             Button("Choose…") {
                                 switch SlideCaptureController.selectAndPersistSaveFolder() {
                                 case .selected:
@@ -492,7 +493,13 @@ private struct SlideMenuCommands: Commands {
 
             Divider()
 
-            Button(t("Capture Screenshot")) {
+            Button(t((controller?.capture.isOverlayActive ?? false) ? "Close Capture & Export" : "Capture & Export")) {
+                controller?.capture.toggleOverlay()
+            }
+            .keyboardShortcut("e", modifiers: [.command])
+            .disabled(controller?.metadata == nil || (controller?.isLoading ?? false))
+
+            Button(t("Save Screenshot")) {
                 controller?.capture.captureNow()
             }
             .keyboardShortcut("s", modifiers: [.command])
@@ -504,24 +511,10 @@ private struct SlideMenuCommands: Commands {
             .keyboardShortcut("s", modifiers: [.command, .shift])
             .disabled(controller?.metadata == nil || !(controller?.capture.canCaptureCurrentSelection ?? false))
 
-            Button(t((controller?.capture.isOverlayActive ?? false) ? "Close Region Capture" : "Region & Fixed-Size Capture")) {
-                controller?.capture.toggleOverlay()
-            }
-            .keyboardShortcut("e", modifiers: [.command, .shift])
-            .disabled(controller?.metadata == nil || (controller?.isLoading ?? false))
-
             Button(t("Choose Screenshot Folder…")) {
                 _ = controller?.capture.chooseSaveFolder()
             }
             .disabled(controller == nil)
-
-            Divider()
-
-            Button(t("Export Snapshot…")) {
-                controller?.requestExportSheet()
-            }
-            .keyboardShortcut("e", modifiers: [.command])
-            .disabled(controller?.metadata == nil || (controller?.isLoading ?? false))
 
             Divider()
 
@@ -666,6 +659,28 @@ private struct SlideMenuCommands: Commands {
 
             Button(t("Redraw Capture Region")) {
                 controller?.capture.clearFreeRegion()
+            }
+            .disabled(
+                controller?.metadata == nil
+                    || (controller?.isLoading ?? false)
+                    || !(controller?.capture.isOverlayActive ?? false)
+                    || controller?.capture.mode != .freeRegion
+                    || !SlideCaptureGeometry.isValidFreeRegion(controller?.capture.freeRegionRectL0)
+            )
+
+            Button(t("Expand Capture Frame")) {
+                controller?.capture.resizeFreeRegion(scaleFactor: 1.15)
+            }
+            .disabled(
+                controller?.metadata == nil
+                    || (controller?.isLoading ?? false)
+                    || !(controller?.capture.isOverlayActive ?? false)
+                    || controller?.capture.mode != .freeRegion
+                    || !SlideCaptureGeometry.isValidFreeRegion(controller?.capture.freeRegionRectL0)
+            )
+
+            Button(t("Shrink Capture Frame")) {
+                controller?.capture.resizeFreeRegion(scaleFactor: 1.0 / 1.15)
             }
             .disabled(
                 controller?.metadata == nil

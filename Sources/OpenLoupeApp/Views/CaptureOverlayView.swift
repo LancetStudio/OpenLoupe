@@ -160,16 +160,17 @@ struct CaptureCanvasOverlayView: View {
 
     @ViewBuilder
     private func dimensionBadge(spec: CaptureTargetSpec, boxRect: CGRect, canvasSize: CGSize, isFixed: Bool) -> some View {
+        let fallbackW: CGFloat = min(436, max(356, canvasSize.width - OpenLoupeDesign.pageContentInset * 2))
         let effectiveRightPanel: CGRect? = {
             guard capture.isOverlayActive else { return nil }
             if !rightPanelFrame.isEmpty {
                 return rightPanelFrame
             }
-            let fallbackH: CGFloat = (capture.mode == .fixedSize ? 210 : 170)
+            let fallbackH: CGFloat = (capture.mode == .fixedSize ? 286 : (capture.mode == .viewport ? 210 : 244))
             return CGRect(
-                x: canvasSize.width - (416 + OpenLoupeDesign.pageContentInset),
+                x: max(0, canvasSize.width - (fallbackW + OpenLoupeDesign.pageContentInset)),
                 y: OpenLoupeDesign.pageContentInset,
-                width: 416,
+                width: fallbackW,
                 height: fallbackH
             )
         }()
@@ -271,9 +272,15 @@ struct CaptureFloatingControlsLayer: View {
 
     private var capture: SlideCaptureController { controller.capture }
 
+    private var adaptiveControlCardWidth: CGFloat {
+        let available = controller.canvasPointSize.width
+        guard available > 10 else { return 436 }
+        return min(436, max(356, available - OpenLoupeDesign.pageContentInset * 2))
+    }
+
     private var expectedRightPanelWidth: CGFloat {
         if rightColumnWidth > 1 { return rightColumnWidth }
-        if capture.isOverlayActive { return 416 }
+        if capture.isOverlayActive { return adaptiveControlCardWidth }
         if capture.toast != nil { return 376 }
         return 0
     }
@@ -293,8 +300,10 @@ struct CaptureFloatingControlsLayer: View {
               controller.canvasPointSize.width > 10 else {
             return .zero
         }
-        let cardW = controlCardSize.width > 1 ? controlCardSize.width : 416
-        let cardH = controlCardSize.height > 1 ? controlCardSize.height : (capture.mode == .fixedSize ? 210 : 170)
+        let cardW = controlCardSize.width > 1 ? controlCardSize.width : adaptiveControlCardWidth
+        let cardH = controlCardSize.height > 1
+            ? controlCardSize.height
+            : (capture.mode == .fixedSize ? 286 : (capture.mode == .viewport ? 210 : 244))
         let inset = OpenLoupeDesign.pageContentInset
         return CGRect(
             x: max(0, controller.canvasPointSize.width - inset - cardW),
@@ -386,12 +395,13 @@ struct CaptureFloatingControlsLayer: View {
 private struct CaptureControlCard: View {
     var controller: SlideDocumentController
 
-    @FocusState private var focusedField: DimensionField?
+    @FocusState private var focusedField: ControlField?
     @Environment(\.colorSchemeContrast) private var contrast
 
-    private enum DimensionField: Hashable {
+    private enum ControlField: Hashable {
         case width
         case height
+        case filename
     }
 
     private var capture: SlideCaptureController { controller.capture }
@@ -438,6 +448,19 @@ private struct CaptureControlCard: View {
         )
     }
 
+    private var filenameBinding: Binding<String> {
+        Binding(
+            get: { capture.customFilenameStem },
+            set: { capture.customFilenameStem = $0 }
+        )
+    }
+
+    private var adaptiveCardWidth: CGFloat {
+        let available = controller.canvasPointSize.width
+        guard available > 10 else { return 436 }
+        return min(436, max(356, available - OpenLoupeDesign.pageContentInset * 2))
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             // Row 1: Mode switcher + close button
@@ -454,117 +477,102 @@ private struct CaptureControlCard: View {
                 Button {
                     focusedField = nil
                     capture.closeOverlay()
+                    controller.focusCanvas()
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.secondary)
                 }
-                .buttonStyle(InteractiveIconButtonStyle(minWidth: 26, minHeight: 26, showsRestingFill: true))
-                .accessibilityLabel("Close Capture Bar")
-                .help("Close Capture Bar (Esc)")
+                .buttonStyle(InteractiveIconButtonStyle(minWidth: 28, minHeight: 28, showsRestingFill: true))
+                .accessibilityLabel("Close Capture & Export")
+                .help("Close Capture & Export (Esc)")
             }
 
-            // Row 2: Mode-specific settings
+            // Row 2 (& compact viewport format row): Mode-specific settings
             modeSettingsRow
 
-            Divider()
-                .opacity(0.6)
-
-            // Row 3: Format, scale bar, destination folder
-            HStack(spacing: 8) {
-                Picker("File Format", selection: formatBinding) {
-                    Text("PNG").tag(CaptureFileFormat.png)
-                    Text("TIFF").tag(CaptureFileFormat.tiff)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .controlSize(.small)
-                .frame(width: 108)
-
-                Button {
-                    capture.includeScaleBar.toggle()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: scaleBarActive ? "ruler.fill" : "ruler")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(scaleBarActive ? OpenLoupeDesign.primaryTint : Color.primary.opacity(0.75))
-                            .accessibilityHidden(true)
-                        Text("Scale Bar")
-                            .font(.caption.weight(scaleBarActive ? .semibold : .medium))
-                            .foregroundStyle(Color.primary)
-                        if scaleBarActive {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: 9.5, weight: .bold))
-                                .foregroundStyle(OpenLoupeDesign.primaryTint)
-                                .accessibilityHidden(true)
-                        }
-                    }
-                    .padding(.horizontal, 9)
-                }
-                .buttonStyle(InteractiveIconButtonStyle(minHeight: 26, showsRestingFill: true, isActive: scaleBarActive))
-                .disabled(!capture.canUseMicrons)
-                .accessibilityRepresentation {
-                    Toggle("Include Calibrated Scale Bar", isOn: Binding(
-                        get: { scaleBarActive },
-                        set: { capture.includeScaleBar = $0 }
-                    ))
-                    .disabled(!capture.canUseMicrons)
-                }
-                .help(capture.canUseMicrons ? "Include Calibrated Scale Bar" : "Slide Lacks µm/px Calibration")
-
-                Spacer(minLength: 4)
-
-                saveDestinationMenu
+            // Row 3: Format & calibrated scale bar (folded into Row 2 for compact viewport mode)
+            if capture.mode != .viewport {
+                formatAndScaleBarRow
             }
 
-            // Row 4: Action buttons (Copy, Save As, Capture)
+            // Contextual scientific accuracy notices (8192 px cap, uncalibrated fallback, small scale bar)
+            if hasContextualNotices {
+                VStack(alignment: .leading, spacing: 4) {
+                    if capture.isCurrentTargetScaledDownToLimit {
+                        Label("Scaled down to the 8192 px maximum edge.", systemImage: "info.circle")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if capture.mode == .fixedSize && capture.fixedUnit == .microns && !capture.canUseMicrons {
+                        Label("Slide lacks µm/px calibration; using fixed pixels.", systemImage: "info.circle")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if scaleBarActive && !scaleBarWillFit {
+                        Label("Output size is too small to fit a calibrated scale bar.", systemImage: "exclamationmark.triangle")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
+            // Row 4: Prominent File Name & Save Location card
+            exportDestinationSection
+
+            // Row 5: Action buttons (Copy, optional Save As…, primary Save / Save…)
             HStack(spacing: 8) {
                 Button {
-                    guard capture.hasValidFixedDimensionDrafts else { return }
-                    focusedField = nil
-                    _ = capture.commitAllFixedDimensionDrafts()
+                    guard prepareForCaptureAction() else { return }
                     capture.captureToClipboard()
                 } label: {
                     Label("Copy", systemImage: "doc.on.doc")
-                        .frame(maxWidth: .infinity)
                 }
                 .softCapsuleActionButton(controlSize: .regular)
                 .disabled(!capture.canCaptureCurrentSelection)
                 .help("Copy Screenshot to Clipboard (⇧⌘C)")
 
-                Button {
-                    guard capture.hasValidFixedDimensionDrafts else { return }
-                    focusedField = nil
-                    _ = capture.commitAllFixedDimensionDrafts()
-                    capture.captureSaveAs()
-                } label: {
-                    Image(systemName: "square.and.arrow.down")
+                if capture.usesDirectFolderSave {
+                    Button {
+                        guard prepareForCaptureAction() else { return }
+                        capture.captureSaveAs()
+                    } label: {
+                        Label("Save As…", systemImage: "square.and.arrow.down")
+                    }
+                    .softCapsuleActionButton(controlSize: .regular)
+                    .disabled(!capture.canCaptureCurrentSelection)
+                    .help("Save Screenshot As… (⇧⌘S)")
                 }
-                .softCapsuleActionButton(controlSize: .regular)
-                .disabled(!capture.canCaptureCurrentSelection)
-                .accessibilityLabel("Save Screenshot As…")
-                .help("Save Screenshot As… (⇧⌘S)")
 
                 Button {
-                    guard capture.hasValidFixedDimensionDrafts else { return }
-                    focusedField = nil
-                    _ = capture.commitAllFixedDimensionDrafts()
+                    guard prepareForCaptureAction() else { return }
                     capture.captureNow()
                 } label: {
                     Label(
-                        capture.isCapturing ? "Rendering…" : captureButtonTitle,
-                        systemImage: capture.isCapturing ? "hourglass" : "camera.fill"
+                        capture.isCapturing ? "Rendering…" : primarySaveButtonTitle,
+                        systemImage: capture.isCapturing
+                            ? "hourglass"
+                            : (capture.usesDirectFolderSave ? "camera.fill" : "square.and.arrow.down")
                     )
                     .frame(maxWidth: .infinity)
                 }
                 .prominentCapsuleActionButton(controlSize: .regular)
                 .disabled(!capture.canCaptureCurrentSelection)
-                .help("Capture Screenshot (⌘S / Return)")
+                .help(capture.usesDirectFolderSave ? "Save Screenshot (⌘S / Return)" : "Save Screenshot As… (⌘S / ⇧⌘S)")
             }
         }
         .padding(12)
-        .frame(width: 416)
+        .frame(width: adaptiveCardWidth)
         .floatingGlassCard(cornerRadius: 18)
+        .onExitCommand {
+            if focusedField == nil {
+                capture.closeOverlay()
+                controller.focusCanvas()
+            }
+        }
         .onAppear {
             capture.syncFixedDimensionDrafts()
         }
@@ -573,28 +581,122 @@ private struct CaptureControlCard: View {
         }
         .onChange(of: focusedField) { oldField, newField in
             if let oldField, oldField != newField {
-                if !capture.consumeSuppressedFixedDraftCommit() {
-                    _ = capture.commitFixedDimensionDraft(
-                        isWidth: oldField == .width,
-                        clearSnapshotIfAllValid: newField == nil
-                    )
+                switch oldField {
+                case .width, .height:
+                    if !capture.consumeSuppressedFixedDraftCommit() {
+                        let clearedFixedFocus = (newField != .width && newField != .height)
+                        _ = capture.commitFixedDimensionDraft(
+                            isWidth: oldField == .width,
+                            clearSnapshotIfAllValid: clearedFixedFocus
+                        )
+                    }
+                case .filename:
+                    if !capture.consumeSuppressedFilenameCommit() {
+                        capture.commitFilenameDraft()
+                    }
                 }
             }
-            if newField != nil {
+            if newField == .width || newField == .height {
                 capture.beginEditingFixedDimension()
+            } else if newField == .filename {
+                capture.beginEditingFilename()
             }
         }
+    }
+
+    private func prepareForCaptureAction() -> Bool {
+        guard capture.hasValidFixedDimensionDrafts else { return false }
+        let hadFilenameFocus = (focusedField == .filename)
+        focusedField = nil
+        if hadFilenameFocus {
+            capture.commitFilenameDraft()
+        } else if !capture.customFilenameStem.isEmpty {
+            capture.commitFilenameDraft()
+        }
+        if capture.mode == .fixedSize {
+            guard capture.commitAllFixedDimensionDrafts() else { return false }
+        }
+        controller.focusCanvas()
+        return true
+    }
+
+    private var hasContextualNotices: Bool {
+        capture.isCurrentTargetScaledDownToLimit
+            || (capture.mode == .fixedSize && capture.fixedUnit == .microns && !capture.canUseMicrons)
+            || (scaleBarActive && !scaleBarWillFit)
     }
 
     private var scaleBarActive: Bool {
         capture.includeScaleBar && capture.canUseMicrons
     }
 
-    private var captureButtonTitle: LocalizedStringKey {
-        if capture.alwaysAskSaveLocation {
-            return "Save…"
+    private var scaleBarWillFit: Bool {
+        guard scaleBarActive,
+              let mpp0 = controller.metadata?.micronsPerPixelX, mpp0 > 0,
+              let spec = capture.resolvedTargetSpec(requireValidDrafts: false),
+              spec.outputWidth > 0, spec.outputHeight > 0, spec.level0Rect.width > 0 else {
+            return true
         }
-        return "Capture"
+        let outputMPP = mpp0 * (Double(spec.level0Rect.width) / Double(spec.outputWidth))
+        return SlideCompositor.canFitScaleBar(
+            outputWidth: spec.outputWidth,
+            outputHeight: spec.outputHeight,
+            micronsPerPixel: outputMPP
+        )
+    }
+
+    private var primarySaveButtonTitle: LocalizedStringKey {
+        capture.usesDirectFolderSave ? "Save" : "Save…"
+    }
+
+    private var formatAndScaleBarRow: some View {
+        HStack(spacing: 8) {
+            Picker("File Format", selection: formatBinding) {
+                Text("PNG").tag(CaptureFileFormat.png)
+                Text("TIFF").tag(CaptureFileFormat.tiff)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+            .frame(width: 108)
+
+            scaleBarToggleButton
+
+            Spacer(minLength: 4)
+        }
+    }
+
+    private var scaleBarToggleButton: some View {
+        Button {
+            capture.includeScaleBar.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: scaleBarActive ? "ruler.fill" : "ruler")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(scaleBarActive ? OpenLoupeDesign.primaryTint : Color.primary.opacity(0.75))
+                    .accessibilityHidden(true)
+                Text("Scale Bar")
+                    .font(.subheadline.weight(scaleBarActive ? .semibold : .medium))
+                    .foregroundStyle(Color.primary)
+                if scaleBarActive {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(OpenLoupeDesign.primaryTint)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.horizontal, 9)
+        }
+        .buttonStyle(InteractiveIconButtonStyle(minHeight: 26, showsRestingFill: true, isActive: scaleBarActive))
+        .disabled(!capture.canUseMicrons)
+        .accessibilityRepresentation {
+            Toggle("Include Calibrated Scale Bar", isOn: Binding(
+                get: { scaleBarActive },
+                set: { capture.includeScaleBar = $0 }
+            ))
+            .disabled(!capture.canUseMicrons)
+        }
+        .help(capture.canUseMicrons ? "Include Calibrated Scale Bar" : "Slide Lacks µm/px Calibration")
     }
 
     // MARK: - Mode-Specific Row
@@ -603,32 +705,45 @@ private struct CaptureControlCard: View {
     private var modeSettingsRow: some View {
         switch capture.mode {
         case .viewport:
-            HStack(spacing: 8) {
-                Menu {
-                    ForEach([1.0, 2.0, 4.0], id: \.self) { mult in
-                        Button {
-                            capture.viewportScaleMultiplier = mult
-                        } label: {
-                            HStack {
-                                Text(viewportScaleLabel(mult))
-                                if abs(capture.viewportScaleMultiplier - mult) < 0.01 {
-                                    Image(systemName: "checkmark")
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Menu {
+                        ForEach([1.0, 2.0, 4.0], id: \.self) { mult in
+                            Button {
+                                capture.viewportScaleMultiplier = mult
+                            } label: {
+                                HStack {
+                                    Text(viewportScaleLabel(mult))
+                                    if abs(capture.viewportScaleMultiplier - mult) < 0.01 {
+                                        Image(systemName: "checkmark")
+                                    }
                                 }
                             }
                         }
+                    } label: {
+                        compactMenuPill(title: viewportScaleShortLabel(capture.viewportScaleMultiplier))
                     }
-                } label: {
-                    compactMenuPill(title: viewportScaleShortLabel(capture.viewportScaleMultiplier))
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .accessibilityLabel("Viewport Capture Resolution")
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .accessibilityLabel("Viewport Capture Resolution")
 
-                Spacer(minLength: 4)
+                    Picker("File Format", selection: formatBinding) {
+                        Text("PNG").tag(CaptureFileFormat.png)
+                        Text("TIFF").tag(CaptureFileFormat.tiff)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(width: 108)
+
+                    scaleBarToggleButton
+
+                    Spacer(minLength: 0)
+                }
 
                 if let spec = capture.resolvedTargetSpec() {
                     Text(outputSummaryText(spec))
-                        .font(.caption.monospacedDigit())
+                        .font(.subheadline.monospacedDigit())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
@@ -675,13 +790,13 @@ private struct CaptureControlCard: View {
                     .help(capture.canReturnFromSelection ? "Return to Previous View" : "Zoom to Selection")
 
                     Menu {
-                        Button("Lock in Pixels") { capture.lockFreeRegionAsFixedSize(unit: .pixels) }
+                        Button(lockPixelsMenuTitle) { capture.lockFreeRegionAsFixedSize(unit: .pixels) }
                         if capture.canUseMicrons {
-                            Button("Lock in Microns") { capture.lockFreeRegionAsFixedSize(unit: .microns) }
+                            Button(lockMicronsMenuTitle) { capture.lockFreeRegionAsFixedSize(unit: .microns) }
                         }
                     } label: {
                         Label("Lock Size", systemImage: "lock")
-                            .font(.caption.weight(.medium))
+                            .font(.subheadline.weight(.medium))
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
@@ -855,7 +970,7 @@ private struct CaptureControlCard: View {
         label: LocalizedStringKey,
         accessibilityName: String,
         text: Binding<String>,
-        field: DimensionField,
+        field: ControlField,
         hasError: Bool,
         compactWidth: Bool
     ) -> some View {
@@ -880,11 +995,13 @@ private struct CaptureControlCard: View {
                 .onSubmit {
                     if capture.commitFixedDimensionDraft(isWidth: field == .width, clearSnapshotIfAllValid: true) {
                         focusedField = nil
+                        controller.focusCanvas()
                     }
                 }
                 .onExitCommand {
                     capture.cancelFixedDimensionEditing()
                     focusedField = nil
+                    controller.focusCanvas()
                 }
         }
         .padding(.horizontal, 7)
@@ -948,84 +1065,260 @@ private struct CaptureControlCard: View {
         .help("Size Presets")
     }
 
-    private var saveDestinationMenu: some View {
-        Menu {
-            Button {
-                _ = capture.chooseSaveFolder()
-            } label: {
-                Label("Choose Save Folder…", systemImage: "folder.badge.plus")
-            }
-
-            if capture.saveFolderName != nil {
-                Button {
-                    capture.revealSaveFolderInFinder()
-                } label: {
-                    Label("Show Folder in Finder", systemImage: "arrow.up.forward.square")
-                }
-            }
-
-            Divider()
-
-            Button {
-                capture.alwaysAskSaveLocation = false
-                if capture.saveFolderName == nil {
-                    _ = capture.chooseSaveFolder()
-                }
-            } label: {
-                HStack {
-                    Text("Auto-Save to Folder")
-                    if !capture.alwaysAskSaveLocation {
-                        Image(systemName: "checkmark")
-                    }
-                }
-            }
-
-            Button {
-                capture.alwaysAskSaveLocation = true
-            } label: {
-                HStack {
-                    Text("Ask Save Location Every Time")
-                    if capture.alwaysAskSaveLocation {
-                        Image(systemName: "checkmark")
-                    }
-                }
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: capture.alwaysAskSaveLocation ? "questionmark.folder" : "folder.fill")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-                Text(destinationLabel)
-                    .font(.caption.weight(.medium))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(maxWidth: 118, alignment: .leading)
-                if !capture.alwaysAskSaveLocation && capture.savedCountThisSession > 0 {
-                    Text("\(capture.savedCountThisSession)")
-                        .font(.caption2.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Capsule().fill(Color.primary.opacity(0.12)))
-                }
-            }
-            .padding(.horizontal, 8)
-            .frame(height: 26)
-            .background(Capsule().fill(Color.primary.opacity(0.06)))
-            .contentShape(Capsule())
+    private var lockPixelsMenuTitle: String {
+        if let px = capture.previewLockFreeRegionToFixedPixels() {
+            return AppLanguageStore.shared.format("Lock in Pixels · %lld × %lld px", Int64(px.width), Int64(px.height))
         }
-        .menuStyle(.borderlessButton)
-        .frame(minWidth: 100, maxWidth: 158)
-        .accessibilityLabel(AppLanguageStore.shared.format("Screenshot Save Destination: %@", destinationLabel))
-        .help(AppLanguageStore.shared.format("Screenshot Save Destination: %@", destinationLabel))
+        return AppLanguageStore.shared.string("Lock in Pixels")
     }
 
-    private var destinationLabel: String {
-        if capture.alwaysAskSaveLocation {
-            return AppLanguageStore.shared.string("Ask Each Time")
+    private var lockMicronsMenuTitle: String {
+        if let um = capture.previewLockFreeRegionToFixedMicrons() {
+            let w = SlideCaptureGeometry.formatMicrons(um.width)
+            let h = SlideCaptureGeometry.formatMicrons(um.height)
+            return AppLanguageStore.shared.format("Lock in Microns · %@ × %@ µm", w, h)
         }
-        return capture.saveFolderName ?? AppLanguageStore.shared.string("Choose Folder…")
+        return AppLanguageStore.shared.string("Lock in Microns")
+    }
+
+    private var exportDestinationSection: some View {
+        let normalBorderOpacity: Double = (contrast == .increased) ? 0.34 : 0.14
+        let normalBorderWidth: CGFloat = (contrast == .increased) ? 1.0 : 0.75
+        let isFilenameFocused = (focusedField == .filename)
+
+        return Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 8) {
+            GridRow {
+                Text("File Name")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+
+                HStack(spacing: 4) {
+                    TextField(
+                        "File Name",
+                        text: filenameBinding,
+                        prompt: Text(verbatim: capture.defaultFilenameStem)
+                    )
+                    .textFieldStyle(.plain)
+                    .labelsHidden()
+                    .font(.callout.weight(.medium))
+                    .focused($focusedField, equals: .filename)
+                    .accessibilityLabel("File Name")
+                    .onSubmit {
+                        capture.commitFilenameDraft()
+                        focusedField = nil
+                        controller.focusCanvas()
+                    }
+                    .onExitCommand {
+                        capture.cancelFilenameEditing()
+                        focusedField = nil
+                        controller.focusCanvas()
+                    }
+
+                    if !capture.customFilenameStem.isEmpty {
+                        Button {
+                            capture.customFilenameStem = ""
+                            capture.commitFilenameDraft()
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 24, height: 24)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Clear File Name")
+                        .help("Clear File Name")
+                    }
+
+                    Text(verbatim: ".\(capture.format.fileExtension)")
+                        .font(.callout.monospacedDigit().weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.leading, 2)
+                        .accessibilityHidden(true)
+                }
+                .padding(.horizontal, 8)
+                .frame(height: 28)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.primary.opacity(contrast == .increased ? 0.09 : 0.06))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(
+                            isFilenameFocused
+                                ? OpenLoupeDesign.primaryTint.opacity(0.90)
+                                : Color.primary.opacity(normalBorderOpacity),
+                            lineWidth: isFilenameFocused ? 1.25 : normalBorderWidth
+                        )
+                )
+                .help(filenameTooltipText)
+            }
+
+            GridRow {
+                Text("Save Location")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+
+                HStack(spacing: 6) {
+                    Menu {
+                        Button {
+                            focusedField = nil
+                            _ = capture.chooseSaveFolder()
+                            controller.focusCanvas()
+                        } label: {
+                            Label(
+                                capture.hasConfiguredSaveFolder ? "Change Folder…" : "Set Folder…",
+                                systemImage: "folder.badge.plus"
+                            )
+                        }
+
+                        if capture.hasConfiguredSaveFolder {
+                            Button {
+                                capture.revealSaveFolderInFinder()
+                            } label: {
+                                Label("Show Folder in Finder", systemImage: "arrow.up.forward.square")
+                            }
+                        }
+
+                        Divider()
+
+                        Button {
+                            focusedField = nil
+                            if capture.hasConfiguredSaveFolder {
+                                capture.alwaysAskSaveLocation = false
+                            } else {
+                                _ = capture.chooseSaveFolder()
+                            }
+                            controller.focusCanvas()
+                        } label: {
+                            HStack {
+                                Text("Auto-Save to Folder")
+                                if capture.usesDirectFolderSave {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+
+                        Button {
+                            focusedField = nil
+                            capture.alwaysAskSaveLocation = true
+                            controller.focusCanvas()
+                        } label: {
+                            HStack {
+                                Text("Ask Save Location Every Time")
+                                if !capture.usesDirectFolderSave {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: capture.usesDirectFolderSave ? "folder.fill" : "questionmark.folder")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(OpenLoupeDesign.primaryTint)
+                                .accessibilityHidden(true)
+
+                            Text(locationDisplayText)
+                                .font(.callout.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                            if capture.usesDirectFolderSave && capture.savedCountThisSession > 0 {
+                                Text("\(capture.savedCountThisSession)")
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Capsule().fill(Color.primary.opacity(0.10)))
+                            }
+
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .accessibilityHidden(true)
+                        }
+                        .padding(.horizontal, 8)
+                        .frame(height: 28)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color.primary.opacity(contrast == .increased ? 0.08 : 0.05))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(normalBorderOpacity), lineWidth: normalBorderWidth)
+                        )
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .frame(maxWidth: .infinity)
+                    .accessibilityLabel(AppLanguageStore.shared.format("Screenshot Save Destination: %@", locationDisplayText))
+                    .help(locationTooltipText)
+
+                    Button {
+                        focusedField = nil
+                        _ = capture.chooseSaveFolder()
+                        controller.focusCanvas()
+                    } label: {
+                        Text(locationActionTitle)
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .softCapsuleActionButton(controlSize: .small)
+                    .fixedSize()
+                    .help("Choose Save Folder…")
+
+                    if capture.usesDirectFolderSave {
+                        Button {
+                            capture.revealSaveFolderInFinder()
+                        } label: {
+                            Image(systemName: "arrow.up.forward.square")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(InteractiveIconButtonStyle(minWidth: 28, minHeight: 28, showsRestingFill: true))
+                        .accessibilityLabel("Show Folder in Finder")
+                        .help("Show Folder in Finder")
+                    }
+                }
+            }
+        }
+        .padding(9)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(Color.primary.opacity(contrast == .increased ? 0.06 : 0.035))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(Color.primary.opacity(contrast == .increased ? 0.24 : 0.09), lineWidth: 0.75)
+        )
+    }
+
+    private var filenameTooltipText: String {
+        if capture.usesDirectFolderSave {
+            return AppLanguageStore.shared.string("Same names auto-number inside the folder and never overwrite existing files.")
+        }
+        return AppLanguageStore.shared.string("Pre-fills the file name in the Save dialog; you can rename or choose any folder there.")
+    }
+
+    private var locationDisplayText: String {
+        if capture.usesDirectFolderSave, let display = capture.saveFolderDisplayPath {
+            return display
+        }
+        return AppLanguageStore.shared.string("Ask Each Time")
+    }
+
+    private var locationTooltipText: String {
+        if capture.usesDirectFolderSave, let full = capture.saveFolderFullPath, !full.isEmpty {
+            return AppLanguageStore.shared.format("Screenshot Save Destination: %@", full)
+        }
+        return AppLanguageStore.shared.string("Ask Save Location Every Time")
+    }
+
+    private var locationActionTitle: LocalizedStringKey {
+        capture.usesDirectFolderSave ? "Change…" : "Set Folder…"
     }
 
     private func compactMenuPill(title: String) -> some View {

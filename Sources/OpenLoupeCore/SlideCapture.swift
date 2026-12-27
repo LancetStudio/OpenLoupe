@@ -1545,6 +1545,19 @@ public enum SlideCaptureGeometry {
         return path
     }
 
+    /// Abbreviates paths inside the active macOS user's home directory (`/Users/<username>/...` -> `~/...`)
+    /// without mislabeling sibling directories such as `/Users/Shared/...` or another user's home.
+    /// Works consistently inside App Sandbox where `NSHomeDirectory()` points to the container directory.
+    public static func abbreviateUserHomePath(_ path: String, username: String = NSUserName()) -> String {
+        let url = URL(fileURLWithPath: path).standardizedFileURL
+        let comps = url.pathComponents
+        if !username.isEmpty, comps.count >= 3, comps[0] == "/", comps[1] == "Users", comps[2] == username {
+            let rest = comps.dropFirst(3)
+            return rest.isEmpty ? "~" : "~/" + rest.joined(separator: "/")
+        }
+        return url.path
+    }
+
     private static func sequentialFilenameSeed(
         in directoryURL: URL,
         stem: String,
