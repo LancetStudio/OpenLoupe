@@ -10,13 +10,13 @@
       "internalID" : "8F4E29A1-6C10-4D32-9B8A-11E502000001",
       "localizations" : [
         {
-          "description" : "免费试用 OpenLoupe 全部功能 3 天，不自动扣费。",
-          "displayName" : "3 天试用",
+          "description" : "免费试用全部功能 3 天，不自动扣费。",
+          "displayName" : "3 天免费试用",
           "locale" : "zh_CN"
         },
         {
-          "description" : "Try all OpenLoupe features free for 3 days on Mac.",
-          "displayName" : "3-day Trial",
+          "description" : "Full access for 3 days. No automatic charge.",
+          "displayName" : "3-Day Free Trial",
           "locale" : "en_US"
         }
       ],
@@ -25,17 +25,17 @@
       "type" : "NonConsumable"
     },
     {
-      "displayPrice" : "68.00",
+      "displayPrice" : "38.00",
       "familyShareable" : false,
       "internalID" : "8F4E29A1-6C10-4D32-9B8A-11E502000002",
       "localizations" : [
         {
-          "description" : "一次购买，永久解锁 OpenLoupe 全部功能。",
+          "description" : "一次购买，永久解锁全部功能。",
           "displayName" : "永久解锁",
           "locale" : "zh_CN"
         },
         {
-          "description" : "One-time purchase to unlock all features on Mac.",
+          "description" : "One-time purchase to unlock all features permanently.",
           "displayName" : "Lifetime Unlock",
           "locale" : "en_US"
         }

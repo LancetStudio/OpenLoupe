@@ -157,9 +157,9 @@ public enum SlideCompositor {
             let reqDS = max(1.0, max(Double(visRect.width), Double(visRect.height)) / 1536.0)
             let candidateLevel = reader.bestLevel(forDownsample: min(reqDS, 4.0))
             let lx0 = visRect.minX / candidateLevel.downsample
-            let ly0 = visRect.minY / candidateLevel.downsample
+            let ly0 = visRect.minY / candidateLevel.downsampleY
             let lx1 = visRect.maxX / candidateLevel.downsample
-            let ly1 = visRect.maxY / candidateLevel.downsample
+            let ly1 = visRect.maxY / candidateLevel.downsampleY
             let minCol = max(0, Int(floor(lx0 / Double(candidateLevel.tileWidth))))
             let maxCol = min(candidateLevel.tilesX - 1, Int(floor((lx1 - 1e-6) / Double(candidateLevel.tileWidth))))
             let minRow = max(0, Int(floor(ly0 / Double(candidateLevel.tileHeight))))
@@ -708,9 +708,9 @@ public enum SlideCompositor {
 
         // Transform Level-0 rect into `level` pixel coordinates
         let lx0 = rectInLevel0.minX / level.downsample
-        let ly0 = rectInLevel0.minY / level.downsample
+        let ly0 = rectInLevel0.minY / level.downsampleY
         let lx1 = rectInLevel0.maxX / level.downsample
-        let ly1 = rectInLevel0.maxY / level.downsample
+        let ly1 = rectInLevel0.maxY / level.downsampleY
 
         let minCol = max(0, Int(floor(lx0 / Double(level.tileWidth))))
         let maxCol = min(level.tilesX - 1, Int(floor((lx1 - 1e-6) / Double(level.tileWidth))))
@@ -733,20 +733,37 @@ public enum SlideCompositor {
             let scaleX = (lx1 - lx0) / Double(outW)
             let scaleY = (ly1 - ly0) / Double(outH)
 
-            if meta.colorMode == .brightfieldRGB {
+            // Restrict the filter's source before reducing a tile. The same crop must
+            // be used in every output band or a band edge becomes a sampling seam.
+            func clippedTile(col: Int, row: Int, tile: DecodedTile) -> (x: Int, y: Int, w: Int, h: Int, offset: Int)? {
+                let tx = col * level.tileWidth, ty = row * level.tileHeight
+                let x = max(tx, Int(floor(lx0))), y = max(ty, Int(floor(ly0)))
+                let right = min(tx + tile.width, level.width, Int(ceil(lx1)))
+                let bottom = min(ty + tile.height, level.height, Int(ceil(ly1)))
+                guard x < right, y < bottom else { return nil }
+                return (x, y, right - x, bottom - y, (y - ty) * tile.width + x - tx)
+            }
+
+            // When one pixel covers much of a tile, sampling a single tile
+            // at its center can omit whole neighbors. Integrate before display mapping.
+            let spansX = level.tilesX > 1 && scaleX >= max(2, Double(level.tileWidth) / 2)
+            let spansY = level.tilesY > 1 && scaleY >= max(2, Double(level.tileHeight) / 2)
+            if spansX || spansY {
+                try await renderAreaAverage(reader: reader, level: level, settings: channelSettings,
+                                            columns: minCol...maxCol, rows: minRow...maxRow,
+                                            x: lx0, y: ly0, sx: scaleX, sy: scaleY,
+                                            output: &outRGBA, width: outW, height: outH)
+            } else if meta.colorMode == .brightfieldRGB {
                 for row in minRow...maxRow {
                     for col in minCol...maxCol {
                         try Task.checkCancellation()
                         guard let tile = try await reader.readTile(level: level.index, col: col, row: row, planeGroup: 0),
                               case .rgba8(let tw, let th, let tData) = tile else { continue }
-                        let validW = min(tw, max(0, level.width - col * level.tileWidth))
-                        let validH = min(th, max(0, level.height - row * level.tileHeight))
-                        guard validW > 0, validH > 0 else { continue }
+                        guard let crop = clippedTile(col: col, row: row, tile: tile) else { continue }
                         blitRGBATile(
-                            tileData: tData, tileW: tw, tileH: th,
-                            validW: validW, validH: validH,
-                            tileOriginX: Double(col * level.tileWidth),
-                            tileOriginY: Double(row * level.tileHeight),
+                            tileData: tData.dropFirst(4 * crop.offset), tileW: tw, tileH: th,
+                            validW: crop.w, validH: crop.h,
+                            tileOriginX: Double(crop.x), tileOriginY: Double(crop.y),
                             lx0: lx0, ly0: ly0, scaleX: scaleX, scaleY: scaleY,
                             outRGBA: &outRGBA, outW: outW, outH: outH
                         )
@@ -826,22 +843,18 @@ public enum SlideCompositor {
                                         }
                                     }
                                     guard let tile = tileOpt else { continue }
-                                    let validW = min(tile.width, max(0, level.width - col * level.tileWidth))
-                                    let validH = min(tile.height, max(0, level.height - row * level.tileHeight))
-                                    guard validW > 0, validH > 0 else { continue }
-                                    let tileOriginX = Double(col * level.tileWidth)
-                                    let tileOriginY = Double(row * level.tileHeight)
+                                    guard let crop = clippedTile(col: col, row: row, tile: tile) else { continue }
                                     for (ch, setting) in pairs {
                                         guard let plane = tile.channelPlane(componentIndex: ch.componentIndex) else { continue }
                                         accumulateFluorescenceTile(
-                                            planeData: plane.data,
+                                            planeData: plane.data.dropFirst(crop.offset * (plane.bitDepth > 8 ? 2 : 1)),
                                             bitDepth: plane.bitDepth,
                                             tileW: tile.width,
                                             tileH: tile.height,
-                                            validW: validW,
-                                            validH: validH,
-                                            tileOriginX: tileOriginX,
-                                            tileOriginY: tileOriginY,
+                                            validW: crop.w,
+                                            validH: crop.h,
+                                            tileOriginX: Double(crop.x),
+                                            tileOriginY: Double(crop.y),
                                             lx0: lx0, ly0: ly0, scaleX: scaleX, scaleY: scaleY,
                                             setting: setting,
                                             accumRGB: &accumRGB,
@@ -905,14 +918,39 @@ public enum SlideCompositor {
         return cgImage
     }
 
+    /// Encode the physical span of the actual crop, independent of whether
+    /// the user chose a visible scale bar. Rounding can differ between axes.
+    public static func encodeImageData(_ image: CGImage, asTIFF: Bool, metadata: SlideMetadata, rectInLevel0: CGRect) throws -> Data {
+        var properties: CFDictionary?
+        if asTIFF, let mx = metadata.micronsPerPixelX {
+            let my = metadata.micronsPerPixelY ?? mx
+            let x = 25_400 * Double(image.width) / (rectInLevel0.width * mx)
+            let y = 25_400 * Double(image.height) / (rectInLevel0.height * my)
+            if x.isFinite, y.isFinite, x > 0, y > 0, x <= Double(UInt32.max), y <= Double(UInt32.max) {
+                properties = [
+                    kCGImagePropertyDPIWidth: x, kCGImagePropertyDPIHeight: y,
+                    kCGImagePropertyTIFFDictionary: [
+                        kCGImagePropertyTIFFXResolution: x, kCGImagePropertyTIFFYResolution: y,
+                        kCGImagePropertyTIFFResolutionUnit: 2
+                    ] as [CFString: Any]
+                ] as [CFString: Any] as CFDictionary
+            }
+        }
+        return try encodeImageData(image, asTIFF: asTIFF, properties: properties)
+    }
+
     /// Encodes a `CGImage` losslessly into in-memory PNG or TIFF `Data` (e.g. for clipboard copy).
     public static func encodeImageData(_ image: CGImage, asTIFF: Bool = false) throws -> Data {
+        try encodeImageData(image, asTIFF: asTIFF, properties: nil)
+    }
+
+    private static func encodeImageData(_ image: CGImage, asTIFF: Bool, properties: CFDictionary?) throws -> Data {
         let typeID: CFString = asTIFF ? (UTType.tiff.identifier as CFString) : (UTType.png.identifier as CFString)
         let mutableData = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(mutableData as CFMutableData, typeID, 1, nil) else {
             throw SlideError.ioFailure(OpenLoupeLocalization.string("Cannot create in-memory image encoder."))
         }
-        CGImageDestinationAddImage(dest, image, nil)
+        CGImageDestinationAddImage(dest, image, properties)
         guard CGImageDestinationFinalize(dest) else {
             throw SlideError.ioFailure(OpenLoupeLocalization.string("Failed to encode lossless image data."))
         }
@@ -999,6 +1037,113 @@ public enum SlideCompositor {
     }
 
     // MARK: - Private Pixel Blitters
+
+    /// Integrate exact source-pixel overlap across tile boundaries, band by band.
+    /// Missing tiles contribute background. Never allocate a level-sized mosaic.
+    private static func renderAreaAverage(
+        reader: any SlideReader, level: PyramidLevel, settings: [ChannelDisplaySetting],
+        columns: ClosedRange<Int>, rows: ClosedRange<Int>, x: Double, y: Double, sx: Double, sy: Double,
+        output: inout Data, width: Int, height: Int
+    ) async throws {
+        let meta = reader.metadata
+        let rgb = meta.colorMode == .brightfieldRGB
+        let visible = meta.channels.compactMap { ch -> (SlideChannel, ChannelDisplaySetting)? in
+            guard let setting = settings.first(where: { $0.id == ch.id }), setting.isVisible else { return nil }
+            return (ch, setting)
+        }
+        let groups = Dictionary(grouping: visible, by: { $0.0.planeGroup })
+        let keys = rgb ? [0] : groups.keys.sorted()
+        let maxPlanes = rgb ? 3 : (groups.values.map(\.count).max() ?? 1)
+        let band = max(1, min(512, (48 * 1024 * 1024) / (width * (16 + 4 * maxPlanes))))
+        let background = meta.backgroundColor
+        for start in stride(from: 0, to: height, by: band) {
+            let end = min(start + band, height)
+            let count = width * (end - start)
+            let first = max(rows.lowerBound, Int(floor((y + Double(start) * sy) / Double(level.tileHeight))))
+            let last = min(rows.upperBound, Int(ceil((y + Double(end) * sy) / Double(level.tileHeight))) - 1)
+            guard first <= last else { continue }
+            var colors = Array(repeating: rgb ? background : SIMD3<Float>.zero, count: count)
+            for key in keys {
+                let channels = groups[key] ?? []
+                var sums = Array(repeating: [Float](repeating: 0, count: count), count: rgb ? 3 : channels.count)
+                for row in first...last {
+                    for col in columns {
+                        try Task.checkCancellation()
+                        guard let tile = try await reader.readTile(level: level.index, col: col, row: row, planeGroup: key) else { continue }
+                        let tx = col * level.tileWidth, ty = row * level.tileHeight
+                        let w = min(tile.width, level.width - tx), h = min(tile.height, level.height - ty)
+                        for c in sums.indices {
+                            let data: Data, pitch: Int, offset: Int, baseline: Float
+                            if rgb {
+                                guard case .rgba8(_, _, let rgba) = tile else { continue }
+                                (data, pitch, offset, baseline) = (rgba, 4, c, background[c])
+                            } else {
+                                guard let plane = tile.channelPlane(componentIndex: channels[c].0.componentIndex) else { continue }
+                                (data, pitch, offset, baseline) = (plane.data, plane.bitDepth > 8 ? 2 : 1, 0, 0)
+                            }
+                            integratePlane(data, pitch: pitch, offset: offset, baseline: baseline,
+                                           stride: tile.width, validW: w, validH: h, x: x - Double(tx), y: y - Double(ty),
+                                           sx: sx, sy: sy, sums: &sums[c], width: width, start: start, end: end)
+                        }
+                    }
+                }
+                for c in sums.indices {
+                    if rgb {
+                        for i in colors.indices { colors[i][c] += sums[c][i] }
+                    } else {
+                        let setting = channels[c].1
+                        let range = max(setting.maxLevel - setting.minLevel, 1e-5)
+                        let gamma = 1 / max(setting.gamma, 0.05)
+                        for i in colors.indices {
+                            let value = min(1, max(0, (sums[c][i] - setting.minLevel) / range))
+                            colors[i] += setting.color * (abs(gamma - 1) < 0.001 ? value : powf(value, gamma))
+                        }
+                    }
+                }
+            }
+            output.withUnsafeMutableBytes { (out: UnsafeMutableRawBufferPointer) in
+                for i in colors.indices {
+                    for c in 0..<3 {
+                        out[4 * (start * width + i) + c] = UInt8((min(1, max(0, colors[i][c])) * 255).rounded())
+                    }
+                }
+            }
+        }
+    }
+
+    private static func integratePlane(
+        _ data: Data, pitch: Int, offset: Int, baseline: Float, stride: Int, validW: Int, validH: Int,
+        x: Double, y: Double, sx: Double, sy: Double, sums: inout [Float], width: Int, start: Int, end: Int
+    ) {
+        let left = max(0, Int(floor(-x / sx))), right = min(width, Int(ceil((Double(validW) - x) / sx)))
+        let top = max(start, Int(floor(-y / sy))), bottom = min(end, Int(ceil((Double(validH) - y) / sy)))
+        guard left < right, top < bottom, data.count >= stride * validH * pitch else { return }
+        let peak = pitch == 2 ? 65535.0 : 255.0
+        data.withUnsafeBytes { (src: UnsafeRawBufferPointer) in
+            for j in top..<bottom {
+                let y0 = max(0, y + Double(j) * sy), y1 = min(Double(validH), y + Double(j + 1) * sy)
+                guard y0 < y1 else { continue }
+                for i in left..<right {
+                    let x0 = max(0, x + Double(i) * sx), x1 = min(Double(validW), x + Double(i + 1) * sx)
+                    guard x0 < x1 else { continue }
+                    var total = 0.0
+                    for v in Int(y0)..<Int(ceil(y1)) {
+                        var rowSum = 0.0
+                        for u in Int(x0)..<Int(ceil(x1)) {
+                            let p = (v * stride + u) * pitch + offset
+                            let sample = pitch == 2 ? Int(src[p]) + 256 * Int(src[p + 1]) : Int(src[p])
+                            let weight = min(x1, Double(u + 1)) - max(x0, Double(u))
+                            rowSum += Double(sample) * weight
+                        }
+                        total += rowSum * (min(y1, Double(v + 1)) - max(y0, Double(v)))
+                    }
+                    let area = (x1 - x0) * (y1 - y0)
+                    sums[(j - start) * width + i] += Float((total / peak - Double(baseline) * area) / (sx * sy))
+                }
+            }
+        }
+    }
+
 
     /// Reduce only minified axes before bilinear sampling. Keep the original tile's
     /// footprint so rounded dimensions cannot move shared edges or include TIFF padding.
@@ -1216,22 +1361,40 @@ public enum SlideCompositor {
         }
     }
 
-    private static func drawScaleBar(on image: CGImage, micronsPerPixel: Double, darkBackground: Bool) -> CGImage? {
-        let w = image.width
-        let h = image.height
-        let colorSpace = outputColorSpace
-        guard let ctx = CGContext(
-            data: nil,
-            width: w,
-            height: h,
-            bitsPerComponent: 8,
-            bytesPerRow: w * 4,
-            space: colorSpace,
-            bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return nil }
+    private struct ScaleBarLayout {
+        let barPixels: Double
+        let ctLine: CTLine
+        let textW: Double
+        let descent: Double
+        let pad: Double
+        let barHeight: Double
+        let padY: Double
+        let gap: Double
+        let pillW: Double
+        let pillH: Double
+        let fgColor: CGColor
+    }
 
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+    /// Returns `true` when an exported image of `(outputWidth, outputHeight)` at `micronsPerPixel`
+    /// has enough room to draw the calibrated scale-bar pill without clipping or crowding.
+    public static func canFitScaleBar(
+        outputWidth: Int,
+        outputHeight: Int,
+        micronsPerPixel: Double?
+    ) -> Bool {
+        guard let mpp = micronsPerPixel, mpp.isFinite, mpp > 0,
+              outputWidth > 0, outputHeight > 0 else {
+            return false
+        }
+        return scaleBarLayout(width: outputWidth, height: outputHeight, micronsPerPixel: mpp, darkBackground: false) != nil
+    }
 
+    private static func scaleBarLayout(
+        width w: Int,
+        height h: Int,
+        micronsPerPixel: Double,
+        darkBackground: Bool
+    ) -> ScaleBarLayout? {
         let minEdge = Double(min(w, h))
         let targetBarPx: Double
         if w < 320 {
@@ -1270,32 +1433,71 @@ public enum SlideCompositor {
         let pillW = contentW + padX * 2.0
         let pillH = barHeight + gap + textH + padY * 2.0
         guard pillW + pad * 2.0 <= Double(w), pillH + pad * 2.0 <= Double(h) else {
+            return nil
+        }
+
+        return ScaleBarLayout(
+            barPixels: bar.pixels,
+            ctLine: ctLine,
+            textW: textW,
+            descent: Double(descent),
+            pad: pad,
+            barHeight: barHeight,
+            padY: padY,
+            gap: gap,
+            pillW: pillW,
+            pillH: pillH,
+            fgColor: fgColor
+        )
+    }
+
+    private static func drawScaleBar(on image: CGImage, micronsPerPixel: Double, darkBackground: Bool) -> CGImage? {
+        let w = image.width
+        let h = image.height
+        guard let layout = scaleBarLayout(
+            width: w,
+            height: h,
+            micronsPerPixel: micronsPerPixel,
+            darkBackground: darkBackground
+        ) else {
             return image
         }
+        let colorSpace = outputColorSpace
+        guard let ctx = CGContext(
+            data: nil,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: colorSpace,
+            bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
 
         // Semi-transparent pill background for guaranteed contrast (bottom-left CGContext origin)
         let bgAlpha: CGFloat = darkBackground ? 0.65 : 0.78
         let bgGray: CGFloat = darkBackground ? 0.05 : 1.0
         ctx.setFillColor(CGColor(red: bgGray, green: bgGray, blue: bgGray, alpha: bgAlpha))
-        let pillRect = CGRect(x: pad, y: pad, width: pillW, height: pillH)
-        let cornerRadius = min(10.0, pillH * 0.25)
+        let pillRect = CGRect(x: layout.pad, y: layout.pad, width: layout.pillW, height: layout.pillH)
+        let cornerRadius = min(10.0, layout.pillH * 0.25)
         let path = CGPath(roundedRect: pillRect, cornerWidth: cornerRadius, cornerHeight: cornerRadius, transform: nil)
         ctx.addPath(path)
         ctx.fillPath()
 
         // Scale bar rectangle centered horizontally at bottom inside the pill
-        ctx.setFillColor(fgColor)
-        let barX = pad + (pillW - bar.pixels) * 0.5
-        let barY = pad + padY
-        ctx.fill(CGRect(x: barX, y: barY, width: bar.pixels, height: barHeight))
+        ctx.setFillColor(layout.fgColor)
+        let barX = layout.pad + (layout.pillW - layout.barPixels) * 0.5
+        let barY = layout.pad + layout.padY
+        ctx.fill(CGRect(x: barX, y: barY, width: layout.barPixels, height: layout.barHeight))
 
         // Crisp numeric label centered horizontally directly above the scale bar
         ctx.saveGState()
         ctx.textMatrix = .identity
-        let textX = pad + (pillW - textW) * 0.5
-        let textY = barY + barHeight + gap + Double(descent)
+        let textX = layout.pad + (layout.pillW - layout.textW) * 0.5
+        let textY = barY + layout.barHeight + layout.gap + layout.descent
         ctx.textPosition = CGPoint(x: textX, y: textY)
-        CTLineDraw(ctLine, ctx)
+        CTLineDraw(layout.ctLine, ctx)
         ctx.restoreGState()
 
         return ctx.makeImage()

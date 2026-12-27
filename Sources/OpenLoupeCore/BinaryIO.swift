@@ -22,18 +22,23 @@ public final class RandomAccessFile: @unchecked Sendable {
                 throw SlideError.fileNotFound(url)
             }
             let message = String(cString: strerror(err))
-            throw SlideError.ioFailure("Cannot open '\(url.lastPathComponent)': \(message) (errno \(err))")
+            throw SlideError.ioFailure(
+                OpenLoupeLocalization.format("Cannot open '%@': %@", url.lastPathComponent, message)
+            )
         }
 
         var st = stat()
         guard fstat(fd, &st) == 0 else {
-            let err = errno
             Darwin.close(fd)
-            throw SlideError.ioFailure("fstat failed for '\(url.lastPathComponent)': errno \(err)")
+            throw SlideError.ioFailure(
+                OpenLoupeLocalization.format("Cannot read file size for '%@'.", url.lastPathComponent)
+            )
         }
         guard st.st_size >= 0 else {
             Darwin.close(fd)
-            throw SlideError.ioFailure("Negative file size for '\(url.lastPathComponent)'")
+            throw SlideError.ioFailure(
+                OpenLoupeLocalization.format("Cannot read file size for '%@'.", url.lastPathComponent)
+            )
         }
         self.fd = fd
         self.fileSize = UInt64(st.st_size)
@@ -41,13 +46,17 @@ public final class RandomAccessFile: @unchecked Sendable {
 
     public func read(offset: UInt64, length: Int) throws -> Data {
         guard length >= 0 else {
-            throw SlideError.ioFailure("Negative read length \(length)")
+            throw SlideError.ioFailure(
+                OpenLoupeLocalization.format("Read out of bounds in '%@'.", url.lastPathComponent)
+            )
         }
         if length == 0 {
             return Data()
         }
         guard offset <= fileSize, UInt64(length) <= fileSize - offset else {
-            throw SlideError.ioFailure("Read out of bounds in '\(url.lastPathComponent)': offset=\(offset) length=\(length) fileSize=\(fileSize)")
+            throw SlideError.ioFailure(
+                OpenLoupeLocalization.format("Read out of bounds in '%@'.", url.lastPathComponent)
+            )
         }
 
         var data = Data(count: length)
@@ -59,11 +68,15 @@ public final class RandomAccessFile: @unchecked Sendable {
                 if n > 0 {
                     totalRead += n
                 } else if n == 0 {
-                    throw SlideError.ioFailure("Unexpected EOF in '\(url.lastPathComponent)' at offset \(offset + UInt64(totalRead))")
+                    throw SlideError.ioFailure(
+                        OpenLoupeLocalization.format("Unexpected end of file in '%@'.", url.lastPathComponent)
+                    )
                 } else {
                     if errno == EINTR { continue }
                     let message = String(cString: strerror(errno))
-                    throw SlideError.ioFailure("pread failed in '\(url.lastPathComponent)': \(message)")
+                    throw SlideError.ioFailure(
+                        OpenLoupeLocalization.format("Failed to read '%@': %@", url.lastPathComponent, message)
+                    )
                 }
             }
         }
@@ -97,14 +110,14 @@ public struct BinarySlice: Sendable {
 
     public func readUInt8(at offset: Int) throws -> UInt8 {
         guard offset >= 0, offset < data.count else {
-            throw SlideError.ioFailure("Out-of-bounds UInt8 read at \(offset) (size \(data.count))")
+            throw SlideError.ioFailure(OpenLoupeLocalization.string("Unexpected end of binary data."))
         }
         return data[data.startIndex + offset]
     }
 
     public func readUInt16(at offset: Int) throws -> UInt16 {
-        guard offset >= 0, offset + 2 <= data.count else {
-            throw SlideError.ioFailure("Out-of-bounds UInt16 read at \(offset) (size \(data.count))")
+        guard offset >= 0, offset <= data.count, data.count - offset >= 2 else {
+            throw SlideError.ioFailure(OpenLoupeLocalization.string("Unexpected end of binary data."))
         }
         let i = data.startIndex + offset
         let b0 = UInt16(data[i])
@@ -117,8 +130,8 @@ public struct BinarySlice: Sendable {
     }
 
     public func readUInt32(at offset: Int) throws -> UInt32 {
-        guard offset >= 0, offset + 4 <= data.count else {
-            throw SlideError.ioFailure("Out-of-bounds UInt32 read at \(offset) (size \(data.count))")
+        guard offset >= 0, offset <= data.count, data.count - offset >= 4 else {
+            throw SlideError.ioFailure(OpenLoupeLocalization.string("Unexpected end of binary data."))
         }
         let i = data.startIndex + offset
         let b0 = UInt32(data[i])
@@ -137,8 +150,8 @@ public struct BinarySlice: Sendable {
     }
 
     public func readUInt64(at offset: Int) throws -> UInt64 {
-        guard offset >= 0, offset + 8 <= data.count else {
-            throw SlideError.ioFailure("Out-of-bounds UInt64 read at \(offset) (size \(data.count))")
+        guard offset >= 0, offset <= data.count, data.count - offset >= 8 else {
+            throw SlideError.ioFailure(OpenLoupeLocalization.string("Unexpected end of binary data."))
         }
         let lo = UInt64(try readUInt32(at: offset))
         let hi = UInt64(try readUInt32(at: offset + 4))

@@ -8,6 +8,7 @@ struct CaptureCanvasOverlayView: View {
     var controller: SlideDocumentController
     var rightPanelFrame: CGRect = .zero
     @State private var flashOpacity: Double = 0.0
+    @State private var measuredBadgeSize: CGSize = CGSize(width: 220, height: 26)
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
@@ -88,7 +89,7 @@ struct CaptureCanvasOverlayView: View {
             .position(x: visualRect.midX, y: visualRect.midY)
 
         Rectangle()
-            .stroke(isFixed ? OpenLoupeDesign.primaryTint : Color.white, lineWidth: 1.5)
+            .stroke(Color.white, lineWidth: 1.5)
             .frame(width: visualW, height: visualH)
             .position(x: visualRect.midX, y: visualRect.midY)
 
@@ -149,7 +150,7 @@ struct CaptureCanvasOverlayView: View {
                 .fill(Color.white)
                 .overlay(
                     Circle()
-                        .stroke(OpenLoupeDesign.primaryTint, lineWidth: 1.5)
+                        .stroke(Color.black, lineWidth: 1.5)
                 )
                 .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
                 .frame(width: size, height: size)
@@ -175,7 +176,7 @@ struct CaptureCanvasOverlayView: View {
         let pos = SlideCaptureGeometry.dimensionBadgePosition(
             boxRect: boxRect,
             canvasSize: canvasSize,
-            badgeSize: CGSize(width: 220, height: 26),
+            badgeSize: measuredBadgeSize,
             rightPanelFrame: effectiveRightPanel
         )
 
@@ -199,6 +200,14 @@ struct CaptureCanvasOverlayView: View {
                 .overlay(Capsule().stroke(Color.white.opacity(reduceTransparency ? 0.36 : 0.22), lineWidth: 0.75))
         )
         .shadow(color: .black.opacity(0.28), radius: 4, y: 1)
+        .onGeometryChange(for: CGSize.self) { proxy in
+            proxy.size
+        } action: { newSize in
+            if newSize.width > 10 && newSize.height > 10 &&
+                (abs(measuredBadgeSize.width - newSize.width) > 0.5 || abs(measuredBadgeSize.height - newSize.height) > 0.5) {
+                measuredBadgeSize = newSize
+            }
+        }
         .position(x: pos.x, y: pos.y)
     }
 
@@ -656,19 +665,26 @@ private struct CaptureControlCard: View {
                     Spacer(minLength: 4)
 
                     Button {
-                        capture.lockFreeRegionAsFixedSize()
+                        capture.toggleSelectionFocus()
                     } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "lock")
-                                .font(.system(size: 10, weight: .semibold))
-                                .accessibilityHidden(true)
-                            Text("Lock Size")
-                                .font(.caption.weight(.medium))
-                        }
-                        .foregroundStyle(OpenLoupeDesign.primaryTint)
-                        .padding(.horizontal, 9)
+                        Label(capture.canReturnFromSelection ? "Return to Previous View" : "Zoom to Selection",
+                              systemImage: capture.canReturnFromSelection ? "arrow.uturn.backward" : "plus.magnifyingglass")
+                            .labelStyle(.iconOnly)
                     }
-                    .buttonStyle(InteractiveIconButtonStyle(minHeight: 26, isActive: true))
+                    .buttonStyle(InteractiveIconButtonStyle(minWidth: 26, minHeight: 26, showsRestingFill: true))
+                    .help(capture.canReturnFromSelection ? "Return to Previous View" : "Zoom to Selection")
+
+                    Menu {
+                        Button("Lock in Pixels") { capture.lockFreeRegionAsFixedSize(unit: .pixels) }
+                        if capture.canUseMicrons {
+                            Button("Lock in Microns") { capture.lockFreeRegionAsFixedSize(unit: .microns) }
+                        }
+                    } label: {
+                        Label("Lock Size", systemImage: "lock")
+                            .font(.caption.weight(.medium))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
                     .help("Lock Current Dimensions for Consistent Capture")
 
                     Button {
@@ -688,10 +704,17 @@ private struct CaptureControlCard: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .accessibilityHidden(true)
-                    Text("Drag on the slide to draw a box · Hold Shift for square")
+                    Text("Drag to select · Hold Shift for a square")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button("Create Box") {
+                        capture.createCenteredFreeRegion()
+                    }
+                    .softCapsuleActionButton(controlSize: .small)
+                    .fixedSize()
                 }
                 .frame(minHeight: 26)
             }
@@ -993,9 +1016,9 @@ private struct CaptureControlCard: View {
             .contentShape(Capsule())
         }
         .menuStyle(.borderlessButton)
-        .fixedSize()
+        .frame(minWidth: 100, maxWidth: 158)
         .accessibilityLabel(AppLanguageStore.shared.format("Screenshot Save Destination: %@", destinationLabel))
-        .help("Auto-Save Destination Folder for Consecutive Screenshots")
+        .help(AppLanguageStore.shared.format("Screenshot Save Destination: %@", destinationLabel))
     }
 
     private var destinationLabel: String {
@@ -1031,7 +1054,7 @@ private struct CaptureControlCard: View {
         switch mult {
         case 1.0: return AppLanguageStore.shared.string("1× Screen Resolution")
         case 2.0: return AppLanguageStore.shared.string("2× High-DPI")
-        default: return AppLanguageStore.shared.string("4× Publication")
+        default: return AppLanguageStore.shared.string("4× Resolution")
         }
     }
 
@@ -1043,8 +1066,8 @@ private struct CaptureControlCard: View {
         switch preset {
         case .screen1x: return AppLanguageStore.shared.string("1× Screen Resolution")
         case .screen2x: return AppLanguageStore.shared.string("2× High-DPI")
-        case .screen4x: return AppLanguageStore.shared.string("4× Publication")
-        case .native1to1: return AppLanguageStore.shared.string("Native 1:1 Pixels")
+        case .screen4x: return AppLanguageStore.shared.string("4× Resolution")
+        case .native1to1: return AppLanguageStore.shared.string("Actual Pixels (1:1)")
         }
     }
 
@@ -1059,7 +1082,7 @@ private struct CaptureControlCard: View {
 
     private func micronsPresetLabel(_ preset: MicronsResolutionPreset) -> String {
         switch preset {
-        case .native1to1: return AppLanguageStore.shared.string("Native 1:1 Pixels")
+        case .native1to1: return AppLanguageStore.shared.string("Actual Pixels (1:1)")
         case .longEdge1024: return AppLanguageStore.shared.string("Long Edge 1024 px")
         case .longEdge2048: return AppLanguageStore.shared.string("Long Edge 2048 px")
         case .longEdge4096: return AppLanguageStore.shared.string("Long Edge 4096 px")
@@ -1100,7 +1123,7 @@ private struct CaptureToastCard: View {
             } else {
                 Image(systemName: toast.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                     .font(.title3)
-                    .foregroundStyle(toast.isError ? .red : .green)
+                    .foregroundStyle(toast.isError ? Color.orange : Color.green)
                     .frame(width: 30, height: 30)
                     .accessibilityHidden(true)
             }

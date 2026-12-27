@@ -1,4 +1,8 @@
+#if os(macOS)
 import AppKit
+#else
+import UIKit
+#endif
 import Metal
 import MetalKit
 import OpenLoupeCore
@@ -6,6 +10,26 @@ import QuartzCore
 import SwiftUI
 import simd
 
+#if os(iOS)
+struct SlideMetalCanvasView: UIViewRepresentable {
+    let controller: SlideDocumentController
+
+    func makeUIView(context: Context) -> SlideMetalMTKView {
+        SlideMetalMTKView(frame: .zero, device: MTLCreateSystemDefaultDevice(), controller: controller)
+    }
+
+    func updateUIView(_ view: SlideMetalMTKView, context: Context) {
+        view.syncWithController(
+            slideGeneration: controller.slideGeneration,
+            tileDecodeRetryTick: controller.tileDecodeRetryTick
+        )
+    }
+
+    static func dismantleUIView(_ view: SlideMetalMTKView, coordinator: ()) {
+        view.dismantle()
+    }
+}
+#else
 struct SlideMetalCanvasView: NSViewRepresentable {
     var controller: SlideDocumentController
 
@@ -17,10 +41,17 @@ struct SlideMetalCanvasView: NSViewRepresentable {
 
     func updateNSView(_ nsView: SlideMetalMTKView, context: Context) {
         nsView.syncWithController(
-            slideGeneration: controller.slideGeneration
+            slideGeneration: controller.slideGeneration,
+            tileDecodeRetryTick: controller.tileDecodeRetryTick
         )
     }
+
+    static func dismantleNSView(_ nsView: SlideMetalMTKView, coordinator: ()) {
+        nsView.dismantle()
+    }
 }
+
+#endif
 
 /// On-demand (`isPaused = true`) Metal tile renderer with:
 /// - 0% idle CPU/GPU usage
@@ -56,6 +87,10 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         var _pad0: Int32 = 0
         var _pad1: Int32 = 0
         var _pad2: Int32 = 0
+    }
+
+    private struct SolidColorUniforms {
+        var color: SIMD4<Float>
     }
 
     private enum PackPixelFormat: Sendable {
@@ -97,13 +132,15 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
     private enum TileLoadOutcome: Sendable {
         case hit([PreparedPack])
         case empty
-        case failed
+        case cancelled
+        case failed(any Error)
     }
 
     private let controller: SlideDocumentController
     private var commandQueue: MTLCommandQueue?
     private var brightfieldPipeline: MTLRenderPipelineState?
     private var fluorescencePipeline: MTLRenderPipelineState?
+    private var solidColorPipeline: MTLRenderPipelineState?
     private var linearSampler: MTLSamplerState?
 
     private var gpuTextures: [GPUTextureKey: GPUTextureEntry] = [:]
@@ -112,18 +149,27 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
     private var overviewFallbackSourceID: ObjectIdentifier?
     private var overviewFallbackByteCost: Int = 0
     private let maxGPUTextureBytes: Int
-    private let maxConcurrentTileLoads: Int = 36
+    #if os(iOS)
+    private let maxConcurrentTileLoads = 4
+    private var pinchAnchor: CGPoint?
+    #else
+    private let maxConcurrentTileLoads = 36
+    #endif
     private var textureTick: UInt64 = 0
 
     private var inFlightKeys = Set<TileKey>()
     private var emptyKeys = Set<TileKey>()
+    private var failedTileAttempts: [TileKey: Int] = [:]
+    private var permanentlyFailedKeys = Set<TileKey>()
     private var protectedTileKeys = Set<TileKey>()
     private var activeTasks: [TileKey: (id: UUID, task: Task<Void, Never>)] = [:]
     /// Counts every tile load task actually running off-main until completion (never decremented early on cancel).
     private var activeBackgroundLoadCount: Int = 0
     private var hadThrottledTiles = false
     private var lastSyncedSlideGeneration: UInt64 = 0
+    private var lastSyncedRetryTick: UInt64 = 0
 
+    #if os(macOS)
     private enum DragInteraction {
         case panSlide(lastViewPoint: NSPoint)
         case drawFreeRegion(startLevel0: CGPoint)
@@ -135,16 +181,33 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
     private var pointerTrackingArea: NSTrackingArea?
     private var accessibilityNotifyTask: Task<Void, Never>?
     private var lastAnnouncedAccessibilityValue: String?
+    #endif
 
     init(frame frameRect: CGRect, device: MTLDevice?, controller: SlideDocumentController) {
         self.controller = controller
+        #if os(iOS)
+        self.lastSyncedSlideGeneration = controller.slideGeneration
+        // Leave room for the drawable, decoded tiles, export and other foreground apps.
+        let mib = 1024 * 1024
+        self.maxGPUTextureBytes = min(192 * mib, max(96 * mib, Int(ProcessInfo.processInfo.physicalMemory / 40)))
+        #else
         let recommendedBytes = Int(device?.recommendedMaxWorkingSetSize ?? 0)
         let dynamicBudget = recommendedBytes > 0 ? (recommendedBytes / 5) : (512 * 1024 * 1024)
         self.maxGPUTextureBytes = min(1024 * 1024 * 1024, max(512 * 1024 * 1024, dynamicBudget))
+        #endif
         super.init(frame: frameRect, device: device)
 
         self.colorPixelFormat = .bgra8Unorm
+        #if os(macOS)
         self.colorspace = SlideCompositor.outputColorSpace
+        #else
+        (layer as? CAMetalLayer)?.colorspace = SlideCompositor.outputColorSpace
+        installTouchControls()
+        registerForTraitChanges([UITraitDisplayScale.self, UITraitUserInterfaceStyle.self]) { (view: SlideMetalMTKView, _: UITraitCollection) in
+            view.setNeedsLayout()
+            view.invalidateCanvas()
+        }
+        #endif
         self.framebufferOnly = true
         self.isPaused = true
         self.enableSetNeedsDisplay = true
@@ -153,7 +216,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
 
         setupMetalPipelines()
         controller.attachCanvasRenderHook { [weak self] in
-            self?.needsDisplay = true
+            self?.invalidateCanvas()
         }
     }
 
@@ -205,6 +268,22 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         flDesc.colorAttachments[0].destinationAlphaBlendFactor = .one
         self.fluorescencePipeline = try? device.makeRenderPipelineState(descriptor: flDesc)
 
+        // Solid-color pipeline (alpha blended) for exact slide backdrop & hairline boundary framing
+        if let solidFrag = library.makeFunction(name: "solidColorFragment") {
+            let solidDesc = MTLRenderPipelineDescriptor()
+            solidDesc.vertexFunction = vert
+            solidDesc.fragmentFunction = solidFrag
+            solidDesc.colorAttachments[0].pixelFormat = colorPixelFormat
+            solidDesc.colorAttachments[0].isBlendingEnabled = true
+            solidDesc.colorAttachments[0].rgbBlendOperation = .add
+            solidDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+            solidDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+            solidDesc.colorAttachments[0].alphaBlendOperation = .add
+            solidDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+            solidDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+            self.solidColorPipeline = try? device.makeRenderPipelineState(descriptor: solidDesc)
+        }
+
         // Anisotropic trilinear sampler paired with hardware GPU mipmaps
         let sampDesc = MTLSamplerDescriptor()
         sampDesc.minFilter = .linear
@@ -216,21 +295,65 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         self.linearSampler = device.makeSamplerState(descriptor: sampDesc)
     }
 
-    func syncWithController(slideGeneration: UInt64) {
+    func syncWithController(slideGeneration: UInt64, tileDecodeRetryTick: UInt64) {
         controller.attachCanvasRenderHook { [weak self] in
-            self?.needsDisplay = true
+            self?.invalidateCanvas()
         }
-        syncBackingScaleAndDrawableSize()
         if slideGeneration != lastSyncedSlideGeneration {
             lastSyncedSlideGeneration = slideGeneration
+            lastSyncedRetryTick = tileDecodeRetryTick
             clearGPUCache()
-            needsDisplay = true
+            invalidateCanvas()
+        } else if tileDecodeRetryTick != lastSyncedRetryTick {
+            lastSyncedRetryTick = tileDecodeRetryTick
+            failedTileAttempts.removeAll()
+            permanentlyFailedKeys.removeAll()
+            invalidateCanvas()
         }
     }
 
+    func dismantle() {
+        #if os(iOS)
+        NotificationCenter.default.removeObserver(self)
+        #endif
+        delegate = nil
+        clearGPUCache()
+        releaseDrawables()
+    }
+
+    private var isDarkAppearance: Bool {
+        #if os(iOS)
+        traitCollection.userInterfaceStyle == .dark
+        #else
+        effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        #endif
+    }
+
+    private func workspaceSurroundClearColor(for colorMode: SlideColorMode?) -> MTLClearColor {
+        if colorMode == .fluorescenceMultiChannel {
+            // Subtle dark-slate surround distinguishes pure-black fluorescence slide bounds from void.
+            return MTLClearColor(red: 0.055, green: 0.055, blue: 0.065, alpha: 1.0)
+        }
+        if isDarkAppearance {
+            // Neutral dark charcoal surround avoids glaring full-screen #FFFFFF in Dark Mode.
+            return MTLClearColor(red: 0.09, green: 0.09, blue: 0.102, alpha: 1.0)
+        }
+        // Subtle cool-gray surround in Light Mode frames brightfield white glass cleanly.
+        return MTLClearColor(red: 0.925, green: 0.925, blue: 0.941, alpha: 1.0)
+    }
+
+    private func invalidateCanvas() {
+        setNeedsDisplay(bounds)
+    }
+
     private func syncBackingScaleAndDrawableSize() {
+        #if os(iOS)
+        let windowScale = window.map { $0.traitCollection.displayScale }
+        let scale = max(1, windowScale ?? traitCollection.displayScale)
+        #else
         let windowScale = window?.backingScaleFactor
         let scale = max(1.0, windowScale ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+        #endif
         if let metalLayer = layer as? CAMetalLayer, abs(metalLayer.contentsScale - scale) > 0.01 {
             metalLayer.contentsScale = scale
         }
@@ -241,22 +364,31 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                 drawableSize = CGSize(width: expectedW, height: expectedH)
             }
         }
-        // Only sync display backing scale to controller when attached to an actual NSWindow;
-        // avoids clobbering a secondary monitor's scale with NSScreen.main while detached.
+        // Only publish the attached window's scale, never a fallback from another display.
         if let windowScale {
             controller.updateBackingScaleFactor(Double(max(1.0, windowScale)))
         }
     }
 
     private func clearGPUCache() {
+        #if os(macOS)
         dragInteraction = nil
         accessibilityNotifyTask?.cancel()
         accessibilityNotifyTask = nil
         lastAnnouncedAccessibilityValue = nil
+        #else
+        pinchAnchor = nil
+        if frameDrag?.generation == controller.slideGeneration {
+            controller.capture.isDraggingSelection = false
+        }
+        frameDrag = nil
+        #endif
         for entry in activeTasks.values { entry.task.cancel() }
         activeTasks.removeAll()
         inFlightKeys.removeAll()
         emptyKeys.removeAll()
+        failedTileAttempts.removeAll()
+        permanentlyFailedKeys.removeAll()
         protectedTileKeys.removeAll()
         hadThrottledTiles = false
         gpuTextures.removeAll()
@@ -266,6 +398,181 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         overviewFallbackByteCost = 0
     }
 
+    #if os(iOS)
+    // A pan recognizer crosses a movement threshold before .began. Keep the touch-down
+    // position so a finger starting on a handle never gets mistaken for a new selection.
+    private final class CanvasPan: UIPanGestureRecognizer {
+        private(set) var origin: CGPoint?
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+            if origin == nil { origin = touches.first?.location(in: view) }
+            super.touchesBegan(touches, with: event)
+        }
+
+        override func reset() {
+            super.reset()
+            origin = nil
+        }
+    }
+
+    private func installTouchControls() {
+        isMultipleTouchEnabled = true
+        let pan = CanvasPan(target: self, action: #selector(drag(_:)))
+        pan.maximumNumberOfTouches = 1
+        pan.allowedScrollTypesMask = .all
+        let pinch = UIPinchGestureRecognizer(target: self, action: #selector(magnifySlide(_:)))
+        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(zoomAtPoint(_:)))
+        doubleTap.numberOfTapsRequired = 2
+        let tap = UITapGestureRecognizer(target: self, action: #selector(toggleControls))
+        tap.require(toFail: doubleTap)
+        for gesture in [pan, pinch, doubleTap, tap] {
+            addGestureRecognizer(gesture)
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(handleMemoryWarning),
+                                               name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(releaseResources),
+                                               name: UIApplication.didEnterBackgroundNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(redrawOnActivation),
+                                               name: UIApplication.didBecomeActiveNotification, object: nil)
+    }
+
+    @objc func releaseResources() {
+        clearGPUCache()
+        releaseDrawables()
+        // A retiring canvas shares its controller with the replacement view.
+        guard lastSyncedSlideGeneration == controller.slideGeneration else { return }
+        let cache = controller.tileCache
+        let reader = controller.reader
+        Task {
+            await cache.removeAll()
+            await reader?.purgeDecodedImages()
+        }
+    }
+
+    @objc private func handleMemoryWarning() {
+        releaseResources()
+        invalidateCanvas()
+    }
+
+    @objc private func redrawOnActivation() {
+        invalidateCanvas()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        setNeedsLayout()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        syncBackingScaleAndDrawableSize()
+        controller.updateCanvasSize(bounds.size)
+        invalidateCanvas()
+    }
+
+    private struct FrameDrag {
+        let start: CGPoint
+        let box: CGRect?
+        let handle: CaptureHandle?
+        let originalRegion: CGRect?
+        let pixelOffset: CGSize
+        let micronCenter: CGPoint?
+        let generation: UInt64
+    }
+
+    private var frameDrag: FrameDrag?
+
+    @objc private func drag(_ gesture: CanvasPan) {
+        let capture = controller.capture
+        let delta = gesture.translation(in: self)
+        if gesture.state == .began {
+            frameDrag = nil
+            let point = gesture.location(in: self)
+            let start = gesture.origin ?? CGPoint(x: point.x - delta.x, y: point.y - delta.y)
+            if gesture.numberOfTouches == 1, controller.showHUD, capture.isOverlayActive, !controller.isLoading {
+                let box = capture.activeSelectionViewRect
+                let handle = box.flatMap {
+                    SlideCaptureGeometry.hitTestHandle(pointInView: start, boxInView: $0,
+                        resizable: capture.mode == .freeRegion, handleRadius: min(22, min($0.width, $0.height) / 3))
+                }
+                // Once a box exists, an outside drag pans. Redraw explicitly clears the box.
+                if handle != nil || (capture.mode == .freeRegion && box == nil) {
+                    frameDrag = FrameDrag(start: start, box: box, handle: handle, originalRegion: capture.freeRegionRectL0,
+                                          pixelOffset: capture.fixedPixelCenterOffset, micronCenter: capture.fixedMicronsCenterL0,
+                                          generation: controller.slideGeneration)
+                    capture.isDraggingSelection = true
+                }
+            }
+        }
+        let cancelled = gesture.state == .cancelled || gesture.state == .failed
+        defer {
+            if gesture.state == .ended || cancelled {
+                capture.isDraggingSelection = false
+                frameDrag = nil
+            }
+        }
+        guard let drag = frameDrag else {
+            // Indirect trackpad scrolling has zero touches.
+            if !cancelled, gesture.numberOfTouches <= 1 {
+                controller.pan(deltaViewPoints: CGSize(width: delta.x, height: delta.y))
+                gesture.setTranslation(.zero, in: self)
+            }
+            return
+        }
+        guard capture.isDraggingSelection, drag.generation == controller.slideGeneration else { return }
+        if cancelled {
+            capture.freeRegionRectL0 = drag.originalRegion
+            capture.fixedPixelCenterOffset = drag.pixelOffset
+            capture.fixedMicronsCenterL0 = drag.micronCenter
+            return
+        }
+
+        let location = gesture.location(in: self)
+        let translation = CGSize(width: location.x - drag.start.x, height: location.y - drag.start.y)
+        let point = CGPoint(x: min(max(0, location.x), bounds.width),
+                            y: min(max(0, location.y), bounds.height))
+        let rect: CGRect
+        if let handle = drag.handle, let original = drag.box {
+            if handle == .inside {
+                rect = SlideCaptureGeometry.movedFrame(original, translation: translation, canvas: bounds.size)
+                if capture.mode == .fixedSize, let current = capture.activeSelectionViewRect {
+                    capture.moveActiveBoxByViewDelta(dxPoints: rect.midX - current.midX, dyPoints: rect.midY - current.midY)
+                    return
+                }
+            } else {
+                rect = SlideCaptureGeometry.resizedRect(initialRect: original, handle: handle, currentPoint: point, minEdge: 12)
+            }
+        } else {
+            rect = CGRect(x: drag.start.x, y: drag.start.y, width: point.x - drag.start.x, height: point.y - drag.start.y).standardized
+        }
+        let region = SlideCaptureGeometry.viewRectToLevel0(rect,
+            visibleLevel0Rect: controller.viewport.visibleLevel0Rect(viewSize: bounds.size), viewportScale: controller.viewport.scale)
+        capture.freeRegionRectL0 = min(rect.width, rect.height) >= 6 && SlideCaptureGeometry.isValidFreeRegion(region)
+            ? region : drag.originalRegion
+    }
+
+    @objc private func magnifySlide(_ gesture: UIPinchGestureRecognizer) {
+        guard gesture.numberOfTouches == 2, gesture.state == .began || gesture.state == .changed else {
+            pinchAnchor = nil
+            return
+        }
+        let point = gesture.location(in: self)
+        let previous = pinchAnchor ?? point
+        pinchAnchor = point
+        controller.pinch(by: gesture.scale, from: previous, to: point)
+        gesture.scale = 1
+    }
+
+    @objc private func zoomAtPoint(_ gesture: UITapGestureRecognizer) {
+        controller.zoom(by: 2, anchorInView: gesture.location(in: self))
+    }
+
+    @objc private func toggleControls() {
+        // Never hide chrome while an interactive capture frame overlay is active.
+        guard !controller.capture.isOverlayActive else { return }
+        controller.showHUD.toggle()
+    }
+    #else
     // MARK: - Layout, Accessibility & Mouse / Trackpad / Keyboard Gestures
 
     override var acceptsFirstResponder: Bool { true }
@@ -319,7 +626,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         let hasDisallowed = !flags.intersection([.option, .control]).isEmpty
         if hasCommand && !hasDisallowed && event.charactersIgnoringModifiers == "+" {
             controller.zoomIn()
-            needsDisplay = true
+            invalidateCanvas()
             scheduleAccessibilityValueChanged()
             return true
         }
@@ -329,13 +636,18 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         syncBackingScaleAndDrawableSize()
-        needsDisplay = true
+        invalidateCanvas()
     }
 
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
         syncBackingScaleAndDrawableSize()
-        needsDisplay = true
+        invalidateCanvas()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        invalidateCanvas()
     }
 
     override func layout() {
@@ -344,7 +656,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         let newSize = bounds.size
         if newSize.width > 10 && newSize.height > 10 {
             controller.updateCanvasSize(newSize)
-            needsDisplay = true
+            invalidateCanvas()
         }
     }
 
@@ -462,22 +774,22 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
             switch event.keyCode {
             case 123: // Left arrow: pan view left (content moves right)
                 controller.pan(deltaViewPoints: CGSize(width: step, height: 0))
-                needsDisplay = true
+                invalidateCanvas()
                 scheduleAccessibilityValueChanged()
                 return
             case 124: // Right arrow: pan view right (content moves left)
                 controller.pan(deltaViewPoints: CGSize(width: -step, height: 0))
-                needsDisplay = true
+                invalidateCanvas()
                 scheduleAccessibilityValueChanged()
                 return
             case 125: // Down arrow: pan view down (content moves up)
                 controller.pan(deltaViewPoints: CGSize(width: 0, height: -step))
-                needsDisplay = true
+                invalidateCanvas()
                 scheduleAccessibilityValueChanged()
                 return
             case 126: // Up arrow: pan view up (content moves down)
                 controller.pan(deltaViewPoints: CGSize(width: 0, height: step))
-                needsDisplay = true
+                invalidateCanvas()
                 scheduleAccessibilityValueChanged()
                 return
             default:
@@ -559,7 +871,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         if event.clickCount == 2 {
             let factor = event.modifierFlags.contains(.shift) ? 0.5 : 2.0
             controller.zoom(by: factor, anchorInView: topLeftPt)
-            needsDisplay = true
+            invalidateCanvas()
             scheduleAccessibilityValueChanged()
             return
         }
@@ -578,7 +890,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
             let dy = -(cur.y - prev.y) // NSView y grows upward; slide y grows downward
             dragInteraction = .panSlide(lastViewPoint: cur)
             controller.pan(deltaViewPoints: CGSize(width: dx, height: dy))
-            needsDisplay = true
+            invalidateCanvas()
 
         case .drawFreeRegion(let startL0):
             let visL0 = controller.viewport.visibleLevel0Rect(viewSize: bounds.size)
@@ -659,7 +971,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         let pt = convert(event.locationInWindow, from: nil)
         let topLeftPt = CGPoint(x: pt.x, y: bounds.height - pt.y)
         controller.zoom(by: factor, anchorInView: topLeftPt)
-        needsDisplay = true
+        invalidateCanvas()
         scheduleAccessibilityValueChanged()
     }
 
@@ -668,26 +980,31 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         let topLeftPt = CGPoint(x: pt.x, y: bounds.height - pt.y)
         let factor = max(0.2, 1.0 + Double(event.magnification))
         controller.zoom(by: factor, anchorInView: topLeftPt)
-        needsDisplay = true
+        invalidateCanvas()
         scheduleAccessibilityValueChanged()
     }
+
+    #endif
 
     // MARK: - MTKViewDelegate
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
-        needsDisplay = true
+        invalidateCanvas()
     }
 
     func draw(in view: MTKView) {
-        syncBackingScaleAndDrawableSize()
+        #if os(iOS)
+        // The overview mipmaps and render pass are encoded synchronously on the main actor.
+        guard let scene = window?.windowScene,
+              scene.activationState == .foregroundActive || scene.activationState == .foregroundInactive else {
+            return
+        }
+        #endif
         guard let commandQueue,
               let descriptor = currentRenderPassDescriptor,
               let drawable = currentDrawable else { return }
 
-        let bg = controller.metadata?.backgroundColor ?? SIMD3<Float>(0.11, 0.11, 0.12)
-        descriptor.colorAttachments[0].clearColor = MTLClearColor(
-            red: Double(bg.x), green: Double(bg.y), blue: Double(bg.z), alpha: 1.0
-        )
+        descriptor.colorAttachments[0].clearColor = workspaceSurroundClearColor(for: controller.metadata?.colorMode)
         descriptor.colorAttachments[0].loadAction = .clear
         descriptor.colorAttachments[0].storeAction = .store
 
@@ -749,9 +1066,9 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         let gpuFrameBudget = Int(Double(maxGPUTextureBytes) * 0.85)
 
         var lx0 = visL0.minX / level.downsample
-        var ly0 = visL0.minY / level.downsample
+        var ly0 = visL0.minY / level.downsampleY
         var lx1 = visL0.maxX / level.downsample
-        var ly1 = visL0.maxY / level.downsample
+        var ly1 = visL0.maxY / level.downsampleY
         var minCol = max(0, Int(floor(lx0 / Double(level.tileWidth))))
         var maxCol = min(level.tilesX - 1, Int(floor((lx1 - 1e-6) / Double(level.tileWidth))))
         var minRow = max(0, Int(floor(ly0 / Double(level.tileHeight))))
@@ -768,9 +1085,9 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
             if estBytes <= gpuFrameBudget { break }
             level = meta.levels[level.index + 1]
             lx0 = visL0.minX / level.downsample
-            ly0 = visL0.minY / level.downsample
+            ly0 = visL0.minY / level.downsampleY
             lx1 = visL0.maxX / level.downsample
-            ly1 = visL0.maxY / level.downsample
+            ly1 = visL0.maxY / level.downsampleY
             minCol = max(0, Int(floor(lx0 / Double(level.tileWidth))))
             maxCol = min(level.tilesX - 1, Int(floor((lx1 - 1e-6) / Double(level.tileWidth))))
             minRow = max(0, Int(floor(ly0 / Double(level.tileHeight))))
@@ -784,8 +1101,10 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         let levelPixelsToViewport = level.downsample * pixelsPerLevel0
         // At exact 1:1 physical pixel parity, snap the shared slide origin to integer pixels across
         // all tiles so single-pixel structures never suffer half-texel linear softening without jumping during micro-zoom.
-        let isExact1To1 = abs(levelPixelsToViewport - 1.0) < 1e-5
+        let verticalScale = level.downsampleY * pixelsPerLevel0
+        let isExact1To1 = abs(levelPixelsToViewport - 1.0) < 1e-5 && abs(verticalScale - 1.0) < 1e-5
         let renderScale = isExact1To1 ? 1.0 : levelPixelsToViewport
+        let renderScaleY = isExact1To1 ? 1.0 : verticalScale
         let renderLX0 = isExact1To1 ? lx0.rounded() : lx0
         let renderLY0 = isExact1To1 ? ly0.rounded() : ly0
         let viewportSizeVec = SIMD2<Float>(Float(viewW), Float(viewH))
@@ -852,6 +1171,42 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
             }
         }
 
+        // Frame the exact slide bounds over the neutral workspace surround with a subtle 1pt border
+        // and the slide's true optical backdrop (white for brightfield, pure black for fluorescence).
+        if let solidPipeline = solidColorPipeline {
+            let slideRect = tileScreenRect(
+                tx: 0, ty: 0,
+                validW: Double(level.width), validH: Double(level.height),
+                lx0: renderLX0, ly0: renderLY0,
+                scale: renderScale, scaleY: renderScaleY
+            )
+            let borderPx = Float(max(1.0, backingScale))
+            let borderRect = SIMD4<Float>(
+                slideRect.x - borderPx,
+                slideRect.y - borderPx,
+                slideRect.z + borderPx,
+                slideRect.w + borderPx
+            )
+            let borderColor: SIMD4<Float> = (meta.colorMode == .fluorescenceMultiChannel || isDarkAppearance)
+                ? SIMD4<Float>(1.0, 1.0, 1.0, 0.16)
+                : SIMD4<Float>(0.0, 0.0, 0.0, 0.12)
+            let slideBG = SIMD4<Float>(meta.backgroundColor.x, meta.backgroundColor.y, meta.backgroundColor.z, 1.0)
+            let unitUV = SIMD4<Float>(0, 0, 1, 1)
+
+            encoder.setRenderPipelineState(solidPipeline)
+            var borderVU = TileVertexUniforms(tileRect: borderRect, uvRect: unitUV, viewportSize: viewportSizeVec)
+            var borderU = SolidColorUniforms(color: borderColor)
+            encoder.setVertexBytes(&borderVU, length: MemoryLayout<TileVertexUniforms>.stride, index: 0)
+            encoder.setFragmentBytes(&borderU, length: MemoryLayout<SolidColorUniforms>.stride, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
+
+            var bgVU = TileVertexUniforms(tileRect: slideRect, uvRect: unitUV, viewportSize: viewportSizeVec)
+            var bgU = SolidColorUniforms(color: slideBG)
+            encoder.setVertexBytes(&bgVU, length: MemoryLayout<TileVertexUniforms>.stride, index: 0)
+            encoder.setFragmentBytes(&bgU, length: MemoryLayout<SolidColorUniforms>.stride, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
+        }
+
         if meta.colorMode == .brightfieldRGB {
             guard let pipeline = brightfieldPipeline else { return }
             encoder.setRenderPipelineState(pipeline)
@@ -901,7 +1256,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
 
                     let screenRect = tileScreenRect(
                         tx: tx, ty: ty, validW: validW, validH: validH,
-                        lx0: renderLX0, ly0: renderLY0, scale: renderScale
+                        lx0: renderLX0, ly0: renderLY0, scale: renderScale, scaleY: renderScaleY
                     )
                     var vu = TileVertexUniforms(tileRect: screenRect, uvRect: uvRect, viewportSize: viewportSizeVec)
                     let uvBounds = SIMD4<Float>(uvRect.x, uvRect.y, uvRect.x + uvRect.z, uvRect.y + uvRect.w)
@@ -930,7 +1285,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
 
                     let screenRect = tileScreenRect(
                         tx: tx, ty: ty, validW: validW, validH: validH,
-                        lx0: renderLX0, ly0: renderLY0, scale: renderScale
+                        lx0: renderLX0, ly0: renderLY0, scale: renderScale, scaleY: renderScaleY
                     )
 
                     let targetDraws = resolveAtomicFluorescenceCellAtTarget(
@@ -1079,16 +1434,16 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
     ) -> [(ChannelDisplaySetting, Int, MTLTexture, SIMD4<Float>, Float)]? {
         guard (targetLevel.index + 1) < meta.levels.count else { return nil }
         let tileL0X0 = Double(col * targetLevel.tileWidth) * targetLevel.downsample
-        let tileL0Y0 = Double(row * targetLevel.tileHeight) * targetLevel.downsample
+        let tileL0Y0 = Double(row * targetLevel.tileHeight) * targetLevel.downsampleY
         let tileL0W = validW * targetLevel.downsample
-        let tileL0H = validH * targetLevel.downsample
+        let tileL0H = validH * targetLevel.downsampleY
 
         for ancIdx in (targetLevel.index + 1)..<meta.levels.count {
             let ancLevel = meta.levels[ancIdx]
             let ax0 = tileL0X0 / ancLevel.downsample
-            let ay0 = tileL0Y0 / ancLevel.downsample
+            let ay0 = tileL0Y0 / ancLevel.downsampleY
             let aw = tileL0W / ancLevel.downsample
-            let ah = tileL0H / ancLevel.downsample
+            let ah = tileL0H / ancLevel.downsampleY
             let ancCol = Int(floor(ax0 / Double(ancLevel.tileWidth)))
             let ancRow = Int(floor(ay0 / Double(ancLevel.tileHeight)))
             let texelScale = Float(ancLevel.downsample * pixelsPerLevel0)
@@ -1240,16 +1595,16 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
 
         // Look up closest resident coarser pyramid ancestor covering this cell
         let tileL0X0 = Double(targetKey.col * targetLevel.tileWidth) * targetLevel.downsample
-        let tileL0Y0 = Double(targetKey.row * targetLevel.tileHeight) * targetLevel.downsample
+        let tileL0Y0 = Double(targetKey.row * targetLevel.tileHeight) * targetLevel.downsampleY
         let tileL0W = validW * targetLevel.downsample
-        let tileL0H = validH * targetLevel.downsample
+        let tileL0H = validH * targetLevel.downsampleY
 
         for ancIdx in (targetLevel.index + 1)..<meta.levels.count {
             let ancLevel = meta.levels[ancIdx]
             let ax0 = tileL0X0 / ancLevel.downsample
-            let ay0 = tileL0Y0 / ancLevel.downsample
+            let ay0 = tileL0Y0 / ancLevel.downsampleY
             let aw = tileL0W / ancLevel.downsample
-            let ah = tileL0H / ancLevel.downsample
+            let ah = tileL0H / ancLevel.downsampleY
 
             let ancCol = Int(floor(ax0 / Double(ancLevel.tileWidth)))
             let ancRow = Int(floor(ay0 / Double(ancLevel.tileHeight)))
@@ -1280,12 +1635,12 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
 
     private func tileScreenRect(
         tx: Double, ty: Double, validW: Double, validH: Double,
-        lx0: Double, ly0: Double, scale: Double
+        lx0: Double, ly0: Double, scale: Double, scaleY: Double
     ) -> SIMD4<Float> {
         let x0 = Float((tx - lx0) * scale)
-        let y0 = Float((ty - ly0) * scale)
+        let y0 = Float((ty - ly0) * scaleY)
         let x1 = Float((tx + validW - lx0) * scale)
-        let y1 = Float((ty + validH - ly0) * scale)
+        let y1 = Float((ty + validH - ly0) * scaleY)
         return SIMD4<Float>(x0, y0, x1, y1)
     }
 
@@ -1415,36 +1770,38 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         validW: Int,
         validH: Int
     ) async -> TileLoadOutcome {
-        if Task.isCancelled { return .failed }
+        if Task.isCancelled { return .cancelled }
         if let cached = await cache.tile(for: key) {
-            if Task.isCancelled { return .failed }
+            if Task.isCancelled { return .cancelled }
             let packs = preparePacks(from: cached, validW: validW, validH: validH)
             return packs.isEmpty ? .empty : .hit(packs)
         }
         do {
-            if Task.isCancelled { return .failed }
+            if Task.isCancelled { return .cancelled }
             let loaded = try await reader.readTile(
                 level: key.level,
                 col: key.col,
                 row: key.row,
                 planeGroup: key.planeGroup
             )
-            if Task.isCancelled { return .failed }
+            if Task.isCancelled { return .cancelled }
             if let loaded {
                 await cache.insert(loaded, for: key)
-                if Task.isCancelled { return .failed }
+                if Task.isCancelled { return .cancelled }
                 let packs = preparePacks(from: loaded, validW: validW, validH: validH)
                 return packs.isEmpty ? .empty : .hit(packs)
             } else {
                 return .empty
             }
+        } catch is CancellationError {
+            return .cancelled
         } catch {
-            return .failed
+            return .failed(error)
         }
     }
 
     private func scheduleTileLoad(reader: any SlideReader, key: TileKey, validW: Int, validH: Int, generation: UInt64) {
-        guard protectedTileKeys.contains(key) else { return }
+        guard protectedTileKeys.contains(key), !permanentlyFailedKeys.contains(key) else { return }
         guard activeBackgroundLoadCount < maxConcurrentTileLoads else {
             hadThrottledTiles = true
             return
@@ -1454,7 +1811,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         let cache = controller.tileCache
         let taskID = UUID()
 
-        let task = Task {
+        let task = Task { [weak self] in
             let outcome = await Self.loadAndPrepareTile(
                 reader: reader,
                 cache: cache,
@@ -1463,7 +1820,8 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                 validH: validH
             )
 
-            await MainActor.run {
+            await MainActor.run { [weak self] in
+                guard let self else { return }
                 self.activeBackgroundLoadCount = max(0, self.activeBackgroundLoadCount - 1)
                 if self.activeTasks[key]?.id == taskID {
                     self.activeTasks.removeValue(forKey: key)
@@ -1474,43 +1832,78 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                     // Even if an old-generation or cancelled tile exits, wake any throttled loads on the active slide.
                     if shouldWakeThrottled {
                         self.hadThrottledTiles = false
-                        self.needsDisplay = true
+                        self.invalidateCanvas()
                     }
                     return
                 }
 
                 switch outcome {
                 case .empty:
+                    self.failedTileAttempts.removeValue(forKey: key)
                     self.emptyKeys.insert(key)
                     // Always redraw so any temporary coarse ancestor preview covering this empty cell clears.
                     self.hadThrottledTiles = false
-                    self.needsDisplay = true
-                case .failed:
-                    // Do not permanently blacklist transient I/O or cancellation failures.
+                    self.invalidateCanvas()
+                case .cancelled:
                     if shouldWakeThrottled {
                         self.hadThrottledTiles = false
-                        self.needsDisplay = true
+                        self.invalidateCanvas()
+                    }
+                case .failed(let error):
+                    let attempts = (self.failedTileAttempts[key] ?? 0) + 1
+                    self.failedTileAttempts[key] = attempts
+                    if attempts >= 2 {
+                        self.permanentlyFailedKeys.insert(key)
+                        self.controller.reportTileDecodeError(error, generation: generation)
+                    } else if self.protectedTileKeys.contains(key) {
+                        // Retry one more time while still visible so an idle last tile does not stall on low-res preview.
+                        self.hadThrottledTiles = false
+                        self.invalidateCanvas()
+                    }
+                    if shouldWakeThrottled {
+                        self.hadThrottledTiles = false
+                        self.invalidateCanvas()
                     }
                 case .hit(let packs):
                     // Enforce GPU budget admission on async completion too so evicted/stale tiles cannot thrash the cache.
                     guard self.protectedTileKeys.contains(key) else {
                         if shouldWakeThrottled {
                             self.hadThrottledTiles = false
-                            self.needsDisplay = true
+                            self.invalidateCanvas()
                         }
                         return
                     }
-                    let uploaded = self.uploadPreparedPacksToGPU(packs)
-                    if !uploaded.isEmpty {
+                    switch self.uploadPreparedPacksToGPU(packs) {
+                    case .uploaded(let uploaded):
+                        self.failedTileAttempts.removeValue(forKey: key)
                         for item in uploaded {
                             let gKey = GPUTextureKey(tile: key, packIndex: item.packIndex)
                             self.insertGPUTexture(item.texture, cost: item.byteCost, for: gKey)
                         }
                         self.hadThrottledTiles = false
-                        self.needsDisplay = true
-                    } else if shouldWakeThrottled {
-                        self.hadThrottledTiles = false
-                        self.needsDisplay = true
+                        self.invalidateCanvas()
+                    case .deferredForBackground:
+                        if shouldWakeThrottled {
+                            self.hadThrottledTiles = false
+                            self.invalidateCanvas()
+                        }
+                    case .failed:
+                        let attempts = (self.failedTileAttempts[key] ?? 0) + 1
+                        self.failedTileAttempts[key] = attempts
+                        if attempts >= 2 {
+                            self.permanentlyFailedKeys.insert(key)
+                            self.controller.reportTileDecodeError(
+                                SlideError.decodingFailure(OpenLoupeLocalization.string("Unable to upload decoded tile to GPU.")),
+                                generation: generation
+                            )
+                        } else if self.protectedTileKeys.contains(key) {
+                            self.hadThrottledTiles = false
+                            self.invalidateCanvas()
+                        }
+                        if shouldWakeThrottled {
+                            self.hadThrottledTiles = false
+                            self.invalidateCanvas()
+                        }
                     }
                 }
             }
@@ -1518,16 +1911,29 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         activeTasks[key] = (id: taskID, task: task)
     }
 
-    private func uploadPreparedPacksToGPU(_ packs: [PreparedPack]) -> [(packIndex: Int, texture: MTLTexture, byteCost: Int)] {
-        guard let device else { return [] }
+    private enum GPUTextureUploadResult {
+        case uploaded([(packIndex: Int, texture: MTLTexture, byteCost: Int)])
+        case deferredForBackground
+        case failed
+    }
+
+    private func uploadPreparedPacksToGPU(_ packs: [PreparedPack]) -> GPUTextureUploadResult {
+        #if os(iOS)
+        guard let scene = window?.windowScene,
+              scene.activationState == .foregroundActive || scene.activationState == .foregroundInactive else {
+            return .deferredForBackground
+        }
+        #endif
+        guard let device else { return .failed }
+        let validPacks = packs.filter { $0.width > 0 && $0.height > 0 }
+        guard !validPacks.isEmpty else { return .failed }
         var results: [(Int, MTLTexture, Int)] = []
-        results.reserveCapacity(packs.count)
+        results.reserveCapacity(validPacks.count)
         var texturesForMipmaps: [MTLTexture] = []
 
-        for pack in packs {
+        for pack in validPacks {
             let w = pack.width
             let h = pack.height
-            guard w > 0, h > 0 else { continue }
             let mipLevels = max(1, Int(floor(log2(Double(max(w, h))))) + 1)
 
             let desc = MTLTextureDescriptor()
@@ -1543,7 +1949,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                 desc.storageMode = .shared
             }
 
-            guard let tex = device.makeTexture(descriptor: desc) else { continue }
+            guard let tex = device.makeTexture(descriptor: desc) else { return .failed }
             let region = MTLRegionMake2D(0, 0, w, h)
             pack.data.withUnsafeBytes { ptr in
                 if let base = ptr.baseAddress {
@@ -1563,7 +1969,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         if !texturesForMipmaps.isEmpty {
             guard let cmdBuf = commandQueue?.makeCommandBuffer(),
                   let blit = cmdBuf.makeBlitCommandEncoder() else {
-                return []
+                return .failed
             }
             for tex in texturesForMipmaps {
                 blit.generateMipmaps(for: tex)
@@ -1572,7 +1978,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
             cmdBuf.commit()
         }
 
-        return results
+        return .uploaded(results)
     }
 
     private func insertGPUTexture(_ tex: MTLTexture, cost: Int, for key: GPUTextureKey) {
@@ -1655,6 +2061,10 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         float norm = clamp((raw - u.minLevel) * u.invRange, 0.0, 1.0);
         float val = (abs(u.invGamma - 1.0) < 0.001) ? norm : pow(norm, u.invGamma);
         return float4(val * u.colorRGB.xyz, 1.0);
+    }
+    struct SolidColorUniforms { float4 color; };
+    fragment float4 solidColorFragment(VertexOut in [[stage_in]], constant SolidColorUniforms &u [[buffer(0)]]) {
+        return u.color;
     }
     """
 }

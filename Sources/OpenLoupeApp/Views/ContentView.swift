@@ -6,7 +6,6 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @Bindable var controller: SlideDocumentController
     @State private var isDropTargeted = false
-    @State private var showClearRecentsConfirmation = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var inspectorPresentedBinding: Binding<Bool> {
@@ -80,25 +79,24 @@ struct ContentView: View {
             ExportSnapshotSheet(controller: controller)
                 .environment(\.locale, AppLanguageStore.shared.effectiveLocale)
         }
-        .alert("Unable to Open Slide", isPresented: Binding(
-            get: { controller.errorMessage != nil },
-            set: { if !$0 { controller.errorMessage = nil } }
-        )) {
-            Button("OK", role: .cancel) { controller.errorMessage = nil }
+        .alert(
+            controller.errorTitle ?? AppLanguageStore.shared.string("OpenLoupe"),
+            isPresented: Binding(
+                get: { controller.errorMessage != nil },
+                set: {
+                    if !$0 {
+                        controller.errorTitle = nil
+                        controller.errorMessage = nil
+                    }
+                }
+            )
+        ) {
+            Button("OK", role: .cancel) {
+                controller.errorTitle = nil
+                controller.errorMessage = nil
+            }
         } message: {
             Text(controller.errorMessage ?? "")
-        }
-        .confirmationDialog(
-            "Clear Recent Slides?",
-            isPresented: $showClearRecentsConfirmation,
-            titleVisibility: .visible
-        ) {
-            Button("Clear Recent Slides", role: .destructive) {
-                controller.clearRecentSlides()
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("This removes all entries from your recent slides history. Your slide files on disk are not affected.")
         }
     }
 
@@ -106,13 +104,17 @@ struct ContentView: View {
         guard let meta = controller.metadata else { return "" }
         var parts = [meta.format.shortLabel]
         if meta.colorMode == .fluorescenceMultiChannel {
-            parts.append("\(meta.channels.count) ch")
+            parts.append(AppLanguageStore.shared.format("%lld ch", Int64(meta.channels.count)))
         } else {
             parts.append("RGB")
         }
         parts.append("\(meta.baseWidth.formatted()) × \(meta.baseHeight.formatted())")
-        if let mpp = meta.micronsPerPixelX {
-            parts.append(String(format: "%.3f µm/px", mpp))
+        if let mppX = meta.micronsPerPixelX {
+            if let mppY = meta.micronsPerPixelY, abs(mppY - mppX) / max(mppX, 1e-6) > 0.005 {
+                parts.append(String(format: "X %.3f · Y %.3f µm/px", mppX, mppY))
+            } else {
+                parts.append(String(format: "%.3f µm/px", mppX))
+            }
         }
         return parts.joined(separator: " · ")
     }
@@ -206,142 +208,7 @@ struct ContentView: View {
     // MARK: - Welcome Workspace
 
     private var welcomeDropView: some View {
-        ScrollView {
-            VStack(spacing: OpenLoupeDesign.sectionSpacing) {
-                // Hero Action Card
-                VStack(spacing: 18) {
-                    Image(nsImage: NSApp.applicationIconImage)
-                        .resizable()
-                        .interpolation(.high)
-                        .frame(width: 84, height: 84)
-                        .clipShape(RoundedRectangle(cornerRadius: 19, style: .continuous))
-                        .shadow(color: .black.opacity(0.08), radius: 8, y: 2)
-                        .accessibilityHidden(true)
-
-                    VStack(spacing: 6) {
-                        Text("OpenLoupe")
-                            .font(OpenLoupeDesign.workspaceTitleFont)
-                        Text("Drop a whole-slide image or MRXS folder here to inspect")
-                            .font(OpenLoupeDesign.rowDetailFont)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                    }
-
-                    HStack(spacing: 10) {
-                        Button {
-                            controller.openPanelForFile()
-                        } label: {
-                            Label("Open Slide…", systemImage: "doc.badge.plus")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .prominentCapsuleActionButton(controlSize: .large)
-
-                        Button {
-                            controller.openPanelForFolder()
-                        } label: {
-                            Label("Open MRXS Folder…", systemImage: "folder")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .softCapsuleActionButton(controlSize: .large)
-                    }
-                    .frame(maxWidth: 420)
-
-                    HStack(spacing: 6) {
-                        ForEach([".mrxs", ".svs", ".ndpi", ".ome.tif", ".tif"], id: \.self) { fmt in
-                            Text(fmt)
-                                .font(.caption.monospaced().weight(.medium))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .background(Capsule().fill(Color.primary.opacity(0.06)))
-                        }
-                    }
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("Supported formats: MRXS, SVS, NDPI, OME-TIFF, and TIFF")
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 12)
-                .workspaceSectionCard(padding: 24)
-
-                #if OPENLOUPE_APPSTORE
-                WelcomePurchaseStatusCard(windowID: controller.windowID)
-                #endif
-
-                // Recent Slides Card
-                if !controller.recentSlides.isEmpty {
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack {
-                            Text("Recent Slides")
-                                .font(OpenLoupeDesign.sectionTitleFont)
-                                .accessibilityAddTraits(.isHeader)
-                            Spacer()
-                            Button {
-                                showClearRecentsConfirmation = true
-                            } label: {
-                                Text("Clear")
-                                    .font(OpenLoupeDesign.rowDetailFont.weight(.medium))
-                                    .foregroundStyle(OpenLoupeDesign.primaryTint)
-                                    .padding(.horizontal, 10)
-                            }
-                            .buttonStyle(InteractiveIconButtonStyle(minWidth: 44, minHeight: 26))
-                            .accessibilityLabel("Clear Recent Slides")
-                        }
-
-                        VStack(spacing: 6) {
-                            ForEach(controller.recentSlides.prefix(5)) { entry in
-                                Button {
-                                    controller.openRecentSlide(entry)
-                                } label: {
-                                    HStack(spacing: 10) {
-                                        Text(entry.formatLabel)
-                                            .font(.caption2.monospaced().weight(.semibold))
-                                            .foregroundStyle(.secondary)
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 3)
-                                            .background(Capsule().fill(Color.primary.opacity(0.07)))
-
-                                        Text(entry.title)
-                                            .font(OpenLoupeDesign.rowTitleFont)
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-
-                                        Spacer()
-
-                                        Image(systemName: "chevron.right")
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(.secondary)
-                                            .accessibilityHidden(true)
-                                    }
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 9)
-                                }
-                                .buttonStyle(InteractiveRowButtonStyle())
-                                .accessibilityLabel("\(entry.title), \(entry.formatLabel)")
-                            }
-                        }
-                    }
-                    .workspaceSectionCard()
-                }
-
-                #if OPENLOUPE_APPSTORE
-                Text("Research & educational use only — not for clinical diagnosis.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.top, 4)
-                #else
-                Text("Open-source MIT microscopy viewer · Research & educational use only — not for clinical diagnosis.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.top, 4)
-                #endif
-            }
-            .frame(maxWidth: OpenLoupeDesign.formMaxWidth)
-            .padding(28)
-            .frame(maxWidth: .infinity)
-        }
-        .background(.background)
+        SlideWelcome(controller: controller, openFile: controller.openPanelForFile, openFolder: controller.openPanelForFolder)
         .toolbar {
             ToolbarItem(placement: .navigation) {
                 Button {
@@ -360,11 +227,12 @@ struct ContentView: View {
                 .controlSize(.regular)
             Text("Opening slide…")
                 .font(.subheadline.weight(.medium))
+            Button("Cancel", role: .cancel, action: controller.cancelOpening)
+                .keyboardShortcut(.cancelAction)
         }
         .padding(22)
         .floatingGlassCard(cornerRadius: OpenLoupeDesign.floatingCardCornerRadius)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("Opening slide…")
+        .accessibilityElement(children: .contain)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: controller.isLoading)
     }
 
@@ -453,19 +321,47 @@ private struct ViewerWorkspaceCanvasStack: View {
                 }
             )
 
-            #if OPENLOUPE_APPSTORE
-            if controller.showAccessEndedBanner {
-                VStack {
+            VStack(spacing: 8) {
+                if let decodeErr = controller.tileDecodeError {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.orange)
+                            .accessibilityHidden(true)
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("Slide Decoding Error")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Text(decodeErr)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+
+                        Button("Retry") {
+                            controller.retryTileDecoding()
+                        }
+                        .prominentCapsuleActionButton(controlSize: .small)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .floatingGlassCard(cornerRadius: 14)
+                }
+
+                #if OPENLOUPE_APPSTORE
+                if controller.showAccessEndedBanner {
                     ViewerAccessEndedBanner(
                         windowID: controller.windowID,
                         onDismiss: { controller.showAccessEndedBanner = false }
                     )
-                    .padding(.top, OpenLoupeDesign.pageContentInset)
-                    .padding(.horizontal, OpenLoupeDesign.pageContentInset)
-                    Spacer()
                 }
+                #endif
+
+                Spacer()
             }
-            #endif
+            .padding(.top, OpenLoupeDesign.pageContentInset)
+            .padding(.horizontal, OpenLoupeDesign.pageContentInset)
         }
         .onChange(of: controller.showHUD) { _, shown in
             if !shown {
@@ -794,277 +690,3 @@ private struct BottomZoomCapsuleView: View {
         }
     }
 }
-
-// MARK: - Top-Left Floating Calibrated Scale Bar (No Duplicate Titlebar Info)
-
-private struct TopSlideScaleHUD: View {
-    let scaleBar: (pixels: Double, label: String)
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Capsule()
-                .fill(Color.primary)
-                .frame(width: CGFloat(scaleBar.pixels), height: 3.5)
-                .accessibilityHidden(true)
-            Text(scaleBar.label)
-                .font(.caption.monospacedDigit().weight(.semibold))
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .floatingGlassCapsule()
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Scale Bar")
-        .accessibilityValue(scaleBar.label)
-    }
-}
-
-// MARK: - Interactive Minimap Navigator Card (Pan-Isolated Leaf + Dual-Contrast Box)
-
-private struct MinimapNavigatorView: View {
-    var controller: SlideDocumentController
-    let meta: SlideMetadata
-
-    private let maxBoxWidth: CGFloat = 176
-    private let maxBoxHeight: CGFloat = 128
-
-    private var slideWidth: Int { meta.baseWidth }
-    private var slideHeight: Int { meta.baseHeight }
-
-    private var visibleRect: CGRect {
-        controller.viewport.visibleLevel0Rect(viewSize: controller.canvasPointSize)
-    }
-
-    private var mapSize: CGSize {
-        let aspect = CGFloat(slideWidth) / CGFloat(max(1, slideHeight))
-        if aspect >= maxBoxWidth / maxBoxHeight {
-            return CGSize(width: maxBoxWidth, height: max(36, maxBoxWidth / aspect))
-        } else {
-            return CGSize(width: max(36, maxBoxHeight * aspect), height: maxBoxHeight)
-        }
-    }
-
-    private var normalizedCenterDescription: String {
-        let vis = visibleRect
-        let cx = min(max(Int((vis.midX / Double(max(1, slideWidth)) * 100.0).rounded()), 0), 100)
-        let cy = min(max(Int((vis.midY / Double(max(1, slideHeight)) * 100.0).rounded()), 0), 100)
-        return "\(cx)%, \(cy)%"
-    }
-
-    var body: some View {
-        let size = mapSize
-        let viewportBox = SlideCaptureGeometry.minimapViewportBox(
-            visibleRect: visibleRect,
-            slideWidth: slideWidth,
-            slideHeight: slideHeight,
-            mapSize: size
-        )
-
-        ZStack(alignment: .topLeading) {
-            if let img = controller.overviewImage {
-                Image(decorative: img, scale: 1.0)
-                    .resizable()
-                    .interpolation(.medium)
-                    .frame(width: size.width, height: size.height)
-            } else {
-                Rectangle()
-                    .fill(Color.primary.opacity(0.08))
-                    .frame(width: size.width, height: size.height)
-                    .overlay(ProgressView().controlSize(.small))
-            }
-
-            if let box = viewportBox {
-                // Dual-contrast viewport box legible across dark DAPI/fluorescence and bright H&E backgrounds.
-                RoundedRectangle(cornerRadius: 3, style: .continuous)
-                    .fill(OpenLoupeDesign.primaryTint.opacity(0.16))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 3, style: .continuous)
-                            .strokeBorder(Color.black.opacity(0.75), lineWidth: 3.0)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 3, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.95), lineWidth: 1.5)
-                    )
-                    .frame(width: box.width, height: box.height)
-                    .offset(x: box.minX, y: box.minY)
-            }
-        }
-        .frame(width: size.width, height: size.height)
-        // Concentric inner corner radius: outer glass card radius (18) - padding (7) = 11
-        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-        .padding(7)
-        .floatingGlassCard(cornerRadius: 18)
-        .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { value in
-                    let nx = min(max((value.location.x - 7) / size.width, 0), 1)
-                    let ny = min(max((value.location.y - 7) / size.height, 0), 1)
-                    controller.jumpToNormalizedPoint(CGPoint(x: nx, y: ny))
-                }
-        )
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Minimap Navigator")
-        .accessibilityValue(normalizedCenterDescription)
-        .accessibilityAction(named: Text("Center Slide")) {
-            controller.jumpToNormalizedPoint(CGPoint(x: 0.5, y: 0.5))
-        }
-        .accessibilityAction(named: Text("Pan Left")) {
-            controller.pan(deltaViewPoints: CGSize(width: 120, height: 0))
-        }
-        .accessibilityAction(named: Text("Pan Right")) {
-            controller.pan(deltaViewPoints: CGSize(width: -120, height: 0))
-        }
-        .accessibilityAction(named: Text("Pan Up")) {
-            controller.pan(deltaViewPoints: CGSize(width: 0, height: 120))
-        }
-        .accessibilityAction(named: Text("Pan Down")) {
-            controller.pan(deltaViewPoints: CGSize(width: 0, height: -120))
-        }
-    }
-}
-
-#if OPENLOUPE_APPSTORE
-private struct WelcomePurchaseStatusCard: View {
-    let windowID: UUID
-    private var purchase: PurchaseManager { .shared }
-    private var languageStore: AppLanguageStore { .shared }
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: statusSymbol)
-                .font(.system(size: 18, weight: .semibold))
-                .foregroundStyle(statusColor)
-                .frame(width: 28, height: 28)
-                .accessibilityHidden(true)
-
-            VStack(alignment: .leading, spacing: 2) {
-                if case .trial = purchase.accessState {
-                    TimelineView(.periodic(from: .now, by: 60)) { context in
-                        Text(purchase.statusLabel(at: context.date))
-                            .font(OpenLoupeDesign.rowTitleFont.weight(.semibold))
-                            .foregroundStyle(.primary)
-                    }
-                } else {
-                    Text(purchase.statusLabel)
-                        .font(OpenLoupeDesign.rowTitleFont.weight(.semibold))
-                        .foregroundStyle(.primary)
-                }
-
-                Text(statusDetail)
-                    .font(OpenLoupeDesign.rowDetailFont)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Spacer(minLength: 8)
-
-            if purchase.accessState == .verifying {
-                ProgressView()
-                    .controlSize(.small)
-            } else if purchase.accessState.isLifetime {
-                Button("Details…") {
-                    purchase.presentOffer(in: .mainWindowOwner(windowID))
-                }
-                .softCapsuleActionButton(controlSize: .regular)
-            } else if purchase.accessState == .locked {
-                Button("Start Free Trial…") {
-                    purchase.presentOffer(in: .mainWindowOwner(windowID))
-                }
-                .prominentCapsuleActionButton(controlSize: .regular)
-            } else {
-                Button("Unlock…") {
-                    purchase.presentOffer(in: .mainWindowOwner(windowID))
-                }
-                .prominentCapsuleActionButton(controlSize: .regular)
-            }
-        }
-        .workspaceSectionCard(padding: 14)
-    }
-
-    private var statusSymbol: String {
-        switch purchase.accessState {
-        case .lifetime:
-            return "checkmark.seal.fill"
-        case .trial:
-            return "clock.badge.checkmark"
-        case .trialExpired, .revoked:
-            return "lock.circle.fill"
-        case .locked, .verifying:
-            return "sparkles"
-        }
-    }
-
-    private var statusColor: Color {
-        switch purchase.accessState {
-        case .lifetime, .trial:
-            return .green
-        case .trialExpired, .revoked:
-            return .orange
-        case .locked, .verifying:
-            return OpenLoupeDesign.primaryTint
-        }
-    }
-
-    private var statusDetail: String {
-        switch purchase.accessState {
-        case .verifying:
-            return languageStore.string("Checking App Store purchase status…")
-        case .locked:
-            return languageStore.string("3-day full-feature trial with no automatic charge, then one-time lifetime unlock.")
-        case .trial(_, let endDate):
-            return languageStore.format(
-                "Ends %@ · No automatic charge",
-                purchase.formattedExpirationDate(endDate)
-            )
-        case .trialExpired:
-            return languageStore.string("Unlock permanently with a one-time purchase to continue opening slides and exporting.")
-        case .revoked:
-            return languageStore.string("Purchase refunded or revoked. Unlock or restore to continue.")
-        case .lifetime:
-            return languageStore.string("One-time purchase active · All features unlocked")
-        }
-    }
-}
-
-private struct ViewerAccessEndedBanner: View {
-    let windowID: UUID
-    let onDismiss: () -> Void
-    private var purchase: PurchaseManager { .shared }
-    private var languageStore: AppLanguageStore { .shared }
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "lock.circle.fill")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(.orange)
-                .accessibilityHidden(true)
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text(purchase.statusLabel)
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.primary)
-                Text("Opening new slides, screenshots, and exports are paused.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            Button("Unlock…") {
-                purchase.presentOffer(in: .mainWindowOwner(windowID))
-            }
-            .prominentCapsuleActionButton(controlSize: .small)
-
-            Button {
-                onDismiss()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(InteractiveIconButtonStyle(minWidth: 24, minHeight: 24))
-            .accessibilityLabel("Dismiss")
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .floatingGlassCard(cornerRadius: 14)
-    }
-}
-#endif

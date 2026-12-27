@@ -182,6 +182,9 @@ private struct SlideWindowRootView: View {
             #if OPENLOUPE_APPSTORE
             .sheet(isPresented: purchaseOfferPresentedBinding, onDismiss: {
                 purchase.mainWindowOfferDidDismiss(for: controller.windowID)
+                if !purchase.hasFullAccess {
+                    controller.releaseUnboundPendingAccessTokensIfNeeded()
+                }
             }) {
                 PurchaseOfferView()
                     .onAppear { purchase.mainWindowOfferDidAppear(for: controller.windowID) }
@@ -195,9 +198,39 @@ private struct OpenLoupeSettingsView: View {
     private var languageStore = AppLanguageStore.shared
     private var capturePrefs = SharedCapturePreferences.shared
     private var purchase = PurchaseManager.shared
-    @State private var folderErrorMessage: String?
+    @State private var folderError: FolderSelectionError?
+
+    private enum FolderSelectionError {
+        case notWritable(String)
+        case bookmarkFailed(String)
+
+        @MainActor
+        func localizedDescription(using store: AppLanguageStore) -> String {
+            switch self {
+            case .notWritable(let folderName):
+                return "\(store.string("Folder is Not Writable")): \(folderName)"
+            case .bookmarkFailed(let message):
+                return "\(store.string("Unable to Save Folder Permission")): \(message)"
+            }
+        }
+    }
 
     #if OPENLOUPE_APPSTORE
+    private var settingsStatusTint: Color {
+        switch purchase.accessState {
+        case .lifetime:
+            return .green
+        case .trial:
+            return OpenLoupeDesign.primaryTint
+        case .trialExpired, .revoked:
+            return .orange
+        case .verifying:
+            return purchase.verificationRetriesExhausted ? .orange : .secondary
+        case .locked:
+            return .secondary
+        }
+    }
+
     private var settingsOfferPresentedBinding: Binding<Bool> {
         Binding(
             get: { purchase.isShowingSettingsWindowOffer },
@@ -242,12 +275,16 @@ private struct OpenLoupeSettingsView: View {
                     if case .trial = purchase.accessState {
                         TimelineView(.periodic(from: .now, by: 60)) { context in
                             Text(purchase.statusLabel(at: context.date))
-                                .foregroundStyle(.green)
+                                .foregroundStyle(settingsStatusTint)
                                 .fontWeight(.medium)
                         }
+                    } else if purchase.accessState == .verifying && purchase.verificationRetriesExhausted {
+                        Text("Unable to Verify Purchases")
+                            .foregroundStyle(settingsStatusTint)
+                            .fontWeight(.medium)
                     } else {
                         Text(purchase.statusLabel)
-                            .foregroundStyle(purchase.hasFullAccess ? .green : .secondary)
+                            .foregroundStyle(settingsStatusTint)
                             .fontWeight(.medium)
                     }
                 }
@@ -260,17 +297,23 @@ private struct OpenLoupeSettingsView: View {
                 }
 
                 HStack(spacing: 10) {
-                    Button("Purchase & Trial…") {
-                        purchase.presentOffer(in: .settingsWindow)
+                    if purchase.accessState == .verifying && purchase.verificationRetriesExhausted {
+                        Button("Retry Verification") {
+                            Task { await purchase.retryVerification() }
+                        }
+                        .prominentCapsuleActionButton(controlSize: .regular)
+                        .disabled(purchase.isLoading)
+                    } else {
+                        Button("Purchase & Trial…") {
+                            purchase.presentOffer(in: .settingsWindow)
+                        }
+                        .prominentCapsuleActionButton(controlSize: .regular)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.regular)
 
                     Button("Restore Purchases") {
                         Task { await purchase.restorePurchases() }
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.regular)
+                    .softCapsuleActionButton(controlSize: .regular)
                     .disabled(purchase.isLoading)
                 }
 
@@ -309,8 +352,10 @@ private struct OpenLoupeSettingsView: View {
                 .pickerStyle(.segmented)
 
                 Toggle("Include Calibrated Scale Bar", isOn: includeScaleBarBinding)
+                    .tint(OpenLoupeDesign.switchTint)
 
                 Toggle("Ask Save Location Every Time", isOn: alwaysAskBinding)
+                    .tint(OpenLoupeDesign.switchTint)
 
                 if !capturePrefs.alwaysAskSaveLocation {
                     LabeledContent("Save Folder") {
@@ -322,20 +367,20 @@ private struct OpenLoupeSettingsView: View {
                             Button("Choose…") {
                                 switch SlideCaptureController.selectAndPersistSaveFolder() {
                                 case .selected:
-                                    folderErrorMessage = nil
+                                    folderError = nil
                                 case .cancelled:
                                     break
                                 case .notWritable(let folderName):
-                                    folderErrorMessage = "\(languageStore.string("Folder is Not Writable")): \(folderName)"
+                                    folderError = .notWritable(folderName)
                                 case .bookmarkFailed(let message):
-                                    folderErrorMessage = "\(languageStore.string("Unable to Save Folder Permission")): \(message)"
+                                    folderError = .bookmarkFailed(message)
                                 }
                             }
                         }
                     }
 
-                    if let folderErrorMessage {
-                        Text(folderErrorMessage)
+                    if let folderError {
+                        Text(folderError.localizedDescription(using: languageStore))
                             .font(OpenLoupeDesign.rowDetailFont)
                             .foregroundStyle(.red)
                             .fixedSize(horizontal: false, vertical: true)
@@ -581,6 +626,14 @@ private struct SlideMenuCommands: Commands {
             .keyboardShortcut("a", modifiers: [.command, .option])
             .disabled(!isFluorescenceSlide || (controller?.isLoading ?? false) || (controller?.isComputingAutoContrast ?? false))
 
+            Button(t("Previous Channel")) { controller?.stepSoloChannel(forward: false) }
+                .keyboardShortcut("[", modifiers: .option)
+                .disabled(!isFluorescenceSlide || (controller?.isLoading ?? false))
+
+            Button(t("Next Channel")) { controller?.stepSoloChannel(forward: true) }
+                .keyboardShortcut("]", modifiers: .option)
+                .disabled(!isFluorescenceSlide || (controller?.isLoading ?? false))
+
             Button(t("Show All Channels")) {
                 controller?.showAllChannels()
             }
@@ -592,6 +645,13 @@ private struct SlideMenuCommands: Commands {
             .disabled(!isFluorescenceSlide || (controller?.isLoading ?? false))
 
             Divider()
+
+            Button(t(controller?.capture.canReturnFromSelection == true ? "Return to Previous View" : "Zoom to Selection")) {
+                controller?.capture.toggleSelectionFocus()
+            }
+            .keyboardShortcut("f", modifiers: [.command, .option])
+            .disabled(controller?.capture.isOverlayActive != true || controller?.capture.mode != .freeRegion
+                || controller?.capture.canCaptureCurrentSelection != true)
 
             Button(t("Lock Selection Size")) {
                 controller?.capture.lockFreeRegionAsFixedSize()
@@ -636,6 +696,7 @@ struct OpenLoupeApp: App {
     var body: some Scene {
         WindowGroup("OpenLoupe", id: "viewer") {
             SlideWindowRootView()
+                .loupeIconStyle()
         }
         .handlesExternalEvents(matching: Set(["*"]))
         .defaultSize(width: 1280, height: 820)
@@ -646,6 +707,7 @@ struct OpenLoupeApp: App {
 
         Settings {
             OpenLoupeSettingsView()
+                .loupeIconStyle()
         }
     }
 }

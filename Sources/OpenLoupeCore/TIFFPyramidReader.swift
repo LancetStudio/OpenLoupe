@@ -15,7 +15,16 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
     private let levelIFDs: [[Int: TIFFIFD]]
     private let associatedIFDs: [AssociatedImageKind: TIFFIFD]
     private let isFluorescence: Bool
-    private let stripCache = StripDecodeCache()
+    /// Parsed brightfield RGB ICC color spaces keyed by IFD offset (Tag `34675`), plus base IFD fallback.
+    private let ifdRGBColorSpaces: [UInt64: CGColorSpace]
+    private let baseRGBColorSpace: CGColorSpace?
+    private static let supportedCompressions: Set<UInt16> = [1, 5, 6, 7, 8, 32773, 32946, 33003, 33005, 34712]
+    private static let maxICCProfileBytes: UInt64 = 4 * 1024 * 1024
+    #if os(iOS)
+    private let stripCache = StripDecodeCache(maxBytes: 48 * 1024 * 1024)
+    #else
+    private let stripCache = StripDecodeCache(maxBytes: 192 * 1024 * 1024)
+    #endif
     private let jpegRestartCache = JPEGRestartIndexCache()
 
     private struct StripKey: Hashable, Sendable {
@@ -38,8 +47,16 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         private var entries: [StripKey: Entry] = [:]
         private var inFlight: [StripKey: Task<DecodedTile, Error>] = [:]
 
-        init(maxBytes: Int = 192 * 1024 * 1024) {
+        init(maxBytes: Int) {
             self.maxBytes = maxBytes
+        }
+
+        private var generation: UInt64 = 0
+
+        func purge() {
+            generation &+= 1
+            entries.removeAll()
+            currentBytes = 0
         }
 
         func decodeOnce(
@@ -59,12 +76,14 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             let task = Task.detached(priority: .userInitiated) {
                 try loader()
             }
+            let initialGeneration = generation
             inFlight[key] = task
             do {
                 let decoded = try await task.value
                 inFlight.removeValue(forKey: key)
+                guard initialGeneration == generation else { return decoded }
                 let cost = max(1, decoded.estimatedByteCost)
-                if cost <= 96 * 1024 * 1024 {
+                if cost <= maxBytes / 2 {
                     if let old = entries.removeValue(forKey: key) {
                         currentBytes -= old.cost
                     }
@@ -172,6 +191,16 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         let samplesPerPixel: Int
         let compression: UInt16
         let photometric: UInt16
+        let chromaSampling: (x: Int, y: Int)?
+        let orientation: Int
+        let colorMap: [UInt8]
+
+        var swapsAxes: Bool { orientation >= 5 }
+        var displayWidth: Int { swapsAxes ? height : width }
+        var displayHeight: Int { swapsAxes ? width : height }
+        var displayTileWidth: Int { swapsAxes ? virtualTileHeight : virtualTileWidth }
+        var displayTileHeight: Int { swapsAxes ? virtualTileWidth : virtualTileHeight }
+        var isGray: Bool { samplesPerPixel == 1 && photometric != 3 }
         let planarConfiguration: UInt16
         let predictor: UInt16
         let newSubfileType: UInt32
@@ -188,8 +217,9 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         let stripOffsets: [UInt64]
         let stripByteCounts: [UInt64]
 
-        // Shared JPEG tables (Tag 347)
+        // Shared JPEG tables (Tag 347) & embedded ICC profile (Tag 34675)
         let jpegTables: Data?
+        let iccProfileData: Data?
 
         // Physical resolution
         let xResolution: Double?
@@ -285,7 +315,9 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
 
         // Read TIFF / BigTIFF header (first 16 bytes)
         guard file.fileSize >= 8 else {
-            throw SlideError.invalidHeader("File too small for TIFF header (\(file.fileSize) bytes)")
+            throw SlideError.invalidHeader(
+                OpenLoupeLocalization.format("File is too small to be a valid TIFF (%lld bytes).", Int64(file.fileSize))
+            )
         }
         let headerData = try file.read(offset: 0, length: Int(min(16, file.fileSize)))
         let b0 = headerData[0]
@@ -296,7 +328,9 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         } else if b0 == 0x4D && b1 == 0x4D {
             isLE = false
         } else {
-            throw SlideError.invalidHeader("Invalid TIFF byte-order mark: 0x\(String(format: "%02X%02X", b0, b1))")
+            throw SlideError.invalidHeader(
+                OpenLoupeLocalization.format("Invalid TIFF byte-order mark (0x%@).", String(format: "%02X%02X", b0, b1))
+            )
         }
         self.isLittleEndian = isLE
 
@@ -311,22 +345,26 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             if file.fileSize > UInt64(UInt32.max) && headerData.count >= 12 {
                 let hiFirst = UInt64(try hdr.readUInt32(at: 8))
                 let cand = firstIFDOffset | (hiFirst << 32)
-                if cand >= 12 && cand + 16 <= file.fileSize {
+                if cand >= 12 && file.fileSize >= 16 && cand <= file.fileSize - 16 {
                     firstIFDOffset = cand
                 }
             }
         } else if magic == 43 {
             guard headerData.count >= 16 else {
-                throw SlideError.invalidHeader("Truncated BigTIFF header")
+                throw SlideError.invalidHeader(OpenLoupeLocalization.string("Truncated BigTIFF header."))
             }
             let offsetBytes = try hdr.readUInt16(at: 4)
             guard offsetBytes == 8 else {
-                throw SlideError.invalidHeader("Unsupported BigTIFF offset byte size: \(offsetBytes)")
+                throw SlideError.invalidHeader(
+                    OpenLoupeLocalization.format("Unsupported BigTIFF offset size (%lld bytes).", Int64(offsetBytes))
+                )
             }
             isBig = true
             firstIFDOffset = try hdr.readUInt64(at: 8)
         } else {
-            throw SlideError.invalidHeader("Unknown TIFF magic number: \(magic)")
+            throw SlideError.invalidHeader(
+                OpenLoupeLocalization.format("Unknown TIFF magic number (%lld).", Int64(magic))
+            )
         }
         self.isBigTIFF = isBig
 
@@ -346,7 +384,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             totalParsedIFDs: &totalParsedIFDs
         )
         guard !topIFDs.isEmpty else {
-            throw SlideError.corruptMetadata("TIFF file contains no readable image directories (IFDs)")
+            throw SlideError.corruptMetadata(OpenLoupeLocalization.string("TIFF file contains no readable image directories."))
         }
 
         // Detect specific slide format (OME-TIFF, Aperio SVS, Hamamatsu NDPI, or generic TIFF)
@@ -382,14 +420,11 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         if let ome = omeInfo {
             // OME-TIFF multi-channel / pyramidal organization
             if ome.hasExternalUUID {
-                throw SlideError.unsupportedFormat("Multi-file OME-TIFF with external UUID references is not supported.")
+                throw SlideError.unsupportedFormat(OpenLoupeLocalization.string("Multi-file OME-TIFF with external UUID references is not supported."))
             }
             if ome.hasInvalidExplicitTiffData {
-                throw SlideError.corruptMetadata("OME-TIFF TiffData contains invalid, out-of-range, or conflicting IFD mappings.")
+                throw SlideError.corruptMetadata(OpenLoupeLocalization.string("OME-TIFF TiffData contains invalid, out-of-range, or conflicting IFD mappings."))
             }
-
-            mppX = ome.physicalSizeXUm
-            mppY = ome.physicalSizeYUm ?? ome.physicalSizeXUm
 
             // Determine the real primary base IFD for Image 0 (do not assume topIFDs[0] when TiffData points elsewhere).
             let primaryBaseIFDIndex: Int
@@ -401,15 +436,51 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 } else if let anyFirst = ome.explicitAllFirstImageIFDs.min(), anyFirst >= 0, anyFirst < topIFDs.count {
                     primaryBaseIFDIndex = anyFirst
                 } else {
-                    throw SlideError.corruptMetadata("OME-TIFF Image 0 TiffData does not map any valid IFD in this file.")
+                    throw SlideError.corruptMetadata(OpenLoupeLocalization.string("OME-TIFF Image 0 TiffData does not map any valid IFD in this file."))
                 }
             } else {
                 primaryBaseIFDIndex = 0
             }
 
             let primaryIFD = topIFDs[primaryBaseIFDIndex]
-            let baseW = primaryIFD.width
-            let baseH = primaryIFD.height
+            let omeMatchesPrimaryDimensions: Bool = {
+                guard ome.sizeX > 0 && ome.sizeY > 0 else { return true }
+                let matchesRaw = (ome.sizeX == primaryIFD.width && ome.sizeY == primaryIFD.height)
+                let matchesDisplay = (ome.sizeX == primaryIFD.displayWidth && ome.sizeY == primaryIFD.displayHeight)
+                return matchesRaw || matchesDisplay
+            }()
+            // Keep mppX/mppY in raw sensor axes here; display-axis swapping happens once at level build time.
+            let omeAlreadyInDisplayAxes = primaryIFD.swapsAxes
+                && ome.sizeX > 0 && ome.sizeY > 0
+                && !(ome.sizeX == primaryIFD.width && ome.sizeY == primaryIFD.height)
+                && (ome.sizeX == primaryIFD.displayWidth && ome.sizeY == primaryIFD.displayHeight)
+            let trustedOMEMppX: Double?
+            let trustedOMEMppY: Double?
+            if omeMatchesPrimaryDimensions {
+                if omeAlreadyInDisplayAxes {
+                    trustedOMEMppX = ome.physicalSizeYUm ?? ome.physicalSizeXUm
+                    trustedOMEMppY = ome.physicalSizeXUm ?? ome.physicalSizeYUm
+                } else {
+                    trustedOMEMppX = ome.physicalSizeXUm
+                    trustedOMEMppY = ome.physicalSizeYUm
+                }
+            } else {
+                trustedOMEMppX = nil
+                trustedOMEMppY = nil
+            }
+            // Use the mapped image's tags, never a thumbnail's print resolution.
+            // A conflicting TIFF resolution must not override explicit OME calibration,
+            // and mismatched OME Pixels dimensions must not supply untrusted calibration.
+            let resolution = primaryIFD.mppFromTIFFResolution
+            func agrees(_ physical: Double?, _ tagged: Double?) -> Bool {
+                guard let physical, let tagged else { return true }
+                return abs(physical - tagged) <= physical * 0.005
+            }
+            let consistent = agrees(trustedOMEMppX, resolution.x) && agrees(trustedOMEMppY, resolution.y)
+            mppX = trustedOMEMppX ?? (consistent && omeMatchesPrimaryDimensions ? resolution.x : nil)
+            mppY = trustedOMEMppY ?? (consistent && omeMatchesPrimaryDimensions ? resolution.y : nil) ?? mppX
+            let baseW = primaryIFD.displayWidth
+            let baseH = primaryIFD.displayHeight
             let baseAspect = Double(baseW) / Double(max(1, baseH))
 
             let candidateTopIFDs: [(index: Int, ifd: TIFFIFD)] = topIFDs.enumerated().compactMap { idx, ifd in
@@ -418,7 +489,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 }
                 return (idx, ifd)
             }
-            let baseIFDs = candidateTopIFDs.map(\.ifd).filter { $0.width == baseW && $0.height == baseH }
+            let baseIFDs = candidateTopIFDs.map(\.ifd).filter { $0.displayWidth == baseW && $0.displayHeight == baseH }
             let isMultiSamplePacked = (primaryIFD.samplesPerPixel >= ome.sizeC && ome.sizeC > 1)
                 && (!ome.hasExplicitTiffData || ome.explicitChannelIFDs.values.count <= 1 || Set(ome.explicitChannelIFDs.values).count == 1)
             let isMultiChannelSeparateIFDs = (ome.sizeC > 1 && !isMultiSamplePacked && (ome.hasExplicitTiffData ? !ome.explicitChannelIFDs.isEmpty : baseIFDs.count >= ome.sizeC))
@@ -430,7 +501,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                     (primaryIFD.photometric == 2 || primaryIFD.photometric == 6) &&
                     primaryIFD.bitsPerSample == 8
                 isFluo = !looksBrightfieldRGB
-            } else if primaryIFD.samplesPerPixel == 1 {
+            } else if primaryIFD.isGray {
                 isFluo = true
             }
 
@@ -439,7 +510,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 if ome.hasExplicitTiffData {
                     guard ome.explicitChannelIFDs.count == channelCount,
                           Set(ome.explicitChannelIFDs.values).count == channelCount else {
-                        throw SlideError.corruptMetadata("OME-TIFF requires a distinct Z=0, T=0 image plane for each separate channel.")
+                        throw SlideError.corruptMetadata(OpenLoupeLocalization.string("OME-TIFF requires a distinct image plane for each channel at the same Z and T."))
                     }
                 }
                 let rawStride = ome.channelStride
@@ -451,11 +522,15 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                     if ome.hasExplicitTiffData {
                         guard let explicitIdx = ome.explicitChannelIFDs[c],
                               explicitIdx >= 0, explicitIdx < topIFDs.count else {
-                            throw SlideError.corruptMetadata("OME-TIFF explicit TiffData is missing a valid Z=0, T=0 IFD mapping for channel \(c).")
+                            throw SlideError.corruptMetadata(
+                                OpenLoupeLocalization.format("OME-TIFF explicit TiffData is missing a valid IFD mapping for channel %lld.", Int64(c))
+                            )
                         }
                         let mappedIFD = topIFDs[explicitIdx]
-                        guard mappedIFD.width == baseW && mappedIFD.height == baseH else {
-                            throw SlideError.corruptMetadata("OME-TIFF explicit TiffData channel \(c) IFD dimensions (\(mappedIFD.width)×\(mappedIFD.height)) do not match base Image 0 (\(baseW)×\(baseH)).")
+                        guard mappedIFD.displayWidth == baseW && mappedIFD.displayHeight == baseH else {
+                            throw SlideError.corruptMetadata(
+                                OpenLoupeLocalization.format("OME-TIFF channel %lld dimensions do not match base image dimensions.", Int64(c))
+                            )
                         }
                         selectedBaseIFDs.append(mappedIFD)
                     } else {
@@ -480,7 +555,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                     ))
                 }
 
-                // Level 0: each channel's base IFD (at Z=0, T=0 per DimensionOrder / TiffData)
+                // Level 0: each channel's base IFD on the same focal plane and time point
                 var lvl0: [Int: TIFFIFD] = [:]
                 for c in 0..<channelCount { lvl0[c] = selectedBaseIFDs[c] }
                 levelMaps.append(lvl0)
@@ -499,14 +574,14 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                     // Classic single-Image flat OME-TIFF pyramid: group smaller IFDs matching base aspect ratio.
                     // Never infer cross-IFD pyramids when multiple <Image> elements exist (prevents cross-sample leakage).
                     let smaller = topIFDs.filter { ifd in
-                        guard ifd.width > 0, ifd.height > 0, (ifd.width < baseW || ifd.height < baseH) else { return false }
-                        let aspect = Double(ifd.width) / Double(ifd.height)
+                        guard ifd.displayWidth > 0, ifd.displayHeight > 0, (ifd.displayWidth < baseW || ifd.displayHeight < baseH) else { return false }
+                        let aspect = Double(ifd.displayWidth) / Double(ifd.displayHeight)
                         return abs(aspect - baseAspect) / max(baseAspect, 0.01) < 0.08
                     }
-                    let grouped = Dictionary(grouping: smaller) { "\($0.width)x\($0.height)" }
+                    let grouped = Dictionary(grouping: smaller) { "\($0.displayWidth)x\($0.displayHeight)" }
                     let sortedGroups = grouped.values
                         .filter { $0.count >= channelCount }
-                        .sorted { ($0.first?.width ?? 0) > ($1.first?.width ?? 0) }
+                        .sorted { ($0.first?.displayWidth ?? 0) > ($1.first?.displayWidth ?? 0) }
                     for group in sortedGroups {
                         let grpStride = (group.count >= (channelCount - 1) * rawStride + 1) ? rawStride : 1
                         var map: [Int: TIFFIFD] = [:]
@@ -520,7 +595,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 // Single-IFD-per-level (either multi-sample RGB/fluorescence or single grayscale channel)
                 let primaryLevels: [TIFFIFD]
                 if !primaryIFD.subIFDs.isEmpty {
-                    primaryLevels = ([primaryIFD] + primaryIFD.subIFDs).sorted { $0.width > $1.width }
+                    primaryLevels = ([primaryIFD] + primaryIFD.subIFDs).sorted { $0.displayWidth > $1.displayWidth }
                 } else if ome.imageCount > 1 {
                     // Multi-Image OME-TIFF without SubIFDs: never pull unrelated <Image> IFDs into Image 0's pyramid.
                     primaryLevels = [primaryIFD]
@@ -575,7 +650,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                     assocMap[.thumbnail] = ifd
                 }
             }
-            pyramidCandidates.sort { $0.width > $1.width }
+            pyramidCandidates.sort { $0.displayWidth > $1.displayWidth }
             levelMaps = pyramidCandidates.map { [0: $0] }
             channels = Self.defaultRGBChannels(bitDepth: topIFDs[0].bitsPerSample)
         } else if isNDPI {
@@ -600,7 +675,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             if pyramidCandidates.isEmpty {
                 pyramidCandidates = [topIFDs[0]]
             }
-            pyramidCandidates.sort { $0.width > $1.width }
+            pyramidCandidates.sort { $0.displayWidth > $1.displayWidth }
             levelMaps = pyramidCandidates.map { [0: $0] }
             let res = pyramidCandidates[0].mppFromTIFFResolution
             mppX = res.x
@@ -609,11 +684,11 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             channels = Self.defaultRGBChannels(bitDepth: pyramidCandidates[0].bitsPerSample)
         } else {
             // Generic TIFF / BigTIFF (supports both brightfield RGB pyramids & multi-page grayscale fluorescence stacks)
-            let baseW = topIFDs[0].width
-            let baseH = topIFDs[0].height
-            let sameSizeGray = topIFDs.filter { $0.width == baseW && $0.height == baseH && $0.samplesPerPixel == 1 }
+            let baseW = topIFDs[0].displayWidth
+            let baseH = topIFDs[0].displayHeight
+            let sameSizeGray = topIFDs.filter { $0.displayWidth == baseW && $0.displayHeight == baseH && $0.isGray }
 
-            if sameSizeGray.count > 1 && topIFDs[0].samplesPerPixel == 1 {
+            if sameSizeGray.count > 1 && topIFDs[0].isGray {
                 // Multi-channel grayscale TIFF stack
                 isFluo = true
                 var lvl0: [Int: TIFFIFD] = [:]
@@ -640,7 +715,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             } else {
                 let primaryLevels = Self.extractSingleGroupPyramid(from: topIFDs)
                 levelMaps = primaryLevels.map { [0: $0] }
-                if primaryLevels[0].samplesPerPixel == 1 {
+                if primaryLevels[0].isGray {
                     isFluo = true
                     channels = [
                         SlideChannel(
@@ -662,39 +737,89 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         }
 
         guard !levelMaps.isEmpty, let baseIFD = levelMaps[0][0] else {
-            throw SlideError.corruptMetadata("No pyramid image levels found in TIFF")
+            throw SlideError.corruptMetadata(OpenLoupeLocalization.string("No pyramid image levels were found in this TIFF file."))
         }
 
         // Build PyramidLevel descriptors
         var levels: [PyramidLevel] = []
-        let baseW = baseIFD.width
+        if baseIFD.swapsAxes { swap(&mppX, &mppY) }
+        let baseW = baseIFD.displayWidth
         for (idx, map) in levelMaps.enumerated() {
             guard let refIFD = map[0] ?? map.values.first else { continue }
             // Only the byte-stream path unpacks samples directly. Container codecs
             // decode their own bit depths. Unrelated label/preview IFDs are not slide planes.
-            for ifd in map.values where ifd.usesByteStreamCodec {
+            for ifd in map.values {
+                guard ifd.width > 0, ifd.height > 0 else {
+                    throw SlideError.corruptMetadata(OpenLoupeLocalization.string("Missing TIFF image dimensions."))
+                }
+                guard ifd.displayWidth == refIFD.displayWidth, ifd.displayHeight == refIFD.displayHeight else {
+                    throw SlideError.corruptMetadata(OpenLoupeLocalization.string("Channel dimensions differ within a TIFF level."))
+                }
+                guard Self.supportedCompressions.contains(ifd.compression) else {
+                    throw SlideError.unsupportedCompression(
+                        OpenLoupeLocalization.format(
+                            "TIFF compression '%@' (code %lld) is not supported.",
+                            Self.compressionName(ifd.compression),
+                            Int64(ifd.compression)
+                        )
+                    )
+                }
+                if ifd.photometric == 3 {
+                    guard ifd.usesByteStreamCodec, ifd.samplesPerPixel == 1,
+                          [8, 16].contains(ifd.bitsPerSample), ifd.colorMap.count == 3 * (1 << ifd.bitsPerSample) else {
+                        throw SlideError.unsupportedFormat(OpenLoupeLocalization.string("Invalid or unsupported TIFF color map."))
+                    }
+                }
+                if ifd.photometric == 5 && ifd.usesByteStreamCodec && ifd.samplesPerPixel != 4 {
+                    throw SlideError.unsupportedFormat(OpenLoupeLocalization.string("Expected four CMYK samples per pixel."))
+                }
+                guard ifd.usesByteStreamCodec else { continue }
+                if ifd.photometric == 6, let sampling = ifd.chromaSampling,
+                   sampling.x != 1 || sampling.y != 1 {
+                    guard ifd.planarConfiguration == 1, ifd.samplesPerPixel == 3, ifd.predictor == 1 else {
+                        throw SlideError.unsupportedFormat(OpenLoupeLocalization.string("Unsupported subsampled TIFF YCbCr layout."))
+                    }
+                }
                 guard ifd.hasUniformUnsignedSamples, ifd.bitsPerSample == 8 || ifd.bitsPerSample == 16 else {
                     throw SlideError.unsupportedFormat(OpenLoupeLocalization.string(
                         "TIFF pixel data must use unsigned 8-bit or 16-bit samples."
                     ))
                 }
             }
-            let ds = max(1.0, Double(baseW) / Double(max(1, refIFD.width)))
+            let ds = max(1.0, Double(baseW) / Double(max(1, refIFD.displayWidth)))
+            let dsY = max(1.0, Double(baseIFD.displayHeight) / Double(refIFD.displayHeight))
             levels.append(PyramidLevel(
                 index: idx,
-                width: refIFD.width,
-                height: refIFD.height,
-                downsample: ds,
-                tileWidth: refIFD.virtualTileWidth,
-                tileHeight: refIFD.virtualTileHeight,
+                width: refIFD.displayWidth,
+                height: refIFD.displayHeight,
+                downsample: ds, downsampleY: dsY,
+                tileWidth: refIFD.displayTileWidth,
+                tileHeight: refIFD.displayTileHeight,
                 micronsPerPixelX: mppX.map { $0 * ds },
-                micronsPerPixelY: (mppY ?? mppX).map { $0 * ds }
+                micronsPerPixelY: (mppY ?? mppX).map { $0 * dsY }
             ))
         }
 
         self.levelIFDs = levelMaps
         self.associatedIFDs = assocMap
         self.isFluorescence = isFluo
+
+        // Parse embedded ICC profiles (Tag 34675) for brightfield color management only.
+        // Fluorescence channels must preserve raw sensor intensities without ColorSync transforms.
+        var parsedColorSpaces: [UInt64: CGColorSpace] = [:]
+        if !isFluo {
+            let allBrightfieldIFDs = levelMaps.flatMap { $0.values } + Array(assocMap.values)
+            for ifd in allBrightfieldIFDs {
+                if let iccData = ifd.iccProfileData,
+                   parsedColorSpaces[ifd.offset] == nil,
+                   let cs = CGColorSpace(iccData: iccData as CFData),
+                   cs.model == .rgb {
+                    parsedColorSpaces[ifd.offset] = cs
+                }
+            }
+        }
+        self.ifdRGBColorSpaces = parsedColorSpaces
+        self.baseRGBColorSpace = parsedColorSpaces[baseIFD.offset]
 
         let compressionDesc = Self.compressionName(baseIFD.compression)
         props["Compression"] = compressionDesc
@@ -718,12 +843,121 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
 
     // MARK: - SlideReader
 
+    public func purgeDecodedImages() async {
+        await stripCache.purge()
+    }
+
     public func readTile(level: Int, col: Int, row: Int, planeGroup: Int) async throws -> DecodedTile? {
         guard level >= 0, level < levelIFDs.count,
               let ifd = levelIFDs[level][planeGroup] else {
             return nil
         }
 
+        let grid = metadata.levels[level]
+        guard col >= 0, row >= 0, col < grid.tilesX, row < grid.tilesY else { return nil }
+        let tile: DecodedTile?
+        if ifd.orientation == 1 && grid.tileWidth == ifd.virtualTileWidth && grid.tileHeight == ifd.virtualTileHeight {
+            tile = try await readNativeTile(ifd, col: col, row: row)
+        } else {
+            tile = try await readDisplayTile(ifd, col: col, row: row, width: grid.tileWidth, height: grid.tileHeight)
+        }
+        // A monochrome scanner level still participates in the brightfield pipeline.
+        guard !isFluorescence, ifd.isGray, let tile, let gray = tile.channelPlane(componentIndex: 0) else { return tile }
+        let count = try Self.checkedProduct([tile.width, tile.height, 4], maxValue: Self.maxDecodedBlockBytes)
+        let step = gray.bitDepth > 8 ? 2 : 1
+        var rgba = Data(repeating: 255, count: count)
+        gray.data.withUnsafeBytes { (src: UnsafeRawBufferPointer) in
+            rgba.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in
+                for i in 0..<min(count / 4, src.count / step) {
+                    let v = src[i * step + step - 1]
+                    dst[i * 4] = v
+                    dst[i * 4 + 1] = v
+                    dst[i * 4 + 2] = v
+                }
+            }
+        }
+        return .rgba8(width: tile.width, height: tile.height, data: rgba)
+    }
+
+    /// Each plane may have its own storage grid. Map the requested display rectangle
+    /// back to native coordinates before decoding, excluding padding at image edges.
+    private func readDisplayTile(_ ifd: TIFFIFD, col: Int, row: Int, width: Int, height: Int) async throws -> DecodedTile? {
+        let flipX = [2, 3, 6, 7].contains(ifd.orientation)
+        let flipY = [3, 4, 7, 8].contains(ifd.orientation)
+        let x = col * width, y = row * height
+        let w = min(width, ifd.displayWidth - x), h = min(height, ifd.displayHeight - y)
+        guard w > 0, h > 0 else { return nil }
+        let u = flipX ? ifd.displayWidth - x - w : x
+        let v = flipY ? ifd.displayHeight - y - h : y
+        let sx = ifd.swapsAxes ? v : u, sy = ifd.swapsAxes ? u : v
+        let ex = sx + (ifd.swapsAxes ? h : w), ey = sy + (ifd.swapsAxes ? w : h)
+        let tw = ifd.virtualTileWidth, th = ifd.virtualTileHeight
+        var planes: [Data] = []
+        var pixelBytes = 0
+        var planar = false
+        for r in (sy / th)...((ey - 1) / th) {
+            for c in (sx / tw)...((ex - 1) / tw) {
+                try Task.checkCancellation()
+                guard let tile = try await readNativeTile(ifd, col: c, row: r) else { continue }
+                let sources: [Data], bytes: Int, isPlanar: Bool
+                switch tile {
+                case .rgba8(_, _, let data): (sources, bytes, isPlanar) = ([data], 4, false)
+                case .gray8(_, _, let data): (sources, bytes, isPlanar) = ([data], 1, false)
+                case .gray16(_, _, let data): (sources, bytes, isPlanar) = ([data], 2, false)
+                case .planar8(_, _, let data): (sources, bytes, isPlanar) = (data, 1, true)
+                case .planar16(_, _, let data): (sources, bytes, isPlanar) = (data, 2, true)
+                }
+                if planes.isEmpty {
+                    guard !sources.isEmpty else { continue }
+                    pixelBytes = bytes
+                    planar = isPlanar
+                    let size = try Self.checkedProduct([width, height, bytes], maxValue: Self.maxDecodedBlockBytes / sources.count)
+                    planes = Array(repeating: Data(repeating: bytes == 4 ? 255 : 0, count: size), count: sources.count)
+                }
+                guard pixelBytes == bytes, sources.count == planes.count, isPlanar == planar else {
+                    throw SlideError.corruptMetadata(OpenLoupeLocalization.string("Inconsistent tile samples in TIFF plane."))
+                }
+                let ox = c * tw, oy = r * th
+                let left = max(sx, ox), top = max(sy, oy)
+                let right = min(ex, ox + min(tw, tile.width)), bottom = min(ey, oy + min(th, tile.height))
+                guard left < right, top < bottom else { continue }
+                let xStep = ifd.swapsAxes ? (flipY ? -width : width) : (flipX ? -1 : 1)
+                for (i, source) in sources.enumerated() {
+                    guard source.count >= tile.width * tile.height * bytes else {
+                        throw SlideError.decodingFailure(OpenLoupeLocalization.string("Truncated TIFF pixel buffer."))
+                    }
+                    source.withUnsafeBytes { src in
+                        planes[i].withUnsafeMutableBytes { dst in
+                            guard let input = src.baseAddress, let output = dst.baseAddress else { return }
+                            for j in top..<bottom {
+                                let dx = (ifd.swapsAxes ? j : left) - u
+                                let dy = (ifd.swapsAxes ? left : j) - v
+                                let start = (flipY ? h - 1 - dy : dy) * width + (flipX ? w - 1 - dx : dx)
+                                let offset = (j - oy) * tile.width + left - ox
+                                if xStep == 1 {
+                                    memcpy(output + start * bytes, input + offset * bytes, (right - left) * bytes)
+                                } else {
+                                    for k in 0..<(right - left) {
+                                        memcpy(output + (start + k * xStep) * bytes, input + (offset + k) * bytes, bytes)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        guard let first = planes.first else { return nil }
+        if pixelBytes == 4 { return .rgba8(width: width, height: height, data: first) }
+        if planar {
+            return pixelBytes == 2 ? .planar16(width: width, height: height, planes: planes)
+                                   : .planar8(width: width, height: height, planes: planes)
+        }
+        return pixelBytes == 2 ? .gray16(width: width, height: height, data: first)
+                               : .gray8(width: width, height: height, data: first)
+    }
+
+    private func readNativeTile(_ ifd: TIFFIFD, col: Int, row: Int) async throws -> DecodedTile? {
         if ifd.isTiled {
             let tilesX = (ifd.width + ifd.tileWidth - 1) / ifd.tileWidth
             let tilesY = (ifd.height + ifd.tileHeight - 1) / ifd.tileHeight
@@ -740,8 +974,9 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 for c in 0..<spp {
                     let tileIndex = c * tilesPerPlane + baseIndex
                     guard tileIndex < ifd.tileOffsets.count, tileIndex < ifd.tileByteCounts.count else {
-                        planes.append(Data(count: planeByteLen))
-                        continue
+                        throw SlideError.corruptMetadata(
+                            OpenLoupeLocalization.string("TIFF tile offset table is truncated.")
+                        )
                     }
                     let byteCount = try Self.checkedByteCount(ifd.tileByteCounts[tileIndex])
                     if byteCount == 0 {
@@ -756,7 +991,11 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 return combinePlanarSamplePlanes(planes, width: ifd.tileWidth, height: ifd.tileHeight, ifd: ifd)
             }
 
-            guard baseIndex < ifd.tileOffsets.count, baseIndex < ifd.tileByteCounts.count else { return nil }
+            guard baseIndex < ifd.tileOffsets.count, baseIndex < ifd.tileByteCounts.count else {
+                throw SlideError.corruptMetadata(
+                    OpenLoupeLocalization.string("TIFF tile offset table is truncated.")
+                )
+            }
             let offset = ifd.tileOffsets[baseIndex]
             let byteCount = try Self.checkedByteCount(ifd.tileByteCounts[baseIndex])
             if byteCount == 0 {
@@ -777,6 +1016,36 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
 
     // MARK: - Block & Strip Decoding
 
+    // JPEG codestreams do not carry the enclosing TIFF's WhiteIsZero tag.
+    private func decodeGrayImage(_ data: Data, ifd: TIFFIFD) throws -> DecodedTile {
+        let tile = try ImageCodec.decodeToGrayscale(data)
+        guard ifd.photometric == 0, var plane = tile.channelPlane(componentIndex: 0) else { return tile }
+        plane.data.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+            for i in bytes.indices { bytes[i] = ~bytes[i] }
+        }
+        return plane.bitDepth > 8 ? .gray16(width: tile.width, height: tile.height, data: plane.data)
+                                   : .gray8(width: tile.width, height: tile.height, data: plane.data)
+    }
+
+    private func brightfieldICCColorSpace(for ifd: TIFFIFD, inheritBase: Bool = true) -> CGColorSpace? {
+        guard !isFluorescence else { return nil }
+        if let specific = ifdRGBColorSpaces[ifd.offset] {
+            return specific
+        }
+        return inheritBase ? baseRGBColorSpace : nil
+    }
+
+    private func applyBrightfieldICCIfNeeded(_ rgba: inout Data, width: Int, height: Int, ifd: TIFFIFD) {
+        guard let icc = brightfieldICCColorSpace(for: ifd) else { return }
+        rgba = ImageCodec.convertRGBA8ColorSpace(
+            rgba,
+            width: width,
+            height: height,
+            from: icc,
+            to: SlideCompositor.outputColorSpace
+        )
+    }
+
     private func decodeBlock(raw: Data, ifd: TIFFIFD, blockWidth: Int, blockHeight: Int) throws -> DecodedTile {
         let comp = ifd.compression
         let spp = max(1, ifd.samplesPerPixel)
@@ -791,12 +1060,20 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 samplesPerPixel: spp
             )
             if spp == 1 {
-                return try ImageCodec.decodeToGrayscale(merged)
+                return try decodeGrayImage(merged, ifd: ifd)
             } else if isFluorescence {
                 let (w, h, planes) = try ImageCodec.decodeToPlanarRGB8(merged)
                 return .planar8(width: w, height: h, planes: planes)
             } else {
-                let (w, h, rgba) = try ImageCodec.decodeToRGBA8(merged)
+                let hasContainerICC = ImageCodec.hasEmbeddedICCProfile(merged)
+                var (w, h, rgba) = try ImageCodec.decodeToRGBA8(
+                    merged,
+                    convertRawJ2KYCbCr: false,
+                    targetColorSpace: hasContainerICC ? SlideCompositor.outputColorSpace : nil
+                )
+                if !hasContainerICC {
+                    applyBrightfieldICCIfNeeded(&rgba, width: w, height: h, ifd: ifd)
+                }
                 return .rgba8(width: w, height: h, data: rgba)
             }
         }
@@ -805,19 +1082,35 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             let isJ2KYCbCr = (comp == 33003) || (ifd.photometric == 6)
             let wrapped = ImageCodec.wrapRawJ2KInJP2(raw, isYCbCr: isJ2KYCbCr)
             if spp == 1 {
-                return try ImageCodec.decodeToGrayscale(wrapped)
+                return try decodeGrayImage(wrapped, ifd: ifd)
             } else if isFluorescence {
                 let (w, h, planes) = try ImageCodec.decodeToPlanarRGB8(wrapped)
                 return .planar8(width: w, height: h, planes: planes)
             } else {
-                let (w, h, rgba) = try ImageCodec.decodeToRGBA8(wrapped, convertRawJ2KYCbCr: false)
+                let hasContainerICC = ImageCodec.hasEmbeddedICCProfile(wrapped)
+                var (w, h, rgba) = try ImageCodec.decodeToRGBA8(
+                    wrapped,
+                    convertRawJ2KYCbCr: false,
+                    targetColorSpace: hasContainerICC ? SlideCompositor.outputColorSpace : nil
+                )
+                if !hasContainerICC {
+                    applyBrightfieldICCIfNeeded(&rgba, width: w, height: h, ifd: ifd)
+                }
                 return .rgba8(width: w, height: h, data: rgba)
             }
         }
 
         // Byte-stream codecs (Uncompressed, LZW, Deflate/Zlib, PackBits)
         let bytesPerSample = max(1, (bps + 7) / 8)
-        let expectedBytes = try Self.checkedProduct([blockWidth, blockHeight, spp, bytesPerSample], maxValue: Self.maxDecodedBlockBytes)
+        let fullBytes = try Self.checkedProduct([blockWidth, blockHeight, spp, bytesPerSample], maxValue: Self.maxDecodedBlockBytes)
+        let sampling = ifd.chromaSampling ?? (x: 2, y: 2)
+        let grouped = ifd.photometric == 6 && spp == 3 && ifd.predictor == 1 && (sampling.x > 1 || sampling.y > 1)
+        let groupSize = sampling.x * sampling.y + 2
+        let packedBytes = grouped ? try Self.checkedProduct([
+            (blockWidth + sampling.x - 1) / sampling.x, (blockHeight + sampling.y - 1) / sampling.y,
+            groupSize, bytesPerSample
+        ], maxValue: Self.maxDecodedBlockBytes) : fullBytes
+        let expectedBytes = ifd.chromaSampling == nil ? max(fullBytes, packedBytes) : packedBytes
         var decoded: Data
         switch comp {
         case 1:
@@ -829,9 +1122,56 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         case 32773:
             decoded = ImageCodec.decompressPackBits(raw, expectedBytes: expectedBytes)
         default:
-            throw SlideError.unsupportedCompression("TIFF compression code \(comp)")
+            throw SlideError.unsupportedCompression(
+                OpenLoupeLocalization.format(
+                    "TIFF compression '%@' (code %lld) is not supported.",
+                    Self.compressionName(comp),
+                    Int64(comp)
+                )
+            )
         }
 
+        // A clump contains X*Y luma values and a shared Cb/Cr pair, including
+        // padding at the right and bottom. Some ungrouped writers omit tag 530.
+        if grouped && !(ifd.chromaSampling == nil && decoded.count == fullBytes && packedBytes != fullBytes) {
+            guard decoded.count >= packedBytes else {
+                throw SlideError.decodingFailure(OpenLoupeLocalization.string("Truncated TIFF YCbCr data."))
+            }
+            let count = try Self.checkedProduct([blockWidth, blockHeight, 4], maxValue: Self.maxDecodedBlockBytes)
+            var rgba = Data(repeating: 255, count: count)
+            let high = bps == 16 && isLittleEndian ? 1 : 0
+            decoded.withUnsafeBytes { (src: UnsafeRawBufferPointer) in
+                rgba.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in
+                    var base = high
+                    for y in stride(from: 0, to: blockHeight, by: sampling.y) {
+                        for x in stride(from: 0, to: blockWidth, by: sampling.x) {
+                            let chroma = base + (groupSize - 2) * bytesPerSample
+                            for j in 0..<min(sampling.y, blockHeight - y) {
+                                for i in 0..<min(sampling.x, blockWidth - x) {
+                                    let p = 4 * ((y + j) * blockWidth + x + i)
+                                    dst[p] = src[base + (j * sampling.x + i) * bytesPerSample]
+                                    dst[p + 1] = src[chroma]
+                                    dst[p + 2] = src[chroma + bytesPerSample]
+                                }
+                            }
+                            base += groupSize * bytesPerSample
+                        }
+                    }
+                }
+            }
+            convertPhotometric(&rgba, ifd: ifd)
+            applyBrightfieldICCIfNeeded(&rgba, width: blockWidth, height: blockHeight, ifd: ifd)
+            return .rgba8(width: blockWidth, height: blockHeight, data: rgba)
+        }
+        guard decoded.count >= fullBytes else {
+            throw SlideError.decodingFailure(
+                OpenLoupeLocalization.format(
+                    "Truncated TIFF pixel block (%lld of %lld bytes).",
+                    Int64(decoded.count),
+                    Int64(fullBytes)
+                )
+            )
+        }
         if ifd.predictor == 2 {
             ImageCodec.undoHorizontalPredictor(
                 data: &decoded,
@@ -862,13 +1202,13 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 photometric: 1,
                 samplesPerPixel: 1
             )
-            let gray = try ImageCodec.decodeToGrayscale(merged)
+            let gray = try decodeGrayImage(merged, ifd: ifd)
             return normalizePlaneBuffer(gray, targetBytes: targetBytes)
         }
 
         if comp == 33003 || comp == 33005 || comp == 34712 {
             let wrapped = ImageCodec.wrapRawJ2KInJP2(raw, isYCbCr: false)
-            let gray = try ImageCodec.decodeToGrayscale(wrapped)
+            let gray = try decodeGrayImage(wrapped, ifd: ifd)
             return normalizePlaneBuffer(gray, targetBytes: targetBytes)
         }
 
@@ -885,7 +1225,23 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         case 32773:
             decoded = ImageCodec.decompressPackBits(raw, expectedBytes: expectedBytes)
         default:
-            throw SlideError.unsupportedCompression("TIFF compression code \(comp)")
+            throw SlideError.unsupportedCompression(
+                OpenLoupeLocalization.format(
+                    "TIFF compression '%@' (code %lld) is not supported.",
+                    Self.compressionName(comp),
+                    Int64(comp)
+                )
+            )
+        }
+
+        guard decoded.count >= expectedBytes else {
+            throw SlideError.decodingFailure(
+                OpenLoupeLocalization.format(
+                    "Truncated TIFF pixel block (%lld of %lld bytes).",
+                    Int64(decoded.count),
+                    Int64(expectedBytes)
+                )
+            )
         }
 
         if ifd.predictor == 2 {
@@ -986,7 +1342,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                     }
                 }
             }
-            if spp == 1 {
+            if spp == 1 || (spp == 2 && ifd.photometric <= 1) {
                 for i in 0..<pixelCount {
                     let v = d[i * 4]
                     d[i * 4 + 1] = v
@@ -994,10 +1350,24 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 }
             }
         }
-        if ifd.photometric == 6 {
-            ImageCodec.convertYCbCrToRGBInPlace(&rgba, pixelCount: pixelCount)
-        }
+        convertPhotometric(&rgba, ifd: ifd)
+        applyBrightfieldICCIfNeeded(&rgba, width: width, height: height, ifd: ifd)
         return .rgba8(width: width, height: height, data: rgba)
+    }
+
+    private func convertPhotometric(_ rgba: inout Data, ifd: TIFFIFD) {
+        if ifd.photometric == 6 {
+            ImageCodec.convertYCbCrToRGBInPlace(&rgba, pixelCount: rgba.count / 4)
+        } else if ifd.photometric == 5 {
+            // The fourth separated sample is black ink, not transparency.
+            rgba.withUnsafeMutableBytes { (bytes: UnsafeMutableRawBufferPointer) in
+                for i in stride(from: 0, to: bytes.count, by: 4) {
+                    let white = 255 - Int(bytes[i + 3])
+                    for c in 0..<3 { bytes[i + c] = UInt8(((255 - Int(bytes[i + c])) * white + 127) / 255) }
+                    bytes[i + 3] = 255
+                }
+            }
+        }
     }
 
     private func packRawPixels(_ raw: Data, width: Int, height: Int, ifd: TIFFIFD) -> DecodedTile {
@@ -1005,6 +1375,22 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         let bps = ifd.bitsPerSample
         let pixelCount = width * height
         let invert = (ifd.photometric == 0)
+
+        if ifd.photometric == 3, spp == 1, [8, 16].contains(bps), ifd.colorMap.count == 3 * (1 << bps) {
+            let entries = 1 << bps
+            var rgba = Data(repeating: 255, count: pixelCount * 4)
+            rgba.withUnsafeMutableBytes { (out: UnsafeMutableRawBufferPointer) in
+                raw.withUnsafeBytes { (src: UnsafeRawBufferPointer) in
+                    for i in 0..<min(pixelCount, raw.count / (bps / 8)) {
+                        let index = bps == 8 ? Int(src[i]) :
+                            Int(src[2 * i + (isLittleEndian ? 0 : 1)]) + 256 * Int(src[2 * i + (isLittleEndian ? 1 : 0)])
+                        for c in 0..<3 { out[4 * i + c] = ifd.colorMap[c * entries + index] }
+                    }
+                }
+            }
+            applyBrightfieldICCIfNeeded(&rgba, width: width, height: height, ifd: ifd)
+            return .rgba8(width: width, height: height, data: rgba)
+        }
 
         if spp == 1 {
             if bps == 16 {
@@ -1095,13 +1481,22 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                       let d = dRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
                 for i in 0..<availPixels {
                     let dst = i * 4
-                    if bps == 16 {
+                    if spp == 2 && ifd.photometric <= 1 {
+                        // Grayscale plus an extra sample. Never treat alpha as green.
+                        let high = bps == 16 && isLittleEndian ? 1 : 0
+                        let gray = s[i * spp * bytesPerSample + high]
+                        let value = invert ? ~gray : gray
+                        d[dst] = value
+                        d[dst + 1] = value
+                        d[dst + 2] = value
+                        d[dst + 3] = 255
+                    } else if bps == 16 {
                         let base = i * spp * 2
                         let hiOff = isLittleEndian ? 1 : 0
                         d[dst] = s[base + hiOff]
                         d[dst + 1] = spp > 1 ? s[base + 2 + hiOff] : d[dst]
                         d[dst + 2] = spp > 2 ? s[base + 4 + hiOff] : d[dst]
-                        d[dst + 3] = 255
+                        d[dst + 3] = ifd.photometric == 5 && spp >= 4 ? s[base + 6 + hiOff] : 255
                     } else {
                         let base = i * spp
                         d[dst] = s[base]
@@ -1112,9 +1507,8 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 }
             }
         }
-        if ifd.photometric == 6 {
-            ImageCodec.convertYCbCrToRGBInPlace(&rgba, pixelCount: pixelCount)
-        }
+        convertPhotometric(&rgba, ifd: ifd)
+        applyBrightfieldICCIfNeeded(&rgba, width: width, height: height, ifd: ifd)
         return .rgba8(width: width, height: height, data: rgba)
     }
 
@@ -1130,20 +1524,30 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         let rps = max(1, ifd.rowsPerStrip > 0 ? ifd.rowsPerStrip : ifd.height)
         let spp = max(1, ifd.samplesPerPixel)
         let stripsPerPlane = (ifd.height + rps - 1) / rps
-        let maxStripCount = ifd.planarConfiguration == 2 && spp > 1
-            ? min(stripsPerPlane, ifd.stripOffsets.count / spp)
-            : ifd.stripOffsets.count
-        guard maxStripCount > 0 else { return nil }
+        guard stripsPerPlane > 0 else { return nil }
 
         let firstStrip = y0 / rps
-        let lastStrip = min(maxStripCount - 1, (y0 + copyH - 1) / rps)
-        guard firstStrip <= lastStrip, firstStrip < maxStripCount else { return nil }
+        let lastStrip = min(stripsPerPlane - 1, (y0 + copyH - 1) / rps)
+        guard firstStrip <= lastStrip else { return nil }
 
         // Decode or slice overlapping strips
         var stripSlices: [(stripY: Int, stripH: Int, originX: Int, originY: Int, tile: DecodedTile)] = []
         stripSlices.reserveCapacity(lastStrip - firstStrip + 1)
 
+        let planeCount = ifd.planarConfiguration == 2 ? spp : 1
         for stripIdx in firstStrip...lastStrip {
+            for c in 0..<planeCount {
+                let index = c * stripsPerPlane + stripIdx
+                guard index < ifd.stripOffsets.count, index < ifd.stripByteCounts.count else {
+                    throw SlideError.corruptMetadata(
+                        OpenLoupeLocalization.string("TIFF strip offset table is truncated.")
+                    )
+                }
+            }
+            // Leave explicit zero-byte sparse rows at the output background.
+            if (0..<planeCount).allSatisfy({ c in
+                ifd.stripByteCounts[c * stripsPerPlane + stripIdx] == 0
+            }) { continue }
             let stripY = stripIdx * rps
             let stripH = min(rps, ifd.height - stripY)
             let isJPEG = (ifd.compression == 6 || ifd.compression == 7)
@@ -1180,12 +1584,16 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                     continue
                 }
                 if isGiantStrip {
-                    throw SlideError.decodingFailure("Single-strip JPEG (\(ifd.width)×\(stripH)) lacks restart markers required for tiled streaming")
+                    throw SlideError.decodingFailure(
+                        OpenLoupeLocalization.format("Single-strip JPEG (%lld×%lld) lacks restart markers required for tiled streaming.", Int64(ifd.width), Int64(stripH))
+                    )
                 }
             }
 
             if isGiantStrip {
-                throw SlideError.decodingFailure("Uncompressed/byte-stream strip (\(ifd.width)×\(stripH)) exceeds streaming buffer limit")
+                throw SlideError.decodingFailure(
+                    OpenLoupeLocalization.format("Uncompressed TIFF strip (%lld×%lld) exceeds streaming buffer limit.", Int64(ifd.width), Int64(stripH))
+                )
             }
 
             let key = StripKey(ifdOffset: ifd.offset, stripIndex: stripIdx)
@@ -1197,8 +1605,9 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                     for c in 0..<spp {
                         let idx = c * stripsPerPlane + stripIdx
                         guard idx < ifd.stripOffsets.count, idx < ifd.stripByteCounts.count else {
-                            planes.append(Data(count: planeByteLen))
-                            continue
+                            throw SlideError.corruptMetadata(
+                                OpenLoupeLocalization.string("TIFF strip offset table is truncated.")
+                            )
                         }
                         let len = try Self.checkedByteCount(ifd.stripByteCounts[idx])
                         if len == 0 {
@@ -1211,15 +1620,11 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                     return self.combinePlanarSamplePlanes(planes, width: ifd.width, height: stripH, ifd: ifd)
                 } else {
                     guard stripIdx < ifd.stripOffsets.count, stripIdx < ifd.stripByteCounts.count else {
-                        throw SlideError.ioFailure("Strip \(stripIdx) out of range")
+                        throw SlideError.ioFailure(
+                            OpenLoupeLocalization.format("TIFF strip index %lld is out of range.", Int64(stripIdx))
+                        )
                     }
                     let len = try Self.checkedByteCount(ifd.stripByteCounts[stripIdx])
-                    if len == 0 {
-                        let blankBytes = try Self.checkedProduct([ifd.width, stripH, self.isFluorescence ? (ifd.bitsPerSample > 8 ? 2 : 1) : 4], maxValue: Self.maxDecodedBlockBytes)
-                        return self.isFluorescence
-                            ? (ifd.bitsPerSample > 8 ? .gray16(width: ifd.width, height: stripH, data: Data(count: blankBytes)) : .gray8(width: ifd.width, height: stripH, data: Data(count: blankBytes)))
-                            : .rgba8(width: ifd.width, height: stripH, data: Data(count: blankBytes))
-                    }
                     let raw = try self.file.read(offset: ifd.stripOffsets[stripIdx], length: len)
                     return try self.decodeBlock(raw: raw, ifd: ifd, blockWidth: ifd.width, blockHeight: stripH)
                 }
@@ -1265,7 +1670,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             return .rgba8(width: tw, height: th, data: outRGBA)
 
         case .gray8:
-            var outData = Data(count: tw * th)
+            var outData = Data(repeating: isFluorescence ? 0 : 255, count: tw * th)
             for item in stripSlices {
                 guard let plane = item.tile.channelPlane(componentIndex: 0) else { continue }
                 let sw = item.tile.width
@@ -1290,7 +1695,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             return .gray8(width: tw, height: th, data: outData)
 
         case .gray16:
-            var outData = Data(count: tw * th * 2)
+            var outData = Data(repeating: isFluorescence ? 0 : 255, count: tw * th * 2)
             for item in stripSlices {
                 guard let plane = item.tile.channelPlane(componentIndex: 0) else { continue }
                 let sw = item.tile.width
@@ -1475,13 +1880,17 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         if spp == 1 {
             var out = Data(count: regionW * regionH)
             for job in jobs {
-                guard job.idx + 1 < index.intervalStarts.count else { continue }
+                guard job.idx >= 0, job.idx + 1 < index.intervalStarts.count else {
+                    throw SlideError.decodingFailure(OpenLoupeLocalization.string("Corrupt JPEG restart marker index."))
+                }
                 let s0 = index.intervalStarts[job.idx]
                 let s1 = index.intervalStarts[job.idx + 1]
-                guard s1 > s0 else { continue }
+                guard s1 > s0 else {
+                    throw SlideError.decodingFailure(OpenLoupeLocalization.string("Corrupt JPEG restart marker index."))
+                }
                 let slice = try file.read(offset: index.stripOffset + s0, length: Int(s1 - s0))
                 let mini = index.synthesizeMiniJPEG(width: job.bw, height: job.bh, entropySlice: slice)
-                let decoded = try ImageCodec.decodeToGrayscale(mini)
+                let decoded = try decodeGrayImage(mini, ifd: ifd)
                 guard let plane = decoded.channelPlane(componentIndex: 0) else { continue }
                 let xStart = max(regionX, job.bx)
                 let xEnd = min(regionX + regionW, job.bx + min(job.bw, decoded.width))
@@ -1507,10 +1916,14 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         } else if isFluorescence {
             var planes = (0..<3).map { _ in Data(count: regionW * regionH) }
             for job in jobs {
-                guard job.idx + 1 < index.intervalStarts.count else { continue }
+                guard job.idx >= 0, job.idx + 1 < index.intervalStarts.count else {
+                    throw SlideError.decodingFailure(OpenLoupeLocalization.string("Corrupt JPEG restart marker index."))
+                }
                 let s0 = index.intervalStarts[job.idx]
                 let s1 = index.intervalStarts[job.idx + 1]
-                guard s1 > s0 else { continue }
+                guard s1 > s0 else {
+                    throw SlideError.decodingFailure(OpenLoupeLocalization.string("Corrupt JPEG restart marker index."))
+                }
                 let slice = try file.read(offset: index.stripOffset + s0, length: Int(s1 - s0))
                 let mini = index.synthesizeMiniJPEG(width: job.bw, height: job.bh, entropySlice: slice)
                 let (dw, dh, srcPlanes) = try ImageCodec.decodeToPlanarRGB8(mini)
@@ -1549,14 +1962,23 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                     p[i * 4] = bgR; p[i * 4 + 1] = bgG; p[i * 4 + 2] = bgB; p[i * 4 + 3] = 255
                 }
             }
+            let hasContainerICC = ImageCodec.hasEmbeddedICCProfile(index.mergedHeaderBytes)
             for job in jobs {
-                guard job.idx + 1 < index.intervalStarts.count else { continue }
+                guard job.idx >= 0, job.idx + 1 < index.intervalStarts.count else {
+                    throw SlideError.decodingFailure(OpenLoupeLocalization.string("Corrupt JPEG restart marker index."))
+                }
                 let s0 = index.intervalStarts[job.idx]
                 let s1 = index.intervalStarts[job.idx + 1]
-                guard s1 > s0 else { continue }
+                guard s1 > s0 else {
+                    throw SlideError.decodingFailure(OpenLoupeLocalization.string("Corrupt JPEG restart marker index."))
+                }
                 let slice = try file.read(offset: index.stripOffset + s0, length: Int(s1 - s0))
                 let mini = index.synthesizeMiniJPEG(width: job.bw, height: job.bh, entropySlice: slice)
-                let (dw, dh, rgba) = try ImageCodec.decodeToRGBA8(mini)
+                let (dw, dh, rgba) = try ImageCodec.decodeToRGBA8(
+                    mini,
+                    convertRawJ2KYCbCr: false,
+                    targetColorSpace: hasContainerICC ? SlideCompositor.outputColorSpace : nil
+                )
                 let xStart = max(regionX, job.bx)
                 let xEnd = min(regionX + regionW, job.bx + min(job.bw, dw))
                 let yStart = max(regionY, job.by)
@@ -1576,6 +1998,9 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                         }
                     }
                 }
+            }
+            if !hasContainerICC {
+                applyBrightfieldICCIfNeeded(&outRGBA, width: regionW, height: regionH, ifd: ifd)
             }
             return .rgba8(width: regionW, height: regionH, data: outRGBA)
         }
@@ -1676,18 +2101,48 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         let mcusPerRow = (ifd.width + mcuW - 1) / mcuW
         let mcuRows = (stripH + mcuH - 1) / mcuH
 
+        guard stripOffset <= file.fileSize, stripLength <= file.fileSize - stripOffset else {
+            throw SlideError.ioFailure(OpenLoupeLocalization.string("TIFF strip offset table is truncated."))
+        }
+        let stripEnd = stripOffset + stripLength
         var intervalStarts: [UInt64] = []
         if stripIdx == 0 && !ifd.mcuStarts.isEmpty {
             let firstVal = ifd.mcuStarts[0]
-            let isAbsolute = (firstVal >= stripOffset && firstVal < stripOffset + stripLength)
-            var normalized: [UInt64] = ifd.mcuStarts.map { val in
-                isAbsolute ? (val &- stripOffset) : val
+            let isAbsolute = (firstVal >= stripOffset && firstVal < stripEnd)
+            var normalized: [UInt64] = []
+            normalized.reserveCapacity(ifd.mcuStarts.count)
+            for val in ifd.mcuStarts {
+                let rel: UInt64
+                if isAbsolute {
+                    guard val >= stripOffset, val < stripEnd else { return nil }
+                    rel = val - stripOffset
+                } else {
+                    guard val < stripLength else { return nil }
+                    rel = val
+                }
+                normalized.append(rel)
             }
             if let firstNorm = normalized.first, firstNorm < UInt64(rawHeaderLen) {
                 let shift = UInt64(rawHeaderLen) - firstNorm
-                normalized = normalized.map { $0 + shift }
+                var shiftedStarts: [UInt64] = []
+                shiftedStarts.reserveCapacity(normalized.count)
+                for rel in normalized {
+                    let (shifted, overflow) = rel.addingReportingOverflow(shift)
+                    guard !overflow, shifted < stripLength else { return nil }
+                    shiftedStarts.append(shifted)
+                }
+                normalized = shiftedStarts
             }
-            intervalStarts = normalized.filter { $0 < stripLength }
+            // Enforce strict monotonic increasing interval starts within the strip entropy payload.
+            var lastStart: UInt64 = 0
+            for pos in normalized {
+                guard pos >= UInt64(rawHeaderLen), pos < stripLength else { return nil }
+                if !intervalStarts.isEmpty {
+                    guard pos > lastStart else { return nil }
+                }
+                intervalStarts.append(pos)
+                lastStart = pos
+            }
             if intervalStarts.isEmpty || intervalStarts[0] > UInt64(rawHeaderLen) {
                 intervalStarts.insert(UInt64(rawHeaderLen), at: 0)
             }
@@ -1739,7 +2194,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
 
     private func renderFullIFDToCGImage(_ ifd: TIFFIFD) async throws -> CGImage? {
         guard ifd.width > 0, ifd.height > 0, ifd.width <= 8192, ifd.height <= 8192 else { return nil }
-        if !ifd.isTiled && ifd.stripOffsets.count == 1 && !ifd.stripByteCounts.isEmpty && (ifd.compression == 7 || ifd.compression == 6) {
+        if brightfieldICCColorSpace(for: ifd, inheritBase: false) == nil && ifd.orientation == 1 && ifd.photometric != 0 && !ifd.isTiled && ifd.stripOffsets.count == 1 && !ifd.stripByteCounts.isEmpty && (ifd.compression == 7 || ifd.compression == 6) {
             let stripLen = try Self.checkedByteCount(ifd.stripByteCounts[0])
             guard stripLen > 0 else { return nil }
             let raw = try file.read(offset: ifd.stripOffsets[0], length: stripLen)
@@ -1752,51 +2207,27 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             return ImageCodec.decodeCGImage(merged)
         }
         // Compose strips/tiles into an RGBA8 buffer (supporting RGB, grayscale 8/16-bit, and planar tiles)
-        let rgbaBytes = try Self.checkedProduct([ifd.width, ifd.height, 4], maxValue: 268_435_456)
+        let rgbaBytes = try Self.checkedProduct([ifd.displayWidth, ifd.displayHeight, 4], maxValue: 268_435_456)
         var rgba = Data(count: rgbaBytes)
-        let tw = ifd.virtualTileWidth
-        let th = ifd.virtualTileHeight
-        let cols = (ifd.width + tw - 1) / tw
-        let rows = (ifd.height + th - 1) / th
+        let tw = ifd.displayTileWidth
+        let th = ifd.displayTileHeight
+        let cols = (ifd.displayWidth + tw - 1) / tw
+        let rows = (ifd.displayHeight + th - 1) / th
 
         for r in 0..<rows {
             for c in 0..<cols {
-                let tile: DecodedTile?
-                if ifd.isTiled {
-                    let baseIndex = r * cols + c
-                    if ifd.planarConfiguration == 2 && ifd.samplesPerPixel > 1 {
-                        let spp = ifd.samplesPerPixel
-                        let tilesPerPlane = try Self.checkedProduct([cols, rows], maxValue: 100_000_000)
-                        let planeByteLen = try Self.checkedProduct([ifd.tileWidth, ifd.tileHeight, ifd.bitsPerSample > 8 ? 2 : 1], maxValue: Self.maxDecodedBlockBytes)
-                        var planes: [Data] = []
-                        for p in 0..<spp {
-                            let idx = p * tilesPerPlane + baseIndex
-                            if idx < ifd.tileOffsets.count, idx < ifd.tileByteCounts.count, ifd.tileByteCounts[idx] > 0 {
-                                let len = try Self.checkedByteCount(ifd.tileByteCounts[idx])
-                                let raw = try file.read(offset: ifd.tileOffsets[idx], length: len)
-                                planes.append(try decodeSinglePlaneBlock(raw: raw, ifd: ifd, blockWidth: ifd.tileWidth, blockHeight: ifd.tileHeight))
-                            } else {
-                                planes.append(Data(count: planeByteLen))
-                            }
-                        }
-                        tile = combinePlanarSamplePlanes(planes, width: ifd.tileWidth, height: ifd.tileHeight, ifd: ifd)
-                    } else {
-                        guard baseIndex < ifd.tileOffsets.count, baseIndex < ifd.tileByteCounts.count else { continue }
-                        let len = try Self.checkedByteCount(ifd.tileByteCounts[baseIndex])
-                        if len == 0 { continue }
-                        let raw = try file.read(offset: ifd.tileOffsets[baseIndex], length: len)
-                        tile = try decodeBlock(raw: raw, ifd: ifd, blockWidth: ifd.tileWidth, blockHeight: ifd.tileHeight)
-                    }
+                let tile = if ifd.orientation == 1 {
+                    try await readNativeTile(ifd, col: c, row: r)
                 } else {
-                    tile = try await readStrippedVirtualTile(ifd: ifd, col: c, row: r)
+                    try await readDisplayTile(ifd, col: c, row: r, width: tw, height: th)
                 }
                 guard let tile else { continue }
                 let dw = tile.width
                 let dh = tile.height
                 let x0 = c * tw
                 let y0 = r * th
-                let cw = min(dw, ifd.width - x0)
-                let ch = min(dh, ifd.height - y0)
+                let cw = min(dw, ifd.displayWidth - x0)
+                let ch = min(dh, ifd.displayHeight - y0)
                 guard cw > 0, ch > 0 else { continue }
 
                 switch tile {
@@ -1806,7 +2237,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                             guard let s = sRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
                                   let d = dRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
                             for y in 0..<ch {
-                                memcpy(d.advanced(by: ((y0 + y) * ifd.width + x0) * 4), s.advanced(by: y * dw * 4), cw * 4)
+                                memcpy(d.advanced(by: ((y0 + y) * ifd.displayWidth + x0) * 4), s.advanced(by: y * dw * 4), cw * 4)
                             }
                         }
                     }
@@ -1816,7 +2247,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                             guard let s = sRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
                                   let d = dRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
                             for y in 0..<ch {
-                                let dRow = ((y0 + y) * ifd.width + x0) * 4
+                                let dRow = ((y0 + y) * ifd.displayWidth + x0) * 4
                                 let sRow = y * dw
                                 for x in 0..<cw {
                                     let v = s[sRow + x]
@@ -1832,7 +2263,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                             guard let s = sRaw.baseAddress?.assumingMemoryBound(to: UInt16.self),
                                   let d = dRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
                             for y in 0..<ch {
-                                let dRow = ((y0 + y) * ifd.width + x0) * 4
+                                let dRow = ((y0 + y) * ifd.displayWidth + x0) * 4
                                 let sRow = y * dw
                                 for x in 0..<cw {
                                     let v = UInt8(UInt16(littleEndian: s[sRow + x]) >> 8)
@@ -1856,7 +2287,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                                           let bPtr = bRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
                                           let d = dRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
                                     for y in 0..<ch {
-                                        let dRow = ((y0 + y) * ifd.width + x0) * 4
+                                        let dRow = ((y0 + y) * ifd.displayWidth + x0) * 4
                                         let sRow = y * dw
                                         for x in 0..<cw {
                                             let o = dRow + x * 4
@@ -1884,7 +2315,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                                           let bPtr = bRaw.baseAddress?.assumingMemoryBound(to: UInt16.self),
                                           let d = dRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
                                     for y in 0..<ch {
-                                        let dRow = ((y0 + y) * ifd.width + x0) * 4
+                                        let dRow = ((y0 + y) * ifd.displayWidth + x0) * 4
                                         let sRow = y * dw
                                         for x in 0..<cw {
                                             let o = dRow + x * 4
@@ -1901,7 +2332,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 }
             }
         }
-        return Self.makeCGImageFromRGBA8(rgba, width: ifd.width, height: ifd.height)
+        return Self.makeCGImageFromRGBA8(rgba, width: ifd.displayWidth, height: ifd.displayHeight)
     }
 
     // MARK: - TIFF IFD Binary Parser
@@ -1912,14 +2343,14 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
 
     private static func checkedByteCount(_ raw: UInt64, maxBytes: Int = maxDecodedBlockBytes) throws -> Int {
         guard let value = Int(exactly: raw), value >= 0, value <= maxBytes else {
-            throw SlideError.corruptMetadata("TIFF block byte count out of safe bounds (\(raw))")
+            throw SlideError.corruptMetadata(OpenLoupeLocalization.string("TIFF metadata value exceeds safe bounds."))
         }
         return value
     }
 
     private static func checkedDimension(_ raw: UInt64, label: String, maxValue: Int) throws -> Int {
         guard let value = Int(exactly: raw), value >= 0, value <= maxValue else {
-            throw SlideError.corruptMetadata("TIFF \(label) out of safe bounds (\(raw))")
+            throw SlideError.corruptMetadata(OpenLoupeLocalization.string("TIFF metadata value exceeds safe bounds."))
         }
         return value
     }
@@ -1928,11 +2359,11 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         var acc = 1
         for factor in factors {
             guard factor >= 0 else {
-                throw SlideError.corruptMetadata("Negative TIFF dimension in size calculation (\(factor))")
+                throw SlideError.corruptMetadata(OpenLoupeLocalization.string("TIFF metadata value exceeds safe bounds."))
             }
             let (next, overflow) = acc.multipliedReportingOverflow(by: factor)
             guard !overflow, next <= maxValue else {
-                throw SlideError.corruptMetadata("TIFF buffer size exceeds safe limit")
+                throw SlideError.corruptMetadata(OpenLoupeLocalization.string("TIFF metadata value exceeds safe bounds."))
             }
             acc = next
         }
@@ -1950,7 +2381,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         totalParsedIFDs: inout Int
     ) throws -> [TIFFIFD] {
         guard depth <= maxSubIFDDepth else {
-            throw SlideError.corruptMetadata("TIFF SubIFD nesting exceeds maximum depth (\(maxSubIFDDepth))")
+            throw SlideError.corruptMetadata(OpenLoupeLocalization.string("TIFF SubIFD nesting exceeds maximum supported depth."))
         }
         var result: [TIFFIFD] = []
         var currentOffset = startOffset
@@ -2045,6 +2476,9 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         var samplesPerPixel = 1
         var compression: UInt16 = 1
         var photometric: UInt16 = 2
+        var chromaSampling: (x: Int, y: Int)?
+        var orientation = 1
+        var colorMap: [UInt8] = []
         var planarConfig: UInt16 = 1
         var predictor: UInt16 = 1
         var newSubfileType: UInt32 = 0
@@ -2060,6 +2494,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         var stripByteCounts: [UInt64] = []
 
         var jpegTables: Data? = nil
+        var iccProfileData: Data? = nil
         var xRes: Double? = nil
         var yRes: Double? = nil
         var resUnit: UInt16 = 2
@@ -2186,6 +2621,10 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                         stripOffsets[0] = cand64
                     }
                 }
+            case 274:
+                if let value = try readUIntArray().first, (1...8).contains(value) {
+                    orientation = Int(value)
+                }
             case 277:
                 if let v = try readUIntArray().first { samplesPerPixel = try checkedDimension(v, label: "SamplesPerPixel", maxValue: 64) }
             case 278:
@@ -2205,6 +2644,10 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 if let v = try readUIntArray().first { resUnit = UInt16(clamping: v) }
             case 317:
                 if let v = try readUIntArray().first { predictor = UInt16(clamping: v) }
+            case 320:
+                if totalBytes <= 3 * 65_536 * 2 {
+                    colorMap = try readUIntArray().map { UInt8(clamping: $0 >> 8) }
+                }
             case 322:
                 if let v = try readUIntArray().first { tileWidth = try checkedDimension(v, label: "TileWidth", maxValue: 32_768) }
             case 323:
@@ -2221,6 +2664,16 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 if totalBytes <= 1024 * 1024 {
                     jpegTables = try loadRawValueData()
                 }
+            case 34675:
+                if totalBytes <= maxICCProfileBytes {
+                    iccProfileData = try loadRawValueData()
+                }
+            case 530:
+                let sampling = try readUIntArray()
+                guard sampling.count == 2, sampling.allSatisfy({ [1, 2, 4].contains($0) }) else {
+                    throw SlideError.unsupportedFormat(OpenLoupeLocalization.string("Invalid TIFF YCbCr subsampling."))
+                }
+                chromaSampling = (Int(sampling[0]), Int(sampling[1]))
             case 65420:
                 ndpiFormatFlag = true
             case 65421:
@@ -2280,6 +2733,9 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             samplesPerPixel: samplesPerPixel,
             compression: compression,
             photometric: photometric,
+            chromaSampling: chromaSampling,
+            orientation: orientation,
+            colorMap: colorMap,
             planarConfiguration: planarConfig,
             predictor: predictor,
             newSubfileType: newSubfileType,
@@ -2292,6 +2748,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             stripOffsets: stripOffsets,
             stripByteCounts: stripByteCounts,
             jpegTables: jpegTables,
+            iccProfileData: iccProfileData,
             xResolution: xRes,
             yResolution: yRes,
             resolutionUnit: resUnit,
@@ -2319,24 +2776,24 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         guard baseIndex >= 0, baseIndex < topIFDs.count else { return [] }
         let base = topIFDs[baseIndex]
         if !base.subIFDs.isEmpty {
-            return ([base] + base.subIFDs).sorted { $0.width > $1.width }
+            return ([base] + base.subIFDs).sorted { $0.displayWidth > $1.displayWidth }
         }
-        let baseAspect = Double(base.width) / Double(max(1, base.height))
+        let baseAspect = Double(base.displayWidth) / Double(max(1, base.displayHeight))
         var levels: [TIFFIFD] = [base]
         for (idx, ifd) in topIFDs.enumerated() where idx != baseIndex {
-            guard ifd.width > 0, ifd.height > 0 else { continue }
-            let aspect = Double(ifd.width) / Double(ifd.height)
+            guard ifd.displayWidth > 0, ifd.displayHeight > 0 else { continue }
+            let aspect = Double(ifd.displayWidth) / Double(ifd.displayHeight)
             // Keep pyramid layers whose aspect ratio matches the base slide closely
-            if abs(aspect - baseAspect) / max(baseAspect, 0.01) < 0.08 && ifd.width < base.width {
+            if abs(aspect - baseAspect) / max(baseAspect, 0.01) < 0.08 && ifd.displayWidth < base.displayWidth {
                 levels.append(ifd)
             }
         }
-        levels.sort { $0.width > $1.width }
+        levels.sort { $0.displayWidth > $1.displayWidth }
         // Deduplicate same width
         var dedup: [TIFFIFD] = []
         var seenW = Set<Int>()
         for l in levels {
-            if seenW.insert(l.width).inserted { dedup.append(l) }
+            if seenW.insert(l.displayWidth).inserted { dedup.append(l) }
         }
         return dedup
     }
@@ -2563,7 +3020,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         let safeSizeZ = delegate.sizeZ
         let safeSizeT = delegate.sizeT
         guard safeSizeC > 0, safeSizeZ > 0, safeSizeT > 0 else {
-            throw SlideError.corruptMetadata("Invalid OME-TIFF plane dimensions.")
+            throw SlideError.corruptMetadata(OpenLoupeLocalization.string("Invalid OME-TIFF plane dimensions."))
         }
         let safeTopIFDCount = max(0, topIFDCount)
 
@@ -2574,7 +3031,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         let order = delegate.dimensionOrder.uppercased()
         let axes = Array(order.dropFirst(2))
         guard order.hasPrefix("XY"), axes.count == 3, Set(axes) == Set(["C", "Z", "T"]) else {
-            throw SlideError.corruptMetadata("Invalid OME-TIFF DimensionOrder.")
+            throw SlideError.corruptMetadata(OpenLoupeLocalization.string("Invalid OME-TIFF DimensionOrder."))
         }
 
         // A single packed RGB channel contributes three samples to SizeC, but
@@ -2597,11 +3054,12 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         let (totalLogicalPlanes, ov2) = p01.multipliedReportingOverflow(by: d2)
         // A representable plane count bounds every in-range linear index and channel stride.
         guard !ov1, !ov2, totalLogicalPlanes > 0 else {
-            throw SlideError.corruptMetadata("OME-TIFF plane dimensions are too large.")
+            throw SlideError.corruptMetadata(OpenLoupeLocalization.string("OME-TIFF plane dimensions exceed safe limits."))
         }
         let logicalSpaceCap = totalLogicalPlanes
 
         var explicitChannelIFDs: [Int: Int] = [:]
+        var firstPlane = (t: Int.max, z: Int.max)
         var explicitAllFirstImageIFDs: Set<Int> = []
         var hasInvalidExplicit = delegate.hasInvalidExplicitTiffData
 
@@ -2667,7 +3125,13 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
 
                     let mappedIFD = entry.ifd + step
                     explicitAllFirstImageIFDs.insert(mappedIFD)
-                    if z == 0 && t == 0 {
+                    // Some acquisitions omit Z=0/T=0. Select one coherent plane
+                    // in logical order, retaining the actual channel indices.
+                    if (t, z) < firstPlane {
+                        firstPlane = (t, z)
+                        explicitChannelIFDs.removeAll(keepingCapacity: true)
+                    }
+                    if (t, z) == firstPlane {
                         if let existing = explicitChannelIFDs[ch], existing != mappedIFD {
                             hasInvalidExplicit = true
                             break
@@ -2710,13 +3174,21 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
     private static func compressionName(_ code: UInt16) -> String {
         switch code {
         case 1: return "Uncompressed"
+        case 3: return "CCITT Group 3"
+        case 4: return "CCITT Group 4"
         case 5: return "LZW"
         case 6, 7: return "JPEG"
         case 8, 32946: return "Deflate (Zlib)"
         case 32773: return "PackBits"
         case 33003: return "JPEG 2000 (YCbCr)"
         case 33005: return "JPEG 2000 (RGB)"
+        case 34676: return "SGI LogLuminance"
+        case 34677: return "SGI Log24"
         case 34712: return "JPEG 2000"
+        case 34887: return "LERC"
+        case 34925: return "LZMA"
+        case 50000: return "Zstd"
+        case 50001: return "WebP"
         default: return "Code \(code)"
         }
     }
@@ -2729,7 +3201,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             bitsPerComponent: 8,
             bitsPerPixel: 32,
             bytesPerRow: width * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
+            space: SlideCompositor.outputColorSpace,
             bitmapInfo: CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.noneSkipLast.rawValue),
             provider: provider,
             decode: nil,

@@ -160,6 +160,28 @@ public enum SlideCaptureGeometry {
             && std.height > 0.5
     }
 
+    /// Center and fit a selected region, leaving room for its handles on each edge.
+    public static func focusViewport(for rect: CGRect, canvas: CGSize,
+                                     bounds: (min: Double, max: Double)) -> SlideViewportState? {
+        guard isValidFreeRegion(rect), rect.midX.isFinite, rect.midY.isFinite,
+              canvas.width.isFinite, canvas.height.isFinite, min(canvas.width, canvas.height) > 10,
+              bounds.min > 0, bounds.max.isFinite, bounds.max >= bounds.min else { return nil }
+        let fit = 0.80 * min(canvas.width / rect.width, canvas.height / rect.height)
+        return SlideViewportState(centerX: rect.midX, centerY: rect.midY,
+                                  scale: min(bounds.max, max(fit, bounds.min)))
+    }
+
+    /// Translate without changing size. When the view shrinks, do not crop the stored region.
+    public static func movedFrame(_ frame: CGRect, translation: CGSize, canvas: CGSize) -> CGRect {
+        func offset(_ origin: Double, _ length: Double, _ limit: Double, _ delta: Double) -> Double {
+            let available = limit - length
+            return min(max(origin + delta, min(0, available)), max(0, available))
+        }
+        return CGRect(x: offset(frame.minX, frame.width, canvas.width, translation.width),
+                      y: offset(frame.minY, frame.height, canvas.height, translation.height),
+                      width: frame.width, height: frame.height)
+    }
+
     /// Computes the true slide-intersected viewport indicator box inside a minimap of size `mapSize`.
     /// Returns `nil` when the viewport is panned completely off-slide rather than pinning a bogus box to an edge.
     public static func minimapViewportBox(
@@ -273,6 +295,7 @@ public enum SlideCaptureGeometry {
         slideBaseSize: CGSize,
         canvasPointSize: CGSize,
         backingScaleFactor: Double,
+        maxEdge: Int = maxExportEdge,
         maxExpansionRatio: Double = 0.015,
         containmentToleranceL0: Double = 1e-4
     ) -> FixedPixelLockPlan? {
@@ -291,12 +314,14 @@ public enum SlideCaptureGeometry {
         let safeCanvas = CGSize(width: safeCanvasW, height: safeCanvasH)
         let safeBacking = max(1.0, backingScaleFactor)
 
+        guard maxEdge >= minPixelDimension else { return nil }
+        let limit = min(maxEdge, maxExportEdge)
         let rawW = Double(std.width) * currentViewportScale * safeBacking
         let rawH = Double(std.height) * currentViewportScale * safeBacking
         guard rawW.isFinite, rawH.isFinite, rawW > 0, rawH > 0 else { return nil }
 
         let kMin = max(Double(minPixelDimension) / rawW, Double(minPixelDimension) / rawH)
-        let kMax = min(Double(maxExportEdge) / rawW, Double(maxExportEdge) / rawH)
+        let kMax = min(Double(limit) / rawW, Double(limit) / rawH)
         guard kMin.isFinite, kMax.isFinite, kMin <= kMax + 1e-9 else {
             return nil
         }
@@ -332,8 +357,8 @@ public enum SlideCaptureGeometry {
         }
 
         func candidatePairs(for targetW: Double, _ targetH: Double) -> [(Int, Int)] {
-            let ws = [ceil(targetW), targetW.rounded(), floor(targetW)].map { clampedPixelDimension(Int($0)) }
-            let hs = [ceil(targetH), targetH.rounded(), floor(targetH)].map { clampedPixelDimension(Int($0)) }
+            let ws = [ceil(targetW), targetW.rounded(), floor(targetW)].map { min(limit, clampedPixelDimension(Int($0))) }
+            let hs = [ceil(targetH), targetH.rounded(), floor(targetH)].map { min(limit, clampedPixelDimension(Int($0))) }
             var seen = Set<Int64>()
             var pairs: [(Int, Int)] = []
             for w in ws {
@@ -784,28 +809,71 @@ public enum SlideCaptureGeometry {
 
         if resizable {
             let r = CGFloat(max(4.0, handleRadius))
-            let corners: [(CaptureHandle, CGPoint)] = [
-                (.topLeft, CGPoint(x: std.minX, y: std.minY)),
-                (.topRight, CGPoint(x: std.maxX, y: std.minY)),
-                (.bottomRight, CGPoint(x: std.maxX, y: std.maxY)),
-                (.bottomLeft, CGPoint(x: std.minX, y: std.maxY))
+            // Always reserve an inner drag core so small boxes remain movable from their center
+            // instead of having corner/edge handles swallow the entire interior.
+            let insetX = min(r, std.width * 0.32)
+            let insetY = min(r, std.height * 0.32)
+            let innerCore = CGRect(
+                x: std.minX + insetX,
+                y: std.minY + insetY,
+                width: max(0, std.width - insetX * 2),
+                height: max(0, std.height - insetY * 2)
+            )
+            if innerCore.width > 0, innerCore.height > 0, innerCore.contains(point) {
+                return .inside
+            }
+
+            let corners: [(handle: CaptureHandle, point: CGPoint, isExteriorQuadrant: Bool)] = [
+                (.topLeft, CGPoint(x: std.minX, y: std.minY), point.x <= std.minX && point.y <= std.minY),
+                (.topRight, CGPoint(x: std.maxX, y: std.minY), point.x >= std.maxX && point.y <= std.minY),
+                (.bottomRight, CGPoint(x: std.maxX, y: std.maxY), point.x >= std.maxX && point.y >= std.maxY),
+                (.bottomLeft, CGPoint(x: std.minX, y: std.maxY), point.x <= std.minX && point.y >= std.maxY)
             ]
-            for (handle, corner) in corners {
-                let dx = point.x - corner.x
-                let dy = point.y - corner.y
-                if dx * dx + dy * dy <= r * r {
-                    return handle
+            let interiorCornerRadius = min(r, max(4.0, min(std.width, std.height) * 0.32))
+            var bestCorner: (handle: CaptureHandle, distSq: CGFloat)?
+            for corner in corners {
+                let effectiveR = corner.isExteriorQuadrant ? r : interiorCornerRadius
+                let dx = point.x - corner.point.x
+                let dy = point.y - corner.point.y
+                let distSq = dx * dx + dy * dy
+                if distSq <= effectiveR * effectiveR {
+                    if bestCorner == nil || distSq < bestCorner!.distSq {
+                        bestCorner = (corner.handle, distSq)
+                    }
                 }
+            }
+            if let bestCorner {
+                return bestCorner.handle
             }
 
             let edgeBand = CGFloat(max(4.0, handleRadius * 0.7))
             let withinX = point.x >= std.minX - edgeBand && point.x <= std.maxX + edgeBand
             let withinY = point.y >= std.minY - edgeBand && point.y <= std.maxY + edgeBand
 
-            if withinX && abs(point.y - std.minY) <= edgeBand { return .top }
-            if withinX && abs(point.y - std.maxY) <= edgeBand { return .bottom }
-            if withinY && abs(point.x - std.minX) <= edgeBand { return .left }
-            if withinY && abs(point.x - std.maxX) <= edgeBand { return .right }
+            var bestEdge: (handle: CaptureHandle, dist: CGFloat)?
+            if withinX {
+                let dTop = abs(point.y - std.minY)
+                if dTop <= edgeBand && (bestEdge == nil || dTop < bestEdge!.dist) {
+                    bestEdge = (.top, dTop)
+                }
+                let dBottom = abs(point.y - std.maxY)
+                if dBottom <= edgeBand && (bestEdge == nil || dBottom < bestEdge!.dist) {
+                    bestEdge = (.bottom, dBottom)
+                }
+            }
+            if withinY {
+                let dLeft = abs(point.x - std.minX)
+                if dLeft <= edgeBand && (bestEdge == nil || dLeft < bestEdge!.dist) {
+                    bestEdge = (.left, dLeft)
+                }
+                let dRight = abs(point.x - std.maxX)
+                if dRight <= edgeBand && (bestEdge == nil || dRight < bestEdge!.dist) {
+                    bestEdge = (.right, dRight)
+                }
+            }
+            if let bestEdge {
+                return bestEdge.handle
+            }
         }
 
         if std.insetBy(dx: -4, dy: -4).contains(point) {
@@ -903,7 +971,8 @@ public enum SlideCaptureGeometry {
     public static func parseDimensionInput(
         _ rawInput: String,
         unit: FixedCaptureUnit,
-        clamp: Bool = true
+        clamp: Bool = true,
+        maxEdge: Int = maxExportEdge
     ) -> Double? {
         var normalized = String()
         normalized.reserveCapacity(rawInput.count)
@@ -972,7 +1041,7 @@ public enum SlideCaptureGeometry {
         switch unit {
         case .pixels:
             let minD = Double(minPixelDimension)
-            let maxD = Double(maxExportEdge)
+            let maxD = Double(clampedPixelDimension(maxEdge))
             if clamp {
                 let bounded = min(max(scaled.rounded(), minD), maxD)
                 return Double(clampedPixelDimension(Int(bounded)))
@@ -1016,6 +1085,12 @@ public enum SlideCaptureGeometry {
         return true
     }
 
+    /// Editable values must round-trip without the display label's rounding.
+    public static func micronInput(_ value: Double) -> String {
+        let text = String(value)
+        return text.hasSuffix(".0") ? String(text.dropLast(2)) : text
+    }
+
     public static func formatMicrons(_ value: Double) -> String {
         guard value.isFinite, value > 0 else { return "0" }
         if value <= Double(Int.max / 2), abs(value - value.rounded()) < 0.05 {
@@ -1024,11 +1099,17 @@ public enum SlideCaptureGeometry {
         return String(format: "%.1f", value)
     }
 
-    public static func sanitizeFilenameStem(_ rawTitle: String) -> String {
+    public static func sanitizeFilenameStem(_ rawTitle: String, reserving suffix: String = "") -> String {
         let disallowed = CharacterSet(charactersIn: "/:\\?%*|\"<>\n\r\t")
         let replaced = rawTitle.unicodeScalars.map { disallowed.contains($0) ? "_" : String($0) }.joined()
         let trimmed = replaced.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
-        return trimmed.isEmpty ? "Slide" : trimmed
+        // Leave the descriptor and sequence intact. Never split a composed character.
+        var room = 255 - suffix.utf8.count
+        let prefix = trimmed.prefix { character in
+            room -= character.utf8.count
+            return room >= 0
+        }
+        return prefix.isEmpty ? "Slide" : String(prefix)
     }
 
     /// Generates a non-colliding sequential file URL inside `directoryURL`, e.g. `Slide_1024x1024px_001.png`.
@@ -1048,12 +1129,12 @@ public enum SlideCaptureGeometry {
         )
         var nextIndex = startIndex
         while true {
-            let filename = String(format: "%@%03d.%@", prefix, nextIndex, lowerExt)
+            let filename = String(format: "%@%03lld.%@", prefix, Int64(nextIndex), lowerExt)
             let candidate = directoryURL.appendingPathComponent(filename, isDirectory: false)
             if !fileManager.fileExists(atPath: candidate.path) {
                 return candidate
             }
-            nextIndex += 1
+            nextIndex = nextIndex == Int.max ? 1 : nextIndex + 1
         }
     }
 
@@ -1075,7 +1156,7 @@ public enum SlideCaptureGeometry {
         )
         var nextIndex = startIndex
         for _ in 0..<100_000 {
-            let filename = String(format: "%@%03d.%@", prefix, nextIndex, lowerExt)
+            let filename = String(format: "%@%03lld.%@", prefix, Int64(nextIndex), lowerExt)
             let candidate = directoryURL.appendingPathComponent(filename, isDirectory: false)
             let fd = candidate.withUnsafeFileSystemRepresentation { cPath -> Int32 in
                 guard let cPath else { return -1 }
@@ -1087,7 +1168,7 @@ public enum SlideCaptureGeometry {
             }
             let err = errno
             if err == EEXIST {
-                nextIndex += 1
+                nextIndex = nextIndex == Int.max ? 1 : nextIndex + 1
                 continue
             }
             let message = String(cString: strerror(err))
@@ -1100,6 +1181,370 @@ public enum SlideCaptureGeometry {
         )
     }
 
+    public enum SafeExportError: Error, Equatable, Sendable {
+        case conflictsWithSourceSlide
+    }
+
+    /// Safely writes encoded image data into `directoryURL` without overwriting `sourceSlideURL`
+    /// (or its MRXS companion directory) or silently clobbering any existing file.
+    /// Rejects source-slide collisions up front, writes to a private same-directory temporary file,
+    /// and commits with a no-overwrite atomic primitive (`renamex_np(RENAME_EXCL)` -> `link` ->
+    /// single-fd `O_CREAT | O_EXCL`) inside `NSFileCoordinator`. Failure cleanup only removes the
+    /// private temporary file owned by this operation.
+    public static func writeSafeExportImageData(
+        _ data: Data,
+        in directoryURL: URL,
+        preferredStem: String,
+        fileExtension: String,
+        sourceSlideURL: URL,
+        fileManager: FileManager = .default
+    ) throws -> URL {
+        let lowerExt = fileExtension.lowercased()
+        let strippedStem = stripMatchingExtension(from: preferredStem, fileExtension: lowerExt)
+        let stem = sanitizeFilenameStem(strippedStem, reserving: "_99999.\(lowerExt)")
+        let primaryFilename = "\(stem).\(lowerExt)"
+        let primaryURL = directoryURL.appendingPathComponent(primaryFilename, isDirectory: false)
+        if conflictsWithSourceSlide(destinationURL: primaryURL, sourceURL: sourceSlideURL, fileManager: fileManager) {
+            throw SafeExportError.conflictsWithSourceSlide
+        }
+
+        return try commitUniqueImageData(
+            data,
+            in: directoryURL,
+            sourceSlideURL: sourceSlideURL,
+            fileManager: fileManager
+        ) { attempt in
+            attempt == 1 ? primaryFilename : "\(stem)_\(attempt).\(lowerExt)"
+        }
+    }
+
+    /// Atomically writes encoded sequential screenshot data into `directoryURL` with a non-colliding
+    /// numbered filename (`<stem>_<descriptor>_001.<ext>`), never overwriting `sourceSlideURL` or
+    /// any file created concurrently by another writer or File Provider sync.
+    public static func writeUniqueSequentialImageData(
+        _ data: Data,
+        in directoryURL: URL,
+        stem: String,
+        descriptor: String,
+        fileExtension: String,
+        sourceSlideURL: URL,
+        fileManager: FileManager = .default
+    ) throws -> URL {
+        let (prefix, lowerExt, startIndex) = sequentialFilenameSeed(
+            in: directoryURL,
+            stem: stem,
+            descriptor: descriptor,
+            fileExtension: fileExtension,
+            fileManager: fileManager
+        )
+        return try commitUniqueImageData(
+            data,
+            in: directoryURL,
+            sourceSlideURL: sourceSlideURL,
+            fileManager: fileManager
+        ) { attempt in
+            let offset = attempt - 1
+            let index = startIndex <= Int.max - offset ? (startIndex + offset) : (offset + 1)
+            return String(format: "%@%03lld.%@", prefix, Int64(index), lowerExt)
+        }
+    }
+
+    private static func stripMatchingExtension(from stem: String, fileExtension lowerExt: String) -> String {
+        let trimmed = stem.trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffix = "." + lowerExt
+        if trimmed.lowercased().hasSuffix(suffix), trimmed.count > suffix.count {
+            return String(trimmed.dropLast(suffix.count))
+        }
+        return trimmed
+    }
+
+    private static func commitUniqueImageData(
+        _ data: Data,
+        in directoryURL: URL,
+        sourceSlideURL: URL,
+        fileManager: FileManager,
+        filenameForAttempt: (Int) -> String
+    ) throws -> URL {
+        // Stage our full payload into a private temporary file in the destination directory first
+        // so atomic exclusive rename/link either publishes the complete file or leaves nothing behind.
+        let tempURL = directoryURL.appendingPathComponent(".openloupe-export-\(UUID().uuidString).tmp", isDirectory: false)
+        if conflictsWithSourceSlide(destinationURL: tempURL, sourceURL: sourceSlideURL, fileManager: fileManager) {
+            throw SafeExportError.conflictsWithSourceSlide
+        }
+        var tempExists = false
+        defer {
+            if tempExists {
+                try? fileManager.removeItem(at: tempURL)
+            }
+        }
+
+        do {
+            try data.write(to: tempURL, options: [.withoutOverwriting])
+            tempExists = true
+        } catch {
+            // Fallback when the provider forbids hidden sibling temp files: commit directly via open(O_EXCL) fd below.
+            tempExists = false
+        }
+
+        let coordinator = NSFileCoordinator()
+        for attempt in 1...100_000 {
+            let filename = filenameForAttempt(attempt)
+            let candidate = directoryURL.appendingPathComponent(filename, isDirectory: false)
+            if conflictsWithSourceSlide(destinationURL: candidate, sourceURL: sourceSlideURL, fileManager: fileManager) {
+                throw SafeExportError.conflictsWithSourceSlide
+            }
+
+            var coordinationError: NSError?
+            var commitOutcome: ExclusiveCommitOutcome = .exists
+            coordinator.coordinate(writingItemAt: candidate, options: [], error: &coordinationError) { coordinatedDest in
+                if conflictsWithSourceSlide(destinationURL: coordinatedDest, sourceURL: sourceSlideURL, fileManager: fileManager) {
+                    commitOutcome = .failure(SafeExportError.conflictsWithSourceSlide)
+                    return
+                }
+                if tempExists {
+                    commitOutcome = commitStagedTempFile(
+                        from: tempURL,
+                        to: coordinatedDest,
+                        fallbackData: data,
+                        filename: filename
+                    )
+                } else {
+                    commitOutcome = writeDirectlyExclusively(data, to: coordinatedDest, filename: filename)
+                }
+            }
+            if let coordinationError {
+                throw coordinationError
+            }
+            switch commitOutcome {
+            case .committed(let movedTemp):
+                if movedTemp {
+                    tempExists = false
+                }
+                return candidate
+            case .exists:
+                continue
+            case .failure(let error):
+                throw error
+            }
+        }
+
+        throw SlideError.ioFailure(
+            OpenLoupeLocalization.format("Cannot create export destination '%@'.", directoryURL.lastPathComponent)
+        )
+    }
+
+    private enum ExclusiveCommitOutcome {
+        case committed(movedTemp: Bool)
+        case exists
+        case failure(Error)
+    }
+
+    private static func commitStagedTempFile(
+        from tempURL: URL,
+        to destinationURL: URL,
+        fallbackData: Data,
+        filename: String
+    ) -> ExclusiveCommitOutcome {
+        let renameResult: Int32 = tempURL.withUnsafeFileSystemRepresentation { srcPath in
+            destinationURL.withUnsafeFileSystemRepresentation { dstPath in
+                guard let srcPath, let dstPath else { return -1 }
+                return Darwin.renamex_np(srcPath, dstPath, UInt32(RENAME_EXCL))
+            }
+        }
+        if renameResult == 0 {
+            return .committed(movedTemp: true)
+        }
+        let renameErr = errno
+        if renameErr == EEXIST {
+            return .exists
+        }
+        // Volumes without RENAME_EXCL (e.g. certain SMB/NFS shares): try POSIX atomic hard link.
+        if renameErr == ENOTSUP || renameErr == EINVAL || renameErr == EXDEV {
+            let linkResult: Int32 = tempURL.withUnsafeFileSystemRepresentation { srcPath in
+                destinationURL.withUnsafeFileSystemRepresentation { dstPath in
+                    guard let srcPath, let dstPath else { return -1 }
+                    return Darwin.link(srcPath, dstPath)
+                }
+            }
+            if linkResult == 0 {
+                return .committed(movedTemp: false)
+            }
+            let linkErr = errno
+            if linkErr == EEXIST {
+                return .exists
+            }
+            if linkErr == ENOTSUP || linkErr == EPERM || linkErr == EINVAL || linkErr == EXDEV {
+                return writeDirectlyExclusively(fallbackData, to: destinationURL, filename: filename)
+            }
+            let message = String(cString: strerror(linkErr))
+            return .failure(SlideError.ioFailure(
+                OpenLoupeLocalization.format("Cannot create export destination '%@'.", "\(filename) (\(message))")
+            ))
+        }
+        let message = String(cString: strerror(renameErr))
+        return .failure(SlideError.ioFailure(
+            OpenLoupeLocalization.format("Cannot create export destination '%@'.", "\(filename) (\(message))")
+        ))
+    }
+
+    private static func writeDirectlyExclusively(
+        _ data: Data,
+        to destinationURL: URL,
+        filename: String
+    ) -> ExclusiveCommitOutcome {
+        // Fallback for ExFAT/FAT32 volumes lacking RENAME_EXCL & hard links: open with O_CREAT | O_EXCL
+        // and write all bytes directly through the owned file descriptor without closing & replacing.
+        let fd = destinationURL.withUnsafeFileSystemRepresentation { cPath -> Int32 in
+            guard let cPath else { return -1 }
+            return Darwin.open(cPath, O_CREAT | O_EXCL | O_WRONLY, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH)
+        }
+        if fd < 0 {
+            let err = errno
+            if err == EEXIST {
+                return .exists
+            }
+            let message = String(cString: strerror(err))
+            return .failure(SlideError.ioFailure(
+                OpenLoupeLocalization.format("Cannot create export destination '%@'.", "\(filename) (\(message))")
+            ))
+        }
+
+        var writeErr: Int32 = 0
+        data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var written = 0
+            while written < rawBuf.count {
+                let n = Darwin.write(fd, base.advanced(by: written), rawBuf.count - written)
+                if n > 0 {
+                    written += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    writeErr = errno
+                    break
+                }
+            }
+        }
+        let closeResult = Darwin.close(fd)
+        if writeErr != 0 || closeResult != 0 {
+            let code = writeErr != 0 ? writeErr : errno
+            // Safe to unlink only this exact fd's file path if we failed before completing the write.
+            destinationURL.withUnsafeFileSystemRepresentation { cPath in
+                if let cPath { _ = Darwin.unlink(cPath) }
+            }
+            let message = String(cString: strerror(code))
+            return .failure(SlideError.ioFailure(
+                OpenLoupeLocalization.format("Cannot create export destination '%@'.", "\(filename) (\(message))")
+            ))
+        }
+        return .committed(movedTemp: false)
+    }
+
+    /// Returns `true` if writing to `destinationURL` would overwrite or corrupt the currently open
+    /// source slide file or its MRXS companion data directory. Resolves symlinks (even when the leaf
+    /// does not yet exist), checks inode / file resource identifiers for hard links, and honors
+    /// case-insensitive volumes.
+    public static func conflictsWithSourceSlide(
+        destinationURL: URL,
+        sourceURL: URL,
+        fileManager: FileManager = .default
+    ) -> Bool {
+        let destCanonical = canonicalFileURL(destinationURL, fileManager: fileManager)
+        let srcCanonical = canonicalFileURL(sourceURL, fileManager: fileManager)
+        if urlsPointToSameFilePath(destCanonical, srcCanonical) {
+            return true
+        }
+
+        if let destID = try? destinationURL.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier,
+           let srcID = try? sourceURL.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier,
+           destID.isEqual(srcID) {
+            return true
+        }
+
+        if isDescendant(destCanonical, ofDirectory: srcCanonical) {
+            return true
+        }
+
+        // For 3DHISTECH MRXS slides opened via `Slide.mrxs`, also protect the companion `Slide/` directory
+        // (canonicalized in case the companion directory itself is a symlink to another location).
+        if srcCanonical.pathExtension.lowercased() == "mrxs" {
+            let rawCompanionDir = srcCanonical.deletingPathExtension()
+            let canonicalCompanionDir = canonicalFileURL(rawCompanionDir, fileManager: fileManager)
+            for dir in [rawCompanionDir, canonicalCompanionDir] {
+                if urlsPointToSameFilePath(destCanonical, dir) || isDescendant(destCanonical, ofDirectory: dir) {
+                    return true
+                }
+            }
+        }
+
+        // For 3DHISTECH MRXS slides opened directly via `Slidedat.ini`, protect its enclosing data directory.
+        if srcCanonical.lastPathComponent.lowercased() == "slidedat.ini" {
+            let rawDataDir = srcCanonical.deletingLastPathComponent()
+            let canonicalDataDir = canonicalFileURL(rawDataDir, fileManager: fileManager)
+            for dir in [rawDataDir, canonicalDataDir] {
+                if urlsPointToSameFilePath(destCanonical, dir) || isDescendant(destCanonical, ofDirectory: dir) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func canonicalFileURL(_ url: URL, fileManager: FileManager) -> URL {
+        let standardized = url.standardizedFileURL
+        if fileManager.fileExists(atPath: standardized.path) {
+            return standardized.resolvingSymlinksInPath().standardizedFileURL
+        }
+        // Walk up to the deepest existing ancestor so parent symlinks (e.g. `/var` -> `/private/var`) resolve.
+        var tailComponents: [String] = []
+        var cursor = standardized
+        while cursor.path != "/" && !cursor.path.isEmpty && !fileManager.fileExists(atPath: cursor.path) {
+            tailComponents.append(cursor.lastPathComponent)
+            let parent = cursor.deletingLastPathComponent()
+            if parent.path == cursor.path { break }
+            cursor = parent
+        }
+        var resolved = cursor.resolvingSymlinksInPath().standardizedFileURL
+        for component in tailComponents.reversed() {
+            resolved.appendPathComponent(component)
+        }
+        return resolved.standardizedFileURL
+    }
+
+    private static func urlsPointToSameFilePath(_ lhs: URL, _ rhs: URL) -> Bool {
+        let lPath = normalizedDirectoryTrimmedPath(lhs)
+        let rPath = normalizedDirectoryTrimmedPath(rhs)
+        if lPath == rPath { return true }
+        let caseSensitive = (try? lhs.deletingLastPathComponent().resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames)
+            ?? (try? rhs.deletingLastPathComponent().resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames)
+            ?? false
+        if !caseSensitive {
+            return lPath.caseInsensitiveCompare(rPath) == .orderedSame
+        }
+        return false
+    }
+
+    private static func isDescendant(_ candidate: URL, ofDirectory directory: URL) -> Bool {
+        let dirPath = normalizedDirectoryTrimmedPath(directory)
+        let candPath = normalizedDirectoryTrimmedPath(candidate)
+        guard !dirPath.isEmpty else { return false }
+        let prefix = dirPath == "/" ? "/" : (dirPath + "/")
+        if candPath.hasPrefix(prefix) { return true }
+        let caseSensitive = (try? directory.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames) ?? false
+        if !caseSensitive {
+            return candPath.lowercased().hasPrefix(prefix.lowercased())
+        }
+        return false
+    }
+
+    private static func normalizedDirectoryTrimmedPath(_ url: URL) -> String {
+        var path = url.standardizedFileURL.path
+        while path.count > 1 && path.hasSuffix("/") {
+            path.removeLast()
+        }
+        return path
+    }
+
     private static func sequentialFilenameSeed(
         in directoryURL: URL,
         stem: String,
@@ -1107,10 +1552,10 @@ public enum SlideCaptureGeometry {
         fileExtension: String,
         fileManager: FileManager
     ) -> (prefix: String, lowerExt: String, startIndex: Int) {
-        let safeStem = sanitizeFilenameStem(stem)
-        let safeDescriptor = descriptor.isEmpty ? "" : sanitizeFilenameStem(descriptor)
-        let prefix = safeDescriptor.isEmpty ? "\(safeStem)_" : "\(safeStem)_\(safeDescriptor)_"
         let lowerExt = fileExtension.lowercased()
+        let sequence = "_\(Int.max).\(lowerExt)"
+        let detail = descriptor.isEmpty ? "" : "_" + sanitizeFilenameStem(descriptor, reserving: "Slide_" + sequence)
+        let prefix = sanitizeFilenameStem(stem, reserving: detail + sequence) + detail + "_"
 
         var maxExistingIndex = 0
         if let entries = try? fileManager.contentsOfDirectory(atPath: directoryURL.path) {
@@ -1125,6 +1570,6 @@ public enum SlideCaptureGeometry {
                 }
             }
         }
-        return (prefix, lowerExt, maxExistingIndex + 1)
+        return (prefix, lowerExt, maxExistingIndex == Int.max ? 1 : maxExistingIndex + 1)
     }
 }

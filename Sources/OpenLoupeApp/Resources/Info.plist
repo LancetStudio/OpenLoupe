@@ -54,6 +54,7 @@
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>public.tiff</string>
+				<string>org.openloupe.bigtiff</string>
 			</array>
 		</dict>
 	</array>
@@ -77,6 +78,8 @@
 	<string>public.app-category.utilities</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
+	<key>OpenLoupePublisher</key>
+	<string>$(OPENLOUPE_PUBLISHER)</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>Copyright © 2026 OpenLoupe Contributors. MIT License.</string>
 	<key>NSPrincipalClass</key>
@@ -131,6 +134,24 @@
 				<key>public.filename-extension</key>
 				<array>
 					<string>ndpi</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.tiff</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>BigTIFF</string>
+			<key>UTTypeIdentifier</key>
+			<string>org.openloupe.bigtiff</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>btf</string>
+					<string>tf8</string>
 				</array>
 			</dict>
 		</dict>

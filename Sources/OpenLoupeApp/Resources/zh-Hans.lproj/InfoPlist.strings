@@ -1,0 +1,10 @@
+"CFBundleDisplayName" = "OpenLoupe";
+"NSPhotoLibraryAddUsageDescription" = "当选择“存储图像”时，OpenLoupe 会将导出的切片快照保存到照片图库。";
+"3DHISTECH MIRAX Slide" = "3DHISTECH MIRAX 切片";
+"Aperio SVS Slide" = "Aperio SVS 切片";
+"Hamamatsu NDPI Slide" = "Hamamatsu NDPI 切片";
+"Pyramidal / OME-TIFF Slide" = "金字塔 / OME-TIFF 切片";
+"3DHISTECH MIRAX Whole-Slide Image" = "3DHISTECH MIRAX 全景病理切片";
+"Aperio SVS Whole-Slide Image" = "Aperio SVS 全景病理切片";
+"Hamamatsu NDPI Whole-Slide Image" = "Hamamatsu NDPI 全景病理切片";
+"BigTIFF" = "BigTIFF 切片";

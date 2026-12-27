@@ -1,0 +1,10 @@
+"CFBundleDisplayName" = "OpenLoupe";
+"NSPhotoLibraryAddUsageDescription" = "OpenLoupe saves exported slide snapshots to your Photo Library when you choose Save Image.";
+"3DHISTECH MIRAX Slide" = "3DHISTECH MIRAX Slide";
+"Aperio SVS Slide" = "Aperio SVS Slide";
+"Hamamatsu NDPI Slide" = "Hamamatsu NDPI Slide";
+"Pyramidal / OME-TIFF Slide" = "Pyramidal / OME-TIFF Slide";
+"3DHISTECH MIRAX Whole-Slide Image" = "3DHISTECH MIRAX Whole-Slide Image";
+"Aperio SVS Whole-Slide Image" = "Aperio SVS Whole-Slide Image";
+"Hamamatsu NDPI Whole-Slide Image" = "Hamamatsu NDPI Whole-Slide Image";
+"BigTIFF" = "BigTIFF";

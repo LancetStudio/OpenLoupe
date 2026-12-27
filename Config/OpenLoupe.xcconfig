@@ -1,17 +1,26 @@
 // Shared build settings for OpenLoupe (public MIT repository defaults).
 // Override signing locally by creating Config/LocalSigning.xcconfig (gitignored).
 
-MARKETING_VERSION = 1.1.1
-CURRENT_PROJECT_VERSION = 21
+MARKETING_VERSION = 1.1.2
+MARKETING_VERSION[sdk=iphone*] = 1.1.3
+CURRENT_PROJECT_VERSION = 26
+OPENLOUPE_PUBLISHER = Lancet Studio
 PRODUCT_BUNDLE_IDENTIFIER = org.openloupe.OpenLoupe
 DEVELOPMENT_TEAM =
 CODE_SIGN_STYLE = Automatic
 MACOSX_DEPLOYMENT_TARGET = 14.0
+IPHONEOS_DEPLOYMENT_TARGET = 17.0
+SUPPORTED_PLATFORMS = macosx iphoneos iphonesimulator
+SUPPORTS_MACCATALYST = NO
+SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO
+TARGETED_DEVICE_FAMILY[sdk=iphone*] = 1,2
+EXCLUDED_SOURCE_FILE_NAMES[sdk=iphone*] = OpenLoupeApp.swift ContentView.swift CaptureOverlayView.swift ExportSnapshotSheet.swift
+EXCLUDED_SOURCE_FILE_NAMES[sdk=macosx*] = MobileWorkspace.swift MobileViewer.swift MobileExport.swift
 SWIFT_VERSION = 6.0
 
 // Distribution channel isolation:
 // - Public MIT / GitHub builds default to `github` (zero StoreKit code or linkage).
-// - Official Mac App Store / TestFlight builds set `OPENLOUPE_CHANNEL = appstore`
+// - Official App Store / TestFlight builds set `OPENLOUPE_CHANNEL = appstore`
 //   together with `PRODUCT_BUNDLE_IDENTIFIER = com.siweili.product0002`.
 OPENLOUPE_CHANNEL = github
 OPENLOUPE_ENTITLEMENTS = Sources/OpenLoupeApp/Resources/OpenLoupe.entitlements

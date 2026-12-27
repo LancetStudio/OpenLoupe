@@ -1,7 +1,6 @@
-import AppKit
 import SwiftUI
 
-/// Unified macOS design tokens for OpenLoupe's native desktop chrome & high-legibility frosted HUD surfaces.
+/// Shared design tokens for OpenLoupe's native desktop chrome & high-legibility frosted HUD surfaces.
 enum OpenLoupeDesign {
     static let workspaceTitleFont: Font = .title2.weight(.bold)
     static let sectionTitleFont: Font = .headline
@@ -17,8 +16,29 @@ enum OpenLoupeDesign {
     static let sheetContentInset: CGFloat = 22
     static let formMaxWidth: CGFloat = 660
 
+    #if os(macOS)
+    static let background = Color(nsColor: .windowBackgroundColor)
+    static let minimumButtonEdge: CGFloat = 0
+    /// Genuine macOS system accent color for switches, overriding root monochrome `.tint(.primary)`.
+    static let switchTint = Color(nsColor: .controlAccentColor)
+    #else
+    static let background = Color(uiColor: .systemBackground)
+    static let minimumButtonEdge: CGFloat = 44
+    /// Native iOS switch green, overriding root monochrome `.tint(.primary)` so Dark Mode switches stay high-contrast.
+    static let switchTint = Color(uiColor: .systemGreen)
+    #endif
     static let primaryTint: Color = .accentColor
-    static let enabledSwitchTint: Color = .green
+
+    /// Contrast-safe secondary label color (>= 6.5:1 on both white & black surfaces, >= 5.5:1 on cards).
+    static func secondaryText(for colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark ? Color.white.opacity(0.74) : Color.black.opacity(0.66)
+    }
+}
+
+extension View {
+    func loupeIconStyle() -> some View {
+        symbolRenderingMode(.monochrome)
+    }
 }
 
 // MARK: - Content Section Card (Contrast-Aware)
@@ -74,10 +94,10 @@ private struct FloatingGlassCapsuleModifier: ViewModifier {
         content
             .background {
                 if reduceTransparency {
-                    Capsule().fill(Color(nsColor: .windowBackgroundColor))
+                    Capsule().fill(OpenLoupeDesign.background)
                 } else {
                     Capsule().fill(.thickMaterial)
-                    Capsule().fill(Color(nsColor: .windowBackgroundColor).opacity(tintOpacity))
+                    Capsule().fill(OpenLoupeDesign.background.opacity(tintOpacity))
                 }
             }
             .overlay(
@@ -120,10 +140,10 @@ private struct FloatingGlassCardModifier: ViewModifier {
         content
             .background {
                 if reduceTransparency {
-                    shape.fill(Color(nsColor: .windowBackgroundColor))
+                    shape.fill(OpenLoupeDesign.background)
                 } else {
                     shape.fill(.thickMaterial)
-                    shape.fill(Color(nsColor: .windowBackgroundColor).opacity(tintOpacity))
+                    shape.fill(OpenLoupeDesign.background.opacity(tintOpacity))
                 }
             }
             .overlay(
@@ -154,9 +174,10 @@ extension View {
     }
 }
 
-// MARK: - Native Action Buttons (Auto-Adapts to Accent Color, Contrast & Focus Rings)
+// MARK: - Native Action Buttons (Adaptive Contrast & Focus Rings)
 
 struct ProminentCapsuleActionModifier: ViewModifier {
+    @Environment(\.dynamicTypeSize) private var typeSize
     var controlSize: ControlSize = .large
     var expandWidth: Bool = false
 
@@ -165,21 +186,24 @@ struct ProminentCapsuleActionModifier: ViewModifier {
             .frame(maxWidth: expandWidth ? .infinity : nil)
             .buttonStyle(.borderedProminent)
             .controlSize(controlSize)
-            .buttonBorderShape(.capsule)
+            .buttonBorderShape(typeSize.isAccessibilitySize ? .roundedRectangle(radius: 14) : .capsule)
             .tint(OpenLoupeDesign.primaryTint)
     }
 }
 
 struct SoftCapsuleActionModifier: ViewModifier {
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.isEnabled) private var isEnabled
     var controlSize: ControlSize = .large
     var expandWidth: Bool = false
 
     func body(content: Content) -> some View {
         content
             .frame(maxWidth: expandWidth ? .infinity : nil)
+            .foregroundStyle(isEnabled ? Color.primary : Color.secondary)
             .buttonStyle(.bordered)
             .controlSize(controlSize)
-            .buttonBorderShape(.capsule)
+            .buttonBorderShape(typeSize.isAccessibilitySize ? .roundedRectangle(radius: 14) : .capsule)
     }
 }
 
@@ -212,8 +236,8 @@ struct InteractiveIconButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         InteractiveIconButtonBody(
             configuration: configuration,
-            minWidth: minWidth,
-            minHeight: minHeight,
+            minWidth: max(minWidth, OpenLoupeDesign.minimumButtonEdge),
+            minHeight: max(minHeight, OpenLoupeDesign.minimumButtonEdge),
             showsRestingFill: showsRestingFill,
             isActive: isActive
         )
@@ -229,7 +253,11 @@ struct InteractiveIconButtonStyle: ButtonStyle {
         @State private var isHovered = false
         @Environment(\.isEnabled) private var isEnabled
         @Environment(\.colorSchemeContrast) private var contrast
+        #if os(macOS)
         @Environment(\.accessibilityShowBorders) private var showBorders
+        #else
+        private let showBorders = false
+        #endif
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
         private var effectiveHovered: Bool { isEnabled && isHovered }
@@ -297,7 +325,11 @@ struct InteractiveRowButtonStyle: ButtonStyle {
         @State private var isHovered = false
         @Environment(\.isEnabled) private var isEnabled
         @Environment(\.colorSchemeContrast) private var contrast
+        #if os(macOS)
         @Environment(\.accessibilityShowBorders) private var showBorders
+        #else
+        private let showBorders = false
+        #endif
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
         private var shape: RoundedRectangle {
@@ -322,6 +354,7 @@ struct InteractiveRowButtonStyle: ButtonStyle {
 
         var body: some View {
             configuration.label
+                .frame(minHeight: OpenLoupeDesign.minimumButtonEdge)
                 .background(shape.fill(Color.primary.opacity(backgroundOpacity)))
                 .overlay(
                     shape.strokeBorder(

@@ -174,6 +174,9 @@ public enum LegacyPaidAppPolicy {
             guard platform.caseInsensitiveCompare("macOS") == .orderedSame else {
                 return .notEligible
             }
+        } else if !observation.originalAppVersion.contains(".") {
+            // A bare iOS build number, including "1", is not evidence of a paid Mac version.
+            return .notEligible
         }
 
         let versionMatches: Bool
@@ -348,6 +351,8 @@ public struct StoreEntitlementSnapshot: Equatable, Sendable {
 
 public struct InstallationPurchaseRecord: Codable, Equatable, Sendable {
     public private(set) var appTransactionID: String?
+    // Empty accounts have no order whose environment can scope the owner.
+    private var freeAccountEnvironment: String?
     public struct Order: Codable, Hashable, Sendable {
         public let originalID: String
         public let environment: String
@@ -440,18 +445,68 @@ public struct InstallationPurchaseRecord: Codable, Equatable, Sendable {
         Array(Set(trialOrders.map(\.originalID) + revokedTrialOrders.map(\.originalID))).sorted()
     }
 
+    fileprivate var isInactive: Bool {
+        !hasPermanentAccess && (hasConfirmedRevocation || trialExpiredObserved ||
+            (!revokedTrialOrders.isEmpty && trialOrders.isEmpty))
+    }
+
+    private var knownOrders: Set<Order> {
+        lifetimeOrders.union(revokedLifetimeOrders).union(trialOrders).union(revokedTrialOrders)
+    }
+
+    fileprivate func matchesLegacyRecord(_ old: Self) -> Bool {
+        !knownOrders.isDisjoint(with: old.knownOrders) ||
+            (legacyPaidLastSignedDate != nil && old.legacyPaidLastSignedDate != nil)
+    }
+
     public mutating func merge(
         _ snapshot: StoreEntitlementSnapshot,
+        iapQueriesComplete: Bool = false,
         expectedBundleID: String = OpenLoupeStoreConstants.expectedBundleID,
         cutoffVersion: OpenLoupeSemanticVersion = OpenLoupeStoreConstants.freemiumCutoffVersion,
         cutoffDate: Date? = OpenLoupeStoreConstants.freemiumCutoffDate
     ) {
         guard !snapshot.hasConflictingOrders else { return }
         let incomingAccount = snapshot.purchaseAccountID
+        let verifiedOwner: String? = {
+            guard iapQueriesComplete, !snapshot.hasUnverifiedRelevantTransaction,
+                  let app = snapshot.appTransaction, app.bundleID == expectedBundleID,
+                  OpenLoupeStoreConstants.supportedEnvironments.contains(app.environment),
+                  let id = app.appTransactionID, !id.isEmpty else { return nil }
+            return id
+        }()
+        // A verified free download can select an empty account only after a
+        // complete refresh. Never discard a paid grant or a live offline trial.
+        if incomingAccount == nil, let owner = verifiedOwner, let app = snapshot.appTransaction,
+           appTransactionID != owner, isInactive || (appTransactionID != nil && !hasAnyPersistedEvidence) {
+            self = Self(appTransactionID: owner)
+            freeAccountEnvironment = app.environment
+            return
+        }
         let sameAccount = appTransactionID != nil && appTransactionID == incomingAccount
         if let owner = incomingAccount {
-            if let existing = appTransactionID, existing != owner { self = Self() }
+            if let existing = appTransactionID, existing != owner {
+                self = Self()
+            } else if appTransactionID == nil, isInactive {
+                // Version 1.1.0 cached orders without an owner. A verified new
+                // order must not inherit an unrelated trial clock or refund.
+                let orders = snapshot.lifetimePurchases + snapshot.lifetimeRevocations + snapshot.trialTransactions
+                let known = knownOrders
+                let matchingLegacy = legacyPaidRevoked && snapshot.appTransaction.map {
+                    LegacyPaidAppPolicy.evaluate($0, expectedBundleID: expectedBundleID,
+                                                 cutoffVersion: cutoffVersion, cutoffDate: cutoffDate) != .notEligible
+                } == true
+                if !matchingLegacy, !orders.isEmpty, !orders.contains(where: {
+                    known.contains(Order(originalID: $0.originalTransactionID, environment: $0.environment))
+                }) {
+                    guard owner == verifiedOwner,
+                          orders.allSatisfy({ !$0.originalTransactionID.isEmpty && $0.environment == snapshot.appTransaction?.environment })
+                    else { return }
+                    self = Self()
+                }
+            }
             appTransactionID = owner
+            freeAccountEnvironment = nil
         } else if let owner = appTransactionID, let other = snapshot.appTransaction?.appTransactionID,
                   !other.isEmpty, owner != other {
             return
@@ -555,8 +610,14 @@ public struct InstallationPurchaseRecord: Codable, Equatable, Sendable {
 
     public mutating func merge(_ other: Self) {
         if let current = appTransactionID, let saved = other.appTransactionID, current != saved { return }
+        if appTransactionID != nil, other.appTransactionID == nil, other.isInactive, !matchesLegacyRecord(other) { return }
         let sameAccount = appTransactionID != nil && appTransactionID == other.appTransactionID
         appTransactionID = appTransactionID ?? other.appTransactionID
+        if other.hasAnyPersistedEvidence {
+            freeAccountEnvironment = nil
+        } else if !hasAnyPersistedEvidence {
+            freeAccountEnvironment = freeAccountEnvironment ?? other.freeAccountEnvironment
+        }
         lifetimeOrders.formUnion(other.lifetimeOrders)
         revokedLifetimeOrders.formUnion(other.revokedLifetimeOrders)
         lifetimeOrders.subtract(revokedLifetimeOrders)
@@ -684,6 +745,7 @@ public struct InstallationPurchaseRecord: Codable, Equatable, Sendable {
     }
 
     public func scoped(to environment: String) -> Self {
+        if !hasAnyPersistedEvidence, freeAccountEnvironment == environment { return self }
         let isProduction = (environment == "Production")
         let scopedLifetime = lifetimeOrders.filter { $0.environment == environment }
         let scopedRevokedLifetime = revokedLifetimeOrders.filter { $0.environment == environment }
@@ -778,6 +840,29 @@ public struct TrialAnchorRecord: Codable, Equatable, Sendable {
 }
 
 // MARK: - Policy Evaluation
+
+/// Monotonic generation gate used by `PurchaseManager` to reject stale out-of-order StoreKit
+/// refresh snapshots (for example, a pre-purchase or prior-account refresh completing after
+/// a newer verified purchase or forced refresh).
+public struct PurchaseRefreshGenerationGate: Equatable, Sendable {
+    public private(set) var currentGeneration: UInt64 = 0
+
+    public init() {}
+
+    @discardableResult
+    public mutating func beginNextGeneration() -> UInt64 {
+        currentGeneration &+= 1
+        return currentGeneration
+    }
+
+    public mutating func invalidateInFlight() {
+        currentGeneration &+= 1
+    }
+
+    public func shouldAccept(generation: UInt64) -> Bool {
+        generation == currentGeneration
+    }
+}
 
 public enum PurchaseAccessPolicy {
     /// With no saved evidence, ruling out a purchase requires both paid-app
@@ -965,6 +1050,7 @@ public final class InstallationPurchaseStore {
         let trialProductID: String
         let record: InstallationPurchaseRecord
         var previousAccounts: [String: InstallationPurchaseRecord]?
+        var unassignedHistory: InstallationPurchaseRecord?
     }
 
     private let marker: URL
@@ -1039,6 +1125,7 @@ public final class InstallationPurchaseStore {
               envelope.lifetimeProductID == OpenLoupeStoreConstants.lifetimeProductID,
               envelope.trialProductID == OpenLoupeStoreConstants.trialProductID,
               isValid(envelope.record),
+              envelope.unassignedHistory.map({ $0.appTransactionID == nil && $0.isInactive && isValid($0) }) ?? true,
               (envelope.previousAccounts ?? [:]).allSatisfy({ id, record in
                   !id.isEmpty && id == record.appTransactionID && isValid(record)
               }) else {
@@ -1056,15 +1143,29 @@ public final class InstallationPurchaseStore {
             && (scope == "Production" || (record.legacyPaidGrantVersion == nil && !record.legacyPaidRevoked))
     }
 
-    public func load(appTransactionID: String? = nil) throws -> InstallationPurchaseRecord {
+    public func load(appTransactionID: String? = nil, matching current: InstallationPurchaseRecord? = nil,
+                     now: Date = Date()) throws -> InstallationPurchaseRecord {
         guard let envelope = try readEnvelope() else { return .init() }
-        if let id = appTransactionID, let current = envelope.record.appTransactionID, current != id {
-            return envelope.previousAccounts?[id] ?? .init()
+        var result = envelope.record
+        if let id = appTransactionID, envelope.record.appTransactionID != id {
+            if result.appTransactionID == nil { result.observeClock(now: now) }
+            if let saved = envelope.previousAccounts?[id] {
+                result = saved
+            } else if result.appTransactionID != nil ||
+                      (result.isInactive && current?.matchesLegacyRecord(result) != true) {
+                result = .init()
+            }
         }
-        return envelope.record
+        if let history = envelope.unassignedHistory, var current, current.appTransactionID == appTransactionID,
+           current.matchesLegacyRecord(history) {
+            current.merge(result)
+            current.merge(history)
+            return current
+        }
+        return result
     }
 
-    public func save(_ record: InstallationPurchaseRecord) throws {
+    public func save(_ record: InstallationPurchaseRecord, now: Date = Date()) throws {
         if FileManager.default.fileExists(atPath: marker.path) {
             guard try Data(contentsOf: marker) == Data(installationID.utf8) else {
                 throw PurchaseStorageError.invalidRecord
@@ -1082,7 +1183,12 @@ public final class InstallationPurchaseStore {
             existing = nil
         }
         var previous = existing?.previousAccounts ?? [:]
-        if let saved = existing?.record, let id = saved.appTransactionID {
+        var history = existing?.unassignedHistory
+        if var saved = existing?.record, saved.appTransactionID == nil, scoped.appTransactionID != nil {
+            saved.observeClock(now: now)
+            if saved.isInactive { history = saved }
+        }
+        if let saved = existing?.record, saved.hasAnyPersistedEvidence, let id = saved.appTransactionID {
             previous[id] = saved
         }
         if let id = scoped.appTransactionID { previous.removeValue(forKey: id) }
@@ -1093,7 +1199,8 @@ public final class InstallationPurchaseStore {
             lifetimeProductID: OpenLoupeStoreConstants.lifetimeProductID,
             trialProductID: OpenLoupeStoreConstants.trialProductID,
             record: scoped,
-            previousAccounts: previous.isEmpty ? nil : previous
+            previousAccounts: previous.isEmpty ? nil : previous,
+            unassignedHistory: history
         )
         try storage.write(account, JSONEncoder().encode(envelope))
         if !FileManager.default.fileExists(atPath: marker.path) {

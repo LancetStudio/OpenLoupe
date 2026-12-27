@@ -1,5 +1,4 @@
 #if OPENLOUPE_APPSTORE
-import AppKit
 import OpenLoupeCore
 import StoreKit
 import SwiftUI
@@ -8,6 +7,7 @@ struct PurchaseOfferView: View {
     private var purchase = PurchaseManager.shared
     private var languageStore = AppLanguageStore.shared
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         NavigationStack {
@@ -35,7 +35,9 @@ struct PurchaseOfferView: View {
                 }
             }
         }
+        #if os(macOS)
         .frame(minWidth: 520, minHeight: 620)
+        #endif
         .environment(\.locale, languageStore.effectiveLocale)
     }
 
@@ -43,13 +45,7 @@ struct PurchaseOfferView: View {
 
     private var headerSection: some View {
         VStack(spacing: 10) {
-            Image(nsImage: NSApp.applicationIconImage)
-                .resizable()
-                .interpolation(.high)
-                .frame(width: 76, height: 76)
-                .clipShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
-                .shadow(color: .black.opacity(0.08), radius: 8, y: 2)
-                .accessibilityHidden(true)
+            LoupeMark().frame(width: 76, height: 76)
 
             VStack(spacing: 4) {
                 Text("OpenLoupe")
@@ -61,6 +57,10 @@ struct PurchaseOfferView: View {
                             .font(.headline)
                             .foregroundStyle(statusTint)
                     }
+                } else if purchase.accessState == .verifying && purchase.verificationRetriesExhausted {
+                    Text("Unable to Verify Purchases")
+                        .font(.headline)
+                        .foregroundStyle(.orange)
                 } else {
                     Text(purchase.statusLabel)
                         .font(.headline)
@@ -70,7 +70,7 @@ struct PurchaseOfferView: View {
 
             Text(statusSubtitle)
                 .font(OpenLoupeDesign.rowDetailFont)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(OpenLoupeDesign.secondaryText(for: colorScheme))
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -79,19 +79,23 @@ struct PurchaseOfferView: View {
 
     private var statusTint: Color {
         switch purchase.accessState {
-        case .lifetime, .trial:
+        case .lifetime:
             return .green
+        case .trial, .locked, .verifying:
+            return OpenLoupeDesign.primaryTint
         case .trialExpired, .revoked:
             return .orange
-        case .locked, .verifying:
-            return .secondary
         }
     }
 
     private var statusSubtitle: String {
         switch purchase.accessState {
         case .verifying:
-            return languageStore.string("Checking your App Store purchase history…")
+            if purchase.verificationRetriesExhausted {
+                return purchase.displayedMessage
+                    ?? languageStore.string("Unable to verify App Store purchase status. Check your connection and retry or restore purchases.")
+            }
+            return languageStore.string("Checking App Store purchase history…")
         case .locked:
             return languageStore.string("Try all features free for 3 days, then unlock permanently with a one-time purchase. No subscription and no automatic charge.")
         case .trial(_, let endDate):
@@ -106,7 +110,7 @@ struct PurchaseOfferView: View {
         case .lifetime(let source):
             switch source {
             case .lifetimePurchase:
-                return languageStore.string("All features are permanently unlocked on Macs signed in with the same Apple Account.")
+                return languageStore.string("All features are permanently unlocked for this Apple Account.")
             case .legacyPaidApp:
                 return languageStore.string("Thank you for purchasing OpenLoupe previously. All features remain permanently unlocked.")
             }
@@ -114,6 +118,14 @@ struct PurchaseOfferView: View {
     }
 
     // MARK: - Included Features
+
+    private var captureDescription: String {
+        #if os(iOS)
+        "Viewport, marquee region, fixed pixel or µm frame"
+        #else
+        "Viewport, marquee region, fixed px / µm viewfinder, sequential folder auto-save & clipboard"
+        #endif
+    }
 
     private var featureListCard: some View {
         VStack(spacing: 0) {
@@ -131,7 +143,7 @@ struct PurchaseOfferView: View {
             Divider().padding(.leading, 40)
             featureRow(
                 title: "Consistent Scientific Capture",
-                detail: "Viewport, marquee region, fixed px / µm viewfinder, sequential folder auto-save & clipboard",
+                detail: captureDescription,
                 systemImage: "viewfinder"
             )
             Divider().padding(.leading, 40)
@@ -157,7 +169,7 @@ struct PurchaseOfferView: View {
                     .font(OpenLoupeDesign.rowTitleFont.weight(.medium))
                 Text(languageStore.string(detail))
                     .font(OpenLoupeDesign.rowDetailFont)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(OpenLoupeDesign.secondaryText(for: colorScheme))
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.vertical, 6)
@@ -184,7 +196,7 @@ struct PurchaseOfferView: View {
 
                 Text(disclosureBody)
                     .font(OpenLoupeDesign.rowDetailFont)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(OpenLoupeDesign.secondaryText(for: colorScheme))
                     .fixedSize(horizontal: false, vertical: true)
             }
             .workspaceSectionCard(padding: 12)
@@ -192,6 +204,12 @@ struct PurchaseOfferView: View {
     }
 
     private var disclosureBody: String {
+        #if os(iOS)
+        if let price = purchase.lifetimeProduct?.displayPrice {
+            return languageStore.format("Confirm the free trial to start 72 hours of full access. Opening new slides, screenshots, clipboard copy, and exporting pause when it ends. Unlock permanently for %@. No automatic charge or renewal.", price)
+        }
+        return languageStore.string("Try all features free for 3 days, then unlock permanently with a one-time purchase. No subscription and no automatic charge.")
+        #else
         if let price = purchase.lifetimeProduct?.displayPrice {
             return languageStore.format(
                 "• Duration: 3 days (72 hours) of full access after confirming the free 3-day Trial in-app purchase (no payment charged).\n• When the trial ends: opening new slides, screenshots, clipboard copy, and snapshot exports are paused; Settings, Restore Purchases, and closing open slides remain available.\n• After trial: one-time purchase of %@ permanently unlocks all features with no subscription and no automatic renewal.",
@@ -201,6 +219,7 @@ struct PurchaseOfferView: View {
         return languageStore.string(
             "• Duration: 3 days (72 hours) of full access after confirming the free 3-day Trial in-app purchase (no payment charged).\n• When the trial ends: opening new slides, screenshots, clipboard copy, and snapshot exports are paused; Settings, Restore Purchases, and closing open slides remain available.\n• After trial: one-time lifetime purchase permanently unlocks all features with no subscription and no automatic renewal."
         )
+        #endif
     }
 
     // MARK: - Purchase, Trial & Restore Actions
@@ -209,23 +228,35 @@ struct PurchaseOfferView: View {
         VStack(spacing: 10) {
             if purchase.accessState == .verifying {
                 VStack(spacing: 8) {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text("Checking your App Store purchase history…")
-                            .font(OpenLoupeDesign.rowDetailFont)
-                            .foregroundStyle(.secondary)
-                    }
+                    if !purchase.verificationRetriesExhausted {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("Checking App Store purchase history…")
+                                .font(OpenLoupeDesign.rowDetailFont)
+                                .foregroundStyle(OpenLoupeDesign.secondaryText(for: colorScheme))
+                        }
 
-                    Button {
-                        Task { await purchase.retryVerification() }
-                    } label: {
-                        Text("Retry Verification")
-                            .fontWeight(.semibold)
-                            .frame(maxWidth: .infinity)
+                        Button {
+                            Task { await purchase.retryVerification() }
+                        } label: {
+                            Text("Retry Verification")
+                                .fontWeight(.semibold)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .softCapsuleActionButton(controlSize: .regular, expandWidth: true)
+                        .disabled(purchase.isLoading)
+                    } else {
+                        Button {
+                            Task { await purchase.retryVerification() }
+                        } label: {
+                            Text("Retry Verification")
+                                .fontWeight(.semibold)
+                                .frame(maxWidth: .infinity)
+                        }
+                        .prominentCapsuleActionButton(controlSize: .large, expandWidth: true)
+                        .disabled(purchase.isLoading)
                     }
-                    .softCapsuleActionButton(controlSize: .regular, expandWidth: true)
-                    .disabled(purchase.isLoading)
                 }
                 .padding(.vertical, 6)
             }
@@ -309,7 +340,7 @@ struct PurchaseOfferView: View {
                         .controlSize(.small)
                     Text(purchase.isLoading ? "Processing…" : "Loading App Store prices…")
                         .font(OpenLoupeDesign.rowDetailFont)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(OpenLoupeDesign.secondaryText(for: colorScheme))
                 }
                 .padding(.top, 2)
             }
@@ -317,14 +348,14 @@ struct PurchaseOfferView: View {
             if let message = purchase.displayedMessage {
                 Text(message)
                     .font(OpenLoupeDesign.rowDetailFont)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(OpenLoupeDesign.secondaryText(for: colorScheme))
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            Text("One-time purchase with no subscription. Previously purchased Mac App Store OpenLoupe 1.0.x buyers and lifetime buyers can restore on any Mac signed into the same Apple Account.")
+            Text("One-time purchase. Restore a lifetime unlock or an eligible Mac purchase with the same Apple Account.")
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(OpenLoupeDesign.secondaryText(for: colorScheme))
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 4)

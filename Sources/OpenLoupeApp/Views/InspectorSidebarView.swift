@@ -1,59 +1,25 @@
-import AppKit
 import OpenLoupeCore
 import SwiftUI
 import simd
 
 struct InspectorSidebarView: View {
     @Bindable var controller: SlideDocumentController
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.colorScheme) private var colorScheme
     private var languageStore: AppLanguageStore { .shared }
 
     var body: some View {
         VStack(spacing: 0) {
-            VStack(spacing: 10) {
-                InspectorSectionSegmentedControl(
-                    selection: $controller.inspectorTab,
-                    channelsTitle: languageStore.string("Channels"),
-                    infoTitle: languageStore.string("Slide Info"),
-                    accessibilityLabel: languageStore.string("Inspector Section")
-                )
-                .frame(maxWidth: .infinity)
-                .fixedSize(horizontal: false, vertical: true)
-
-                if controller.inspectorTab == .channels,
-                   controller.metadata?.colorMode == .fluorescenceMultiChannel {
-                    Button {
-                        controller.applyAutoContrast()
-                    } label: {
-                        Label(
-                            controller.isComputingAutoContrast ? "Analyzing…" : "Auto",
-                            systemImage: "wand.and.stars"
-                        )
-                        .frame(maxWidth: .infinity)
-                    }
-                    .prominentCapsuleActionButton(controlSize: .regular)
-                    .disabled(controller.isLoading || controller.isComputingAutoContrast)
-
-                    HStack(spacing: 8) {
-                        Button {
-                            controller.showAllChannels()
-                        } label: {
-                            Text("All On")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .softCapsuleActionButton(controlSize: .regular)
-                        .disabled(controller.isLoading)
-
-                        Button {
-                            controller.resetAllChannels()
-                        } label: {
-                            Text("Reset")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .softCapsuleActionButton(controlSize: .regular)
-                        .disabled(controller.isLoading)
-                    }
-                }
-            }
+            // Keep only the compact section switcher pinned so narrow / AX3-AX5 heights always leave
+            // generous room for scrolling channels and controls together.
+            InspectorSectionSegmentedControl(
+                selection: $controller.inspectorTab,
+                channelsTitle: languageStore.string("Channels"),
+                infoTitle: languageStore.string("Slide Info"),
+                accessibilityLabel: languageStore.string("Inspector Section")
+            )
+            .frame(maxWidth: .infinity)
+            .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, OpenLoupeDesign.pageContentInset)
             .padding(.top, 12)
             .padding(.bottom, 12)
@@ -61,33 +27,155 @@ struct InspectorSidebarView: View {
             Divider()
                 .opacity(0.6)
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    switch controller.inspectorTab {
-                    case .channels:
-                        channelsTab
-                    case .info:
-                        infoTab
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        switch controller.inspectorTab {
+                        case .channels:
+                            channelsTab
+                        case .info:
+                            infoTab
+                        }
+                    }
+                    .padding(.horizontal, OpenLoupeDesign.pageContentInset)
+                    .padding(.top, 12)
+                    .padding(.bottom, OpenLoupeDesign.pageContentInset)
+                }
+                .onChange(of: controller.soloedChannelID) { _, id in
+                    if let id, controller.inspectorTab == .channels {
+                        proxy.scrollTo(id, anchor: .top)
                     }
                 }
-                .padding(.horizontal, OpenLoupeDesign.pageContentInset)
-                .padding(.top, 12)
-                .padding(.bottom, OpenLoupeDesign.pageContentInset)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: .windowBackgroundColor), ignoresSafeAreaEdges: .all)
+        .background(OpenLoupeDesign.background, ignoresSafeAreaEdges: .all)
     }
 
     // MARK: - Channels Tab
 
     @ViewBuilder
+    private var channelActionsToolbar: some View {
+        VStack(spacing: 10) {
+            #if os(iOS)
+            if typeSize.isAccessibilitySize {
+                VStack(spacing: 8) {
+                    autoContrastButton
+                    channelResetButtons
+                }
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        autoContrastButton.fixedSize(horizontal: true, vertical: false)
+                        channelResetButtons
+                    }
+                    VStack(spacing: 8) {
+                        autoContrastButton
+                        channelResetButtons
+                    }
+                }
+            }
+            #else
+            VStack(spacing: 8) {
+                autoContrastButton
+                channelResetButtons
+            }
+            #endif
+
+            if let id = controller.soloedChannelID,
+               let channel = controller.channelSettings.first(where: { $0.id == id }) {
+                let originalName = controller.metadata?.channels.first(where: { $0.id == id })?.name ?? channel.name
+                let soloDisplayName = (channel.name == originalName)
+                    ? localizedChannelDisplayName(channel.name, using: languageStore)
+                    : channel.name
+                HStack(spacing: 6) {
+                    Button("Previous Channel", systemImage: "chevron.left") {
+                        controller.stepSoloChannel(forward: false)
+                    }
+                    .labelStyle(.iconOnly)
+                    .accessibilityIdentifier("channels.previous")
+                    Button {
+                        controller.soloChannel(id: id)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(soloDisplayName).lineLimit(1)
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(OpenLoupeDesign.secondaryText(for: colorScheme))
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .accessibilityLabel(languageStore.format("Exit Solo: %@", soloDisplayName))
+                    .accessibilityIdentifier("channels.restore")
+                    Button("Next Channel", systemImage: "chevron.right") {
+                        controller.stepSoloChannel(forward: true)
+                    }
+                    .labelStyle(.iconOnly)
+                    .accessibilityIdentifier("channels.next")
+                }
+                .buttonStyle(.bordered)
+                .foregroundStyle(.primary)
+                .buttonBorderShape(typeSize.isAccessibilitySize ? .roundedRectangle(radius: 14) : .capsule)
+                .disabled(controller.isLoading)
+            }
+        }
+    }
+
+    private var autoContrastButton: some View {
+        Button {
+            controller.applyAutoContrast()
+        } label: {
+            Label(
+                controller.isComputingAutoContrast ? "Analyzing…" : "Auto",
+                systemImage: "wand.and.stars"
+            )
+            .frame(maxWidth: .infinity)
+        }
+        .prominentCapsuleActionButton(controlSize: .regular)
+        .disabled(controller.isLoading || controller.isComputingAutoContrast)
+    }
+
+    private var channelResetButtons: some View {
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: 8))
+            : AnyLayout(HStackLayout(spacing: 8))
+        return layout {
+            Button {
+                controller.showAllChannels()
+            } label: {
+                Text("All On")
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .frame(maxWidth: .infinity)
+            }
+            .softCapsuleActionButton(controlSize: .regular)
+            .disabled(controller.isLoading)
+
+            Button {
+                controller.resetAllChannels()
+            } label: {
+                Text("Reset")
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .frame(maxWidth: .infinity)
+            }
+            .softCapsuleActionButton(controlSize: .regular)
+            .disabled(controller.isLoading)
+        }
+    }
+
+    @ViewBuilder
     private var channelsTab: some View {
         if let meta = controller.metadata {
             if meta.colorMode == .fluorescenceMultiChannel {
+                let channelMetaByID = Dictionary(
+                    meta.channels.map { ($0.id, $0) },
+                    uniquingKeysWith: { first, _ in first }
+                )
                 VStack(alignment: .leading, spacing: 12) {
+                    channelActionsToolbar
+
                     ForEach(controller.channelSettings) { setting in
-                        let channelMeta = meta.channels.first(where: { $0.id == setting.id })
+                        let channelMeta = channelMetaByID[setting.id]
                         ChannelControlCard(
                             setting: setting,
                             channelMeta: channelMeta,
@@ -113,6 +201,7 @@ struct InspectorSidebarView: View {
                             onEndGammaDrag: { controller.endChannelGammaDrag(id: setting.id) },
                             onRename: { newName in controller.renameChannel(id: setting.id, newName: newName) }
                         )
+                        .id(setting.id)
                     }
                 }
                 .id(controller.slideGeneration)
@@ -123,7 +212,7 @@ struct InspectorSidebarView: View {
                         .font(OpenLoupeDesign.sectionTitleFont)
                     Text("This slide is stored as brightfield RGB imagery (e.g., H&E or chromogenic IHC). Per-channel fluorescence controls appear automatically for multiplex fluorescence slides.")
                         .font(OpenLoupeDesign.rowDetailFont)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(OpenLoupeDesign.secondaryText(for: colorScheme))
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .workspaceSectionCard()
@@ -141,7 +230,7 @@ struct InspectorSidebarView: View {
                     .font(OpenLoupeDesign.sectionTitleFont)
                     .accessibilityAddTraits(.isHeader)
                 VStack(spacing: 8) {
-                    infoRow("Format", meta.format.rawValue)
+                    infoRow("Format", meta.format.localizedName)
                     infoRow("Mode", meta.colorMode == .fluorescenceMultiChannel
                         ? AppLanguageStore.shared.format("Fluorescence (%lld ch)", Int64(meta.channels.count))
                         : AppLanguageStore.shared.string("Brightfield RGB"))
@@ -155,8 +244,12 @@ struct InspectorSidebarView: View {
                             : String(format: "%.2g×", obj)
                         infoRow("Objective", magText)
                     }
-                    if let mpp = meta.micronsPerPixelX {
-                        infoRow("Resolution", String(format: "%.4f µm/px", mpp))
+                    if let mppX = meta.micronsPerPixelX {
+                        if let mppY = meta.micronsPerPixelY, abs(mppY - mppX) / max(mppX, 1e-6) > 0.005 {
+                            infoRow("Resolution", String(format: "X %.4f · Y %.4f µm/px", mppX, mppY))
+                        } else {
+                            infoRow("Resolution", String(format: "%.4f µm/px", mppX))
+                        }
                     }
                     infoRow("Pyramid Levels", "\(meta.levels.count)")
                 }
@@ -171,7 +264,7 @@ struct InspectorSidebarView: View {
                     VStack(spacing: 7) {
                         ForEach(meta.properties.keys.sorted(), id: \.self) { key in
                             if let val = meta.properties[key] {
-                                infoRow(LocalizedStringKey(key), val)
+                                infoRow(LocalizedStringKey(key), localizedPropertyValue(val, forKey: key))
                             }
                         }
                     }
@@ -189,8 +282,8 @@ struct InspectorSidebarView: View {
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(LocalizedStringKey(kind.rawValue.capitalized))
                                     .font(OpenLoupeDesign.rowDetailFont.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                                Image(nsImage: NSImage(cgImage: img, size: NSSize(width: img.width, height: img.height)))
+                                    .foregroundStyle(OpenLoupeDesign.secondaryText(for: colorScheme))
+                                Image(decorative: img, scale: 1)
                                     .resizable()
                                     .aspectRatio(contentMode: .fit)
                                     .frame(maxHeight: 112)
@@ -205,10 +298,37 @@ struct InspectorSidebarView: View {
                 .workspaceSectionCard()
             }
 
-            Text("OpenLoupe is intended for research and educational microscopy viewing only — not for clinical diagnosis.")
+            Text("For research and educational use only. Not for clinical diagnosis.")
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(OpenLoupeDesign.secondaryText(for: colorScheme))
                 .padding(.horizontal, 4)
+        }
+    }
+
+    private func localizedPropertyValue(_ rawValue: String, forKey key: String) -> String {
+        switch key {
+        case "TIFF Layout":
+            switch rawValue {
+            case "BigTIFF (64-bit)", "Classic TIFF (32-bit)":
+                return languageStore.string(rawValue)
+            default:
+                return rawValue
+            }
+        case "Compression":
+            if rawValue == "Uncompressed" {
+                return languageStore.string("Uncompressed")
+            }
+            if rawValue.hasPrefix("Code "), let code = Int64(rawValue.dropFirst(5)) {
+                return languageStore.format("Code %lld", code)
+            }
+            return rawValue
+        case "Bit Depth":
+            if rawValue.hasSuffix("-bit"), let bits = Int64(rawValue.dropLast(4)) {
+                return languageStore.format("%lld-bit", bits)
+            }
+            return rawValue
+        default:
+            return rawValue
         }
     }
 
@@ -216,7 +336,7 @@ struct InspectorSidebarView: View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(label)
                 .font(OpenLoupeDesign.rowDetailFont)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(OpenLoupeDesign.secondaryText(for: colorScheme))
             Spacer(minLength: 8)
             Text(value)
                 .font(OpenLoupeDesign.rowDetailFont.monospacedDigit())
@@ -227,6 +347,23 @@ struct InspectorSidebarView: View {
     }
 }
 
+#if os(iOS)
+private struct InspectorSectionSegmentedControl: View {
+    @Binding var selection: SlideDocumentController.InspectorTab
+    let channelsTitle: String
+    let infoTitle: String
+    let accessibilityLabel: String
+
+    var body: some View {
+        Picker(accessibilityLabel, selection: $selection) {
+            Text(channelsTitle).tag(SlideDocumentController.InspectorTab.channels)
+            Text(infoTitle).tag(SlideDocumentController.InspectorTab.info)
+        }
+        .pickerStyle(.segmented)
+        .buttonBorderShape(.capsule)
+    }
+}
+#else
 private struct InspectorSectionSegmentedControl: NSViewRepresentable {
     @Binding var selection: SlideDocumentController.InspectorTab
     let channelsTitle: String
@@ -244,7 +381,13 @@ private struct InspectorSectionSegmentedControl: NSViewRepresentable {
             target: context.coordinator,
             action: #selector(Coordinator.selectionChanged(_:))
         )
-        control.segmentStyle = .automatic
+        control.segmentStyle = .capsule
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            // The segment style alone leaves the track and selection rectangular.
+            control.borderShape = .capsule
+        }
+        #endif
         control.segmentDistribution = .fillEqually
         control.controlSize = .regular
         control.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -288,6 +431,8 @@ private struct InspectorSectionSegmentedControl: NSViewRepresentable {
     }
 }
 
+#endif
+
 private struct ChannelControlCard: View {
     let setting: ChannelDisplaySetting
     let channelMeta: SlideChannel?
@@ -305,6 +450,11 @@ private struct ChannelControlCard: View {
     let onEndGammaDrag: () -> Void
     let onRename: (String) -> Void
 
+    #if os(iOS)
+    @Environment(\.self) private var environment
+    #endif
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.colorScheme) private var colorScheme
     @State private var showColorPopover = false
     @State private var isEditingName = false
     @State private var nameDraft = ""
@@ -325,6 +475,10 @@ private struct ChannelControlCard: View {
         channelMeta?.name ?? setting.name
     }
 
+    private var localizedOriginalName: String {
+        localizedChannelDisplayName(originalName)
+    }
+
     private var isCustomNamed: Bool {
         setting.name != originalName
     }
@@ -337,11 +491,13 @@ private struct ChannelControlCard: View {
     }
 
     private func beginRename() {
-        nameDraft = setting.name
+        nameDraft = displayChannelName
         isEditingName = true
+        #if os(macOS)
         DispatchQueue.main.async {
             isNameFieldFocused = true
         }
+        #endif
     }
 
     private func cancelRename() {
@@ -351,10 +507,14 @@ private struct ChannelControlCard: View {
 
     private func commitRename() {
         guard isEditingName else { return }
-        let draft = nameDraft
+        let trimmed = nameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         isEditingName = false
         isNameFieldFocused = false
-        onRename(draft)
+        if trimmed.isEmpty || trimmed == localizedOriginalName {
+            onRename("")
+        } else {
+            onRename(trimmed)
+        }
     }
 
     private func restoreOriginalName() {
@@ -371,6 +531,10 @@ private struct ChannelControlCard: View {
         Binding(
             get: { swiftUIColor },
             set: { newColor in
+                #if os(iOS)
+                let rgb = newColor.resolve(in: environment)
+                onSetColorLive(SIMD3(rgb.red, rgb.green, rgb.blue))
+                #else
                 let ns = NSColor(newColor)
                 if let rgb = ns.usingColorSpace(.deviceRGB) ?? ns.usingColorSpace(.sRGB) {
                     onSetColorLive(SIMD3<Float>(
@@ -379,206 +543,253 @@ private struct ChannelControlCard: View {
                         Float(rgb.blueComponent)
                     ))
                 }
+                #endif
             }
         )
     }
 
+    private var colorSwatchButton: some View {
+        Button {
+            showColorPopover.toggle()
+        } label: {
+            Circle()
+                .fill(swiftUIColor)
+                .frame(width: 18, height: 18)
+                .overlay(
+                    Circle()
+                        .strokeBorder(Color.primary.opacity(0.24), lineWidth: 1)
+                )
+                .shadow(color: swiftUIColor.opacity(0.35), radius: 2, y: 0.5)
+        }
+        .buttonStyle(InteractiveIconButtonStyle(minWidth: 26, minHeight: 26))
+        .accessibilityLabel(AppLanguageStore.shared.format("Change Pseudocolor for %@", setting.name))
+        .accessibilityValue(currentPresetColorName)
+        .help("Change Pseudocolor")
+        .popover(isPresented: $showColorPopover, arrowEdge: .leading) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(Self.presetColors, id: \.0) { label, rgb in
+                        let selected = isColorClose(setting.color, rgb)
+                        Button {
+                            onSetColor(rgb)
+                            showColorPopover = false
+                        } label: {
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(Color(red: Double(rgb.x), green: Double(rgb.y), blue: Double(rgb.z)))
+                                    .frame(width: 13, height: 13)
+                                    .overlay(Circle().strokeBorder(Color.primary.opacity(0.22), lineWidth: 0.75))
+                                    .accessibilityHidden(true)
+                                Text(LocalizedStringKey(label))
+                                    .font(.subheadline)
+                                Spacer(minLength: 10)
+                                if selected {
+                                    Image(systemName: "checkmark")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(OpenLoupeDesign.primaryTint)
+                                        .accessibilityHidden(true)
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                        }
+                        .buttonStyle(InteractiveRowButtonStyle(cornerRadius: 7, showsRestingFill: false))
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                    }
+
+                    Divider()
+                        .padding(.vertical, 4)
+
+                    ColorPicker("Custom Color", selection: customColorBinding, supportsOpacity: false)
+                        .font(.subheadline)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                }
+                .padding(8)
+            }
+            .frame(minWidth: 204, idealWidth: 224, maxHeight: 360)
+            .environment(\.locale, AppLanguageStore.shared.effectiveLocale)
+            #if os(iOS)
+            .presentationCompactAdaptation(horizontal: .popover, vertical: .sheet)
+            #endif
+        }
+        .onChange(of: showColorPopover) { _, isPresented in
+            if !isPresented {
+                onFlushColorEdit()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var channelTitleAndMeta: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            #if os(macOS)
+            if isEditingName {
+                HStack(spacing: 4) {
+                    TextField("Channel Name", text: $nameDraft, prompt: Text(localizedOriginalName))
+                        .textFieldStyle(.plain)
+                        .labelsHidden()
+                        .font(OpenLoupeDesign.rowTitleFont.weight(.medium))
+                        .focused($isNameFieldFocused)
+                        .accessibilityLabel(AppLanguageStore.shared.format("Channel Name for %@", localizedOriginalName))
+                        .onSubmit {
+                            commitRename()
+                        }
+                        .onExitCommand {
+                            cancelRename()
+                        }
+
+                    if isCustomNamed || !nameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button {
+                            restoreOriginalName()
+                        } label: {
+                            Image(systemName: "arrow.counterclockwise")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(InteractiveIconButtonStyle(minWidth: 24, minHeight: 24))
+                        .accessibilityLabel("Restore Default Channel Name")
+                        .help("Restore Default Channel Name")
+                    }
+
+                    Button {
+                        commitRename()
+                    } label: {
+                        Image(systemName: "return")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(OpenLoupeDesign.primaryTint)
+                    }
+                    .buttonStyle(InteractiveIconButtonStyle(minWidth: 24, minHeight: 24))
+                    .accessibilityLabel("Rename Channel")
+                    .help("Rename Channel")
+                }
+                .padding(.leading, 7)
+                .padding(.trailing, 3)
+                .padding(.vertical, 2)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color.primary.opacity(0.07))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(OpenLoupeDesign.primaryTint.opacity(0.80), lineWidth: 1)
+                )
+                .onAppear {
+                    DispatchQueue.main.async {
+                        isNameFieldFocused = true
+                    }
+                }
+                .onChange(of: isNameFieldFocused) { _, focused in
+                    if !focused && isEditingName {
+                        commitRename()
+                    }
+                }
+            } else {
+                renameLabelButton
+            }
+            #else
+            renameLabelButton
+            #endif
+
+            if let em = channelMeta?.emissionWavelengthNm,
+               em.isFinite, em > 0, em <= 100_000,
+               let roundedEm = Int64(exactly: em.rounded()) {
+                Text(AppLanguageStore.shared.format(
+                    "Em %lld nm · %lld-bit",
+                    roundedEm,
+                    Int64(channelMeta?.bitDepth ?? 8)
+                ))
+                .font(.caption)
+                .foregroundStyle(OpenLoupeDesign.secondaryText(for: colorScheme))
+                .padding(.leading, 4)
+            }
+        }
+        .layoutPriority(1)
+    }
+
+    private var displayChannelName: String {
+        isCustomNamed ? setting.name : localizedOriginalName
+    }
+
+    private var renameLabelButton: some View {
+        Button {
+            beginRename()
+        } label: {
+            HStack(spacing: 5) {
+                Text(displayChannelName)
+                    .font(OpenLoupeDesign.rowTitleFont.weight(.medium))
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                if isCustomNamed {
+                    Text(localizedOriginalName)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(OpenLoupeDesign.secondaryText(for: colorScheme))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(Color.primary.opacity(0.06)))
+                        .lineLimit(1)
+                }
+                Image(systemName: "pencil")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(OpenLoupeDesign.secondaryText(for: colorScheme))
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 2)
+        }
+        .buttonStyle(InteractiveRowButtonStyle(cornerRadius: 6, showsRestingFill: false))
+        .accessibilityLabel(AppLanguageStore.shared.format("Rename Channel %@", displayChannelName))
+        .help("Click to Rename Channel")
+    }
+
+    private var channelControlsCluster: some View {
+        HStack(spacing: 8) {
+            Button(action: onSolo) {
+                Text("S")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(isSoloed ? OpenLoupeDesign.primaryTint : .primary)
+            }
+            .buttonStyle(InteractiveIconButtonStyle(minWidth: 28, minHeight: 26, showsRestingFill: true, isActive: isSoloed))
+            .accessibilityLabel(AppLanguageStore.shared.format("Show Only Channel %@", displayChannelName))
+            .accessibilityAddTraits(isSoloed ? .isSelected : [])
+            .help("Show Only This Channel")
+
+            Toggle(
+                AppLanguageStore.shared.format("Show Channel %@", setting.name),
+                isOn: Binding(
+                    get: { setting.isVisible },
+                    set: { _ in onToggle() }
+                )
+            )
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .tint(OpenLoupeDesign.switchTint)
+            .help("Toggle Channel Visibility")
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Button {
-                    showColorPopover.toggle()
-                } label: {
-                    Circle()
-                        .fill(swiftUIColor)
-                        .frame(width: 18, height: 18)
-                        .overlay(
-                            Circle()
-                                .strokeBorder(Color.primary.opacity(0.24), lineWidth: 1)
-                        )
-                        .shadow(color: swiftUIColor.opacity(0.35), radius: 2, y: 0.5)
-                }
-                .buttonStyle(InteractiveIconButtonStyle(minWidth: 26, minHeight: 26))
-                .accessibilityLabel(AppLanguageStore.shared.format("Change Pseudocolor for %@", setting.name))
-                .accessibilityValue(currentPresetColorName)
-                .help("Change Pseudocolor")
-                .popover(isPresented: $showColorPopover, arrowEdge: .leading) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        ForEach(Self.presetColors, id: \.0) { label, rgb in
-                            let selected = isColorClose(setting.color, rgb)
-                            Button {
-                                onSetColor(rgb)
-                                showColorPopover = false
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Circle()
-                                        .fill(Color(red: Double(rgb.x), green: Double(rgb.y), blue: Double(rgb.z)))
-                                        .frame(width: 13, height: 13)
-                                        .overlay(Circle().strokeBorder(Color.primary.opacity(0.22), lineWidth: 0.75))
-                                        .accessibilityHidden(true)
-                                    Text(LocalizedStringKey(label))
-                                        .font(.subheadline)
-                                    Spacer(minLength: 10)
-                                    if selected {
-                                        Image(systemName: "checkmark")
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(OpenLoupeDesign.primaryTint)
-                                            .accessibilityHidden(true)
-                                    }
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 6)
-                            }
-                            .buttonStyle(InteractiveRowButtonStyle(cornerRadius: 7, showsRestingFill: false))
-                            .accessibilityAddTraits(selected ? .isSelected : [])
-                        }
-
-                        Divider()
-                            .padding(.vertical, 4)
-
-                        ColorPicker("Custom Color", selection: customColorBinding, supportsOpacity: false)
-                            .font(.subheadline)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
+            if typeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .top, spacing: 8) {
+                        colorSwatchButton
+                        channelTitleAndMeta
                     }
-                    .padding(8)
-                    .frame(width: 204)
-                }
-                .onChange(of: showColorPopover) { _, isPresented in
-                    if !isPresented {
-                        onFlushColorEdit()
+                    HStack {
+                        Spacer(minLength: 0)
+                        channelControlsCluster
                     }
                 }
-
-                VStack(alignment: .leading, spacing: 2) {
-                    if isEditingName {
-                        HStack(spacing: 4) {
-                            TextField("Channel Name", text: $nameDraft, prompt: Text(originalName))
-                                .textFieldStyle(.plain)
-                                .labelsHidden()
-                                .font(OpenLoupeDesign.rowTitleFont.weight(.medium))
-                                .focused($isNameFieldFocused)
-                                .accessibilityLabel(AppLanguageStore.shared.format("Channel Name for %@", originalName))
-                                .onSubmit {
-                                    commitRename()
-                                }
-                                .onExitCommand {
-                                    cancelRename()
-                                }
-
-                            if isCustomNamed || !nameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                Button {
-                                    restoreOriginalName()
-                                } label: {
-                                    Image(systemName: "arrow.counterclockwise")
-                                        .font(.system(size: 10.5, weight: .semibold))
-                                        .foregroundStyle(.secondary)
-                                }
-                                .buttonStyle(InteractiveIconButtonStyle(minWidth: 24, minHeight: 24))
-                                .accessibilityLabel("Restore Default Channel Name")
-                                .help("Restore Default Channel Name")
-                            }
-
-                            Button {
-                                commitRename()
-                            } label: {
-                                Image(systemName: "return")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                    .foregroundStyle(OpenLoupeDesign.primaryTint)
-                            }
-                            .buttonStyle(InteractiveIconButtonStyle(minWidth: 24, minHeight: 24))
-                            .accessibilityLabel("Rename Channel")
-                            .help("Rename Channel")
-                        }
-                        .padding(.leading, 7)
-                        .padding(.trailing, 3)
-                        .padding(.vertical, 2)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(Color.primary.opacity(0.07))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .strokeBorder(OpenLoupeDesign.primaryTint.opacity(0.80), lineWidth: 1)
-                        )
-                        .onAppear {
-                            DispatchQueue.main.async {
-                                isNameFieldFocused = true
-                            }
-                        }
-                        .onChange(of: isNameFieldFocused) { _, focused in
-                            if !focused && isEditingName {
-                                commitRename()
-                            }
-                        }
-                    } else {
-                        Button {
-                            beginRename()
-                        } label: {
-                            HStack(spacing: 5) {
-                                Text(setting.name)
-                                    .font(OpenLoupeDesign.rowTitleFont.weight(.medium))
-                                    .lineLimit(1)
-                                if isCustomNamed {
-                                    Text(originalName)
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(Capsule().fill(Color.primary.opacity(0.06)))
-                                        .lineLimit(1)
-                                }
-                                Image(systemName: "pencil")
-                                    .font(.system(size: 10, weight: .medium))
-                                    .foregroundStyle(.secondary)
-                                    .accessibilityHidden(true)
-                            }
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 2)
-                        }
-                        .buttonStyle(InteractiveRowButtonStyle(cornerRadius: 6, showsRestingFill: false))
-                        .accessibilityLabel(AppLanguageStore.shared.format("Rename Channel %@", setting.name))
-                        .help("Click to Rename Channel")
-                    }
-
-                    if let em = channelMeta?.emissionWavelengthNm,
-                       em.isFinite, em > 0, em <= 100_000,
-                       let roundedEm = Int64(exactly: em.rounded()) {
-                        Text(AppLanguageStore.shared.format(
-                            "Em %lld nm · %lld-bit",
-                            roundedEm,
-                            Int64(channelMeta?.bitDepth ?? 8)
-                        ))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.leading, 4)
-                    }
+            } else {
+                HStack(spacing: 6) {
+                    colorSwatchButton
+                    channelTitleAndMeta
+                    Spacer(minLength: 4)
+                    channelControlsCluster
                 }
-
-                Spacer(minLength: 4)
-
-                Button(action: onSolo) {
-                    Text("S")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(isSoloed ? OpenLoupeDesign.primaryTint : .primary)
-                }
-                .buttonStyle(InteractiveIconButtonStyle(minWidth: 28, minHeight: 26, showsRestingFill: true, isActive: isSoloed))
-                .accessibilityLabel(AppLanguageStore.shared.format("Solo Channel %@", setting.name))
-                .accessibilityAddTraits(isSoloed ? .isSelected : [])
-                .help("Solo Channel (Click Again to Restore)")
-
-                Toggle(
-                    AppLanguageStore.shared.format("Show Channel %@", setting.name),
-                    isOn: Binding(
-                        get: { setting.isVisible },
-                        set: { _ in onToggle() }
-                    )
-                )
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .tint(OpenLoupeDesign.enabledSwitchTint)
-                .help("Toggle Channel Visibility")
             }
 
             if setting.isVisible {
@@ -648,6 +859,25 @@ private struct ChannelControlCard: View {
             }
         }
         .workspaceSectionCard()
+        #if os(iOS)
+        .alert(
+            AppLanguageStore.shared.format("Rename Channel %@", localizedOriginalName),
+            isPresented: $isEditingName
+        ) {
+            TextField("Channel Name", text: $nameDraft, prompt: Text(localizedOriginalName))
+            if isCustomNamed {
+                Button("Restore Default Channel Name") {
+                    restoreOriginalName()
+                }
+            }
+            Button("Rename Channel") {
+                commitRename()
+            }
+            Button("Cancel", role: .cancel) {
+                cancelRename()
+            }
+        }
+        #endif
     }
 
     private func formatPercent(_ value: Float) -> String {
@@ -662,6 +892,7 @@ private struct ChannelControlCard: View {
         Color(red: Double(setting.color.x), green: Double(setting.color.y), blue: Double(setting.color.z))
     }
 
+    @ViewBuilder
     private func sliderRow(
         label: LocalizedStringKey,
         accessibilityName: String,
@@ -670,24 +901,63 @@ private struct ChannelControlCard: View {
         format: String,
         onEditingChanged: @escaping (Bool) -> Void
     ) -> some View {
-        HStack(spacing: 8) {
-            Text(label)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .frame(width: 30, alignment: .leading)
-                .lineLimit(1)
-                .accessibilityHidden(true)
-            Slider(value: value, in: range, onEditingChanged: onEditingChanged)
-                .labelsHidden()
-                .controlSize(.small)
-                .tint(OpenLoupeDesign.primaryTint)
-                .accessibilityLabel(accessibilityName)
-                .accessibilityValue(format)
-            Text(format)
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.primary)
-                .frame(width: 40, alignment: .trailing)
-                .accessibilityHidden(true)
+        if typeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text(label)
+                        .font(.caption)
+                        .foregroundStyle(OpenLoupeDesign.secondaryText(for: colorScheme))
+                        .lineLimit(1)
+                        .accessibilityHidden(true)
+                    Spacer(minLength: 8)
+                    Text(format)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .accessibilityHidden(true)
+                }
+                Slider(value: value, in: range, onEditingChanged: onEditingChanged)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .tint(OpenLoupeDesign.primaryTint)
+                    .accessibilityLabel(accessibilityName)
+                    .accessibilityValue(format)
+            }
+        } else {
+            HStack(spacing: 8) {
+                Text(label)
+                    .font(.caption)
+                    .foregroundStyle(OpenLoupeDesign.secondaryText(for: colorScheme))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .frame(minWidth: 34, alignment: .leading)
+                    .accessibilityHidden(true)
+                Slider(value: value, in: range, onEditingChanged: onEditingChanged)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .tint(OpenLoupeDesign.primaryTint)
+                    .accessibilityLabel(accessibilityName)
+                    .accessibilityValue(format)
+                Text(format)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .frame(minWidth: 44, alignment: .trailing)
+                    .accessibilityHidden(true)
+            }
         }
     }
+}
+
+@MainActor
+private func localizedChannelDisplayName(
+    _ rawName: String,
+    using languageStore: AppLanguageStore = .shared
+) -> String {
+    if rawName.hasPrefix("Channel "),
+       let num = Int64(rawName.dropFirst(8)), num > 0 {
+        return languageStore.format("Channel %lld", num)
+    }
+    return rawName
 }

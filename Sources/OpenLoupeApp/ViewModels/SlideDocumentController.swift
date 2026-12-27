@@ -1,30 +1,11 @@
+#if os(macOS)
 import AppKit
+#endif
 import CoreGraphics
 import Foundation
 import Observation
 import OpenLoupeCore
 import simd
-
-public struct SlideViewportState: Equatable, Sendable {
-    /// Center of viewport in Level-0 slide pixel coordinates.
-    public var centerX: Double = 0
-    public var centerY: Double = 0
-    /// Screen points per Level-0 pixel (`1.0` = 100% native 1:1).
-    public var scale: Double = 1.0
-
-    public init(centerX: Double = 0, centerY: Double = 0, scale: Double = 1.0) {
-        self.centerX = centerX
-        self.centerY = centerY
-        self.scale = scale
-    }
-
-    public func visibleLevel0Rect(viewSize: CGSize) -> CGRect {
-        let safeScale = max(scale, 1e-6)
-        let w = Double(viewSize.width) / safeScale
-        let h = Double(viewSize.height) / safeScale
-        return CGRect(x: centerX - w * 0.5, y: centerY - h * 0.5, width: w, height: h)
-    }
-}
 
 public struct RecentSlideEntry: Identifiable, Codable, Hashable, Sendable {
     public var id: String { path }
@@ -34,6 +15,18 @@ public struct RecentSlideEntry: Identifiable, Codable, Hashable, Sendable {
     public let bookmarkData: Data?
     public let companionBookmarkData: Data?
     public let lastOpenedAt: Date
+}
+
+private enum SlideStorage {
+    #if os(iOS)
+    static let create: URL.BookmarkCreationOptions = .minimalBookmark
+    static let resolve: URL.BookmarkResolutionOptions = .withoutUI
+    static let cacheBytes = 64 * 1024 * 1024
+    #else
+    static let create: URL.BookmarkCreationOptions = [.withSecurityScope, .securityScopeAllowOnlyReadAccess]
+    static let resolve: URL.BookmarkResolutionOptions = [.withSecurityScope]
+    static let cacheBytes = 512 * 1024 * 1024
+    #endif
 }
 
 @MainActor
@@ -50,12 +43,12 @@ public final class RecentSlidesStore {
 
     public func record(url: URL, companionURL: URL?, metadata: SlideMetadata) {
         let bm = try? url.bookmarkData(
-            options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess],
+            options: SlideStorage.create,
             includingResourceValuesForKeys: nil,
             relativeTo: nil
         )
         let cbm = try? companionURL?.bookmarkData(
-            options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess],
+            options: SlideStorage.create,
             includingResourceValuesForKeys: nil,
             relativeTo: nil
         )
@@ -96,20 +89,89 @@ public final class RecentSlidesStore {
 public final class SlideDocumentController {
     public private(set) var reader: (any SlideReader)?
     public private(set) var metadata: SlideMetadata?
-    public private(set) var tileCache = TileCache(maxBytes: 512 * 1024 * 1024)
+    public private(set) var tileCache = TileCache(maxBytes: SlideStorage.cacheBytes)
     public var channelSettings: [ChannelDisplaySetting] = []
     public var viewport = SlideViewportState()
     /// Scale-only observable mirror of `viewport.scale` so scale-only HUD leaves do not re-evaluate during 120 Hz panning.
     public private(set) var viewportScale: Double = 1.0
     public var canvasPointSize: CGSize = .zero
+    #if os(macOS)
     public private(set) var backingScaleFactor: Double = max(1.0, Double(NSScreen.main?.backingScaleFactor ?? 2.0))
+    #else
+    public private(set) var backingScaleFactor: Double = 1
+    struct FolderRequest: Identifiable {
+        let id: UInt64
+        let file: URL
+        let expectedName: String
+        let mismatch: Bool
+    }
+    var folderRequest: FolderRequest?
+    #endif
     public var isGPUViewportBudgetConstrained: Bool = false
 
     public private(set) var overviewImage: CGImage?
+    public private(set) var overviewLoadFailed = false
     public private(set) var associatedImages: [AssociatedImageKind: CGImage] = [:]
     public private(set) var isLoading = false
     public private(set) var isComputingAutoContrast = false
-    public var errorMessage: String?
+    public enum LocalizedDisplayContent: Sendable {
+        case key(String)
+        case format(String, [String])
+        case error(any Error)
+        case literal(String)
+
+        @MainActor
+        public func resolved(using languageStore: AppLanguageStore = .shared) -> String {
+            _ = languageStore.language
+            switch self {
+            case .key(let key):
+                return languageStore.string(key)
+            case .format(let key, let args):
+                let template = languageStore.string(key)
+                return String(
+                    format: template,
+                    locale: languageStore.effectiveLocale,
+                    arguments: args.map { $0 as CVarArg }
+                )
+            case .error(let error):
+                return error.localizedDescription
+            case .literal(let text):
+                return text
+            }
+        }
+    }
+
+    private var errorTitleContent: LocalizedDisplayContent?
+    private var errorMessageContent: LocalizedDisplayContent?
+    private var tileDecodeErrorContent: LocalizedDisplayContent?
+
+    public var errorTitle: String? {
+        get { errorTitleContent?.resolved() }
+        set { errorTitleContent = newValue.map(LocalizedDisplayContent.literal) }
+    }
+    public var errorMessage: String? {
+        get { errorMessageContent?.resolved() }
+        set { errorMessageContent = newValue.map(LocalizedDisplayContent.literal) }
+    }
+    public var tileDecodeError: String? {
+        tileDecodeErrorContent?.resolved()
+    }
+    public private(set) var tileDecodeRetryTick: UInt64 = 0
+
+    public func presentError(titleKey: String? = nil, messageKey: String) {
+        errorTitleContent = titleKey.map(LocalizedDisplayContent.key)
+        errorMessageContent = .key(messageKey)
+    }
+
+    public func presentError(titleKey: String? = nil, formatKey: String, arguments: [String]) {
+        errorTitleContent = titleKey.map(LocalizedDisplayContent.key)
+        errorMessageContent = .format(formatKey, arguments)
+    }
+
+    public func presentError(titleKey: String? = nil, error: any Error) {
+        errorTitleContent = titleKey.map(LocalizedDisplayContent.key)
+        errorMessageContent = .error(error)
+    }
 
     public var showInspector = true
     public var showMinimap = true
@@ -137,7 +199,7 @@ public final class SlideDocumentController {
 
     @ObservationIgnored public weak var undoManager: UndoManager?
     @ObservationIgnored public private(set) var activeOpenRequestID: UInt64 = 0
-    @ObservationIgnored private var isFittedToWindow = false
+    @ObservationIgnored private(set) var isFittedToWindow = false
     @ObservationIgnored private var isWindowClosing = false
     @ObservationIgnored private var openIntentSerial: UInt64 = 0
     @ObservationIgnored private var pendingAccessOpenTask: Task<Void, Never>?
@@ -154,6 +216,8 @@ public final class SlideDocumentController {
     @ObservationIgnored private var canvasRenderHook: (() -> Void)?
     @ObservationIgnored private var pendingCoalescedUndo: PendingCoalescedChannelUndo?
     @ObservationIgnored private var activeSliderDrag: ActiveChannelSliderDrag?
+    @ObservationIgnored private var channelNameKey: String?
+    @ObservationIgnored private var pendingSecurityScopedTokens: [(requestID: UInt64?, intentID: UInt64, isCompanion: Bool, token: SecurityScopedToken)] = []
     private static let customChannelNamesDefaultsKey = "OpenLoupe.CustomChannelNames.v1"
 
     private enum ActiveChannelSliderDrag {
@@ -255,15 +319,13 @@ public final class SlideDocumentController {
         guard newSize.width > 10 && newSize.height > 10 && newSize != canvasPointSize else { return }
         canvasPointSize = newSize
         guard metadata != nil else { return }
-        if awaitingInitialAutoFit {
-            awaitingInitialAutoFit = false
-            fitToWindow(cancelPendingAutoFit: false)
-            capture.handleSlideViewportAutoFitted()
-            startAutoFitSettleWindow(for: slideGeneration)
-        } else if autoFitSettleGeneration == slideGeneration {
-            fitToWindow(cancelPendingAutoFit: false)
-            capture.handleSlideViewportAutoFitted()
-        }
+        let initial = awaitingInitialAutoFit
+        // Resize a fitted view with the inspector/window. Never override manual navigation.
+        guard initial || autoFitSettleGeneration == slideGeneration || isFittedToWindow else { return }
+        awaitingInitialAutoFit = false
+        fitToWindow(cancelPendingAutoFit: false)
+        capture.handleSlideViewportAutoFitted()
+        if initial { startAutoFitSettleWindow(for: slideGeneration) }
     }
 
     public func updateBackingScaleFactor(_ newScale: Double) {
@@ -322,6 +384,7 @@ public final class SlideDocumentController {
         showExportSheet = false
         showAccessEndedBanner = false
         isGPUViewportBudgetConstrained = false
+        releasePendingSecurityScopedTokens()
         capture.handleWindowWillClose()
         let oldCache = tileCache
         tileCache = TileCache(maxBytes: 64 * 1024 * 1024)
@@ -354,12 +417,19 @@ public final class SlideDocumentController {
             onUnlocked: { [weak self] in
                 guard let self, self.metadata != nil, !self.isLoading else { return }
                 self.showAccessEndedBanner = false
-                self.showExportSheet = true
+                self.presentValidatedExportSheet()
             }
         ) else {
             return
         }
         #endif
+        presentValidatedExportSheet()
+    }
+
+    private func presentValidatedExportSheet() {
+        if capture.isOverlayActive, capture.mode == .fixedSize {
+            guard capture.commitAllFixedDimensionDrafts(), capture.resolvedTargetSpec() != nil else { return }
+        }
         showExportSheet = true
     }
 
@@ -379,6 +449,7 @@ public final class SlideDocumentController {
 
     // MARK: - Open & Sandbox Companion Folder Grant
 
+    #if os(macOS)
     public func openPanelForFile() {
         guard !isWindowClosing else { return }
         openIntentSerial &+= 1
@@ -480,13 +551,122 @@ public final class SlideDocumentController {
         }
     }
 
-    public func openSlide(at url: URL, companionDirectoryURL: URL? = nil, requestID: UInt64? = nil) {
-        guard !isWindowClosing else { return }
+    #endif
+
+    public func reportTileDecodeError(_ message: String, generation: UInt64) {
+        guard generation == slideGeneration, tileDecodeErrorContent == nil else { return }
+        tileDecodeErrorContent = .literal(message)
+    }
+
+    public func reportTileDecodeError(_ error: any Error, generation: UInt64) {
+        guard generation == slideGeneration, tileDecodeErrorContent == nil else { return }
+        tileDecodeErrorContent = .error(error)
+    }
+
+    public func retryTileDecoding() {
+        tileDecodeErrorContent = nil
+        tileDecodeRetryTick &+= 1
+        if overviewImage == nil, let reader {
+            overviewLoadFailed = false
+            loadOverview(for: reader, generation: slideGeneration)
+        }
+        requestRender()
+    }
+
+    public func panByViewportFraction(dx: Double, dy: Double) {
+        guard metadata != nil, canvasPointSize.width > 10, canvasPointSize.height > 10 else { return }
+        pan(deltaViewPoints: CGSize(width: canvasPointSize.width * dx, height: canvasPointSize.height * dy))
+    }
+
+    private func releasePendingSecurityScopedTokens(
+        forRequestID requestID: UInt64? = nil,
+        onlyCompanion: Bool = false
+    ) {
+        if let requestID {
+            var remaining: [(requestID: UInt64?, intentID: UInt64, isCompanion: Bool, token: SecurityScopedToken)] = []
+            for entry in pendingSecurityScopedTokens {
+                let matches = (entry.requestID == requestID) && (!onlyCompanion || entry.isCompanion)
+                if matches {
+                    entry.token.release()
+                } else {
+                    remaining.append(entry)
+                }
+            }
+            pendingSecurityScopedTokens = remaining
+        } else {
+            for entry in pendingSecurityScopedTokens {
+                entry.token.release()
+            }
+            pendingSecurityScopedTokens.removeAll()
+        }
+    }
+
+    private func releaseUnboundSecurityScopedTokens(forIntentID intentID: UInt64? = nil) {
+        var remaining: [(requestID: UInt64?, intentID: UInt64, isCompanion: Bool, token: SecurityScopedToken)] = []
+        for entry in pendingSecurityScopedTokens {
+            let matchesUnbound = entry.requestID == nil && (intentID == nil || entry.intentID == intentID)
+            if matchesUnbound {
+                entry.token.release()
+            } else {
+                remaining.append(entry)
+            }
+        }
+        pendingSecurityScopedTokens = remaining
+    }
+
+    public func releaseUnboundPendingAccessTokensIfNeeded() {
+        releaseUnboundSecurityScopedTokens()
+    }
+
+    private func bindUnboundPendingTokens(toRequestID requestID: UInt64) {
+        for i in pendingSecurityScopedTokens.indices where pendingSecurityScopedTokens[i].requestID == nil {
+            pendingSecurityScopedTokens[i].requestID = requestID
+        }
+    }
+
+    #if os(iOS)
+    func cancelPendingFolderRequest(requestID: UInt64) {
+        if folderRequest?.id == requestID {
+            folderRequest = nil
+        }
+        if activeOpenRequestID == requestID {
+            activeOpenRequestID &+= 1
+        }
+        releasePendingSecurityScopedTokens(forRequestID: requestID)
+    }
+    #endif
+
+    public func openSlide(
+        at url: URL,
+        companionDirectoryURL: URL? = nil,
+        requestID: UInt64? = nil,
+        acquiredToken: SecurityScopedToken? = nil
+    ) {
+        guard !isWindowClosing else {
+            acquiredToken?.release()
+            return
+        }
         if let requestID, requestID != activeOpenRequestID {
+            acquiredToken?.release()
             return
         }
         openIntentSerial &+= 1
+        let currentIntent = openIntentSerial
+        if let acquiredToken {
+            if requestID == nil {
+                releasePendingSecurityScopedTokens()
+            }
+            pendingSecurityScopedTokens.append((
+                requestID: requestID,
+                intentID: currentIntent,
+                isCompanion: companionDirectoryURL != nil,
+                token: acquiredToken
+            ))
+        }
 
+        #if os(iOS)
+        folderRequest = nil
+        #endif
         // Gate BEFORE cancelling active tasks or mutating any existing open slide state.
         #if OPENLOUPE_APPSTORE
         let intentID = openIntentSerial
@@ -498,9 +678,13 @@ public final class SlideDocumentController {
             pendingAccessOpenTask?.cancel()
             pendingAccessOpenTask = Task { @MainActor [weak self] in
                 await purchase.ensureAccessResolved()
-                guard let self, !Task.isCancelled, !self.isWindowClosing, intentID == self.openIntentSerial else { return }
+                guard let self, !Task.isCancelled, !self.isWindowClosing, intentID == self.openIntentSerial else {
+                    self?.releaseUnboundSecurityScopedTokens(forIntentID: intentID)
+                    return
+                }
                 self.pendingAccessOpenTask = nil
                 if let pendingRequestID, pendingRequestID != self.activeOpenRequestID {
+                    self.releasePendingSecurityScopedTokens(forRequestID: pendingRequestID)
                     return
                 }
                 guard purchase.requireFullAccess(
@@ -529,18 +713,23 @@ public final class SlideDocumentController {
 
         let effectiveRequestID: UInt64
         if let requestID {
-            guard requestID == activeOpenRequestID else { return }
+            guard requestID == activeOpenRequestID else {
+                releasePendingSecurityScopedTokens(forRequestID: requestID)
+                return
+            }
             effectiveRequestID = requestID
         } else {
             activeOpenRequestID &+= 1
             effectiveRequestID = activeOpenRequestID
         }
+        bindUnboundPendingTokens(toRequestID: effectiveRequestID)
 
         pendingAccessOpenTask?.cancel()
         pendingAccessOpenTask = nil
         showAccessEndedBanner = false
         openTask?.cancel()
         cancelActiveAutoContrast()
+        errorTitle = nil
         errorMessage = nil
         isLoading = true
 
@@ -549,11 +738,15 @@ public final class SlideDocumentController {
 
         openTask = Task {
             do {
-                let openedReader = try await Self.runCancellableDetached(priority: .userInitiated) {
-                    try OpenLoupeLoader.open(url: targetURL, companionDirectoryURL: companionURL)
+                let (openedReader, nameKey) = try await Self.runCancellableDetached(priority: .userInitiated) {
+                    let reader = try OpenLoupeLoader.open(url: targetURL, companionDirectoryURL: companionURL)
+                    return (reader, Self.channelNameKey(for: reader.metadata))
                 }
 
-                guard !Task.isCancelled, !self.isWindowClosing, effectiveRequestID == self.activeOpenRequestID else { return }
+                guard !Task.isCancelled, !self.isWindowClosing, effectiveRequestID == self.activeOpenRequestID else {
+                    self.releasePendingSecurityScopedTokens(forRequestID: effectiveRequestID)
+                    return
+                }
                 #if OPENLOUPE_APPSTORE
                 guard PurchaseManager.shared.checkAccessNow() else {
                     self.isLoading = false
@@ -575,17 +768,16 @@ public final class SlideDocumentController {
                 self.undoManager?.removeAllActions(withTarget: self)
 
                 let oldCache = self.tileCache
-                self.tileCache = TileCache(maxBytes: 512 * 1024 * 1024)
+                self.tileCache = TileCache(maxBytes: SlideStorage.cacheBytes)
                 Task { await oldCache.removeAll() }
 
                 let nextShowInspector = (openedReader.metadata.colorMode == .fluorescenceMultiChannel)
                 let inspectorWillResizeCanvas = (self.metadata == nil) || (self.showInspector != nextShowInspector)
 
                 var nextSettings = ChannelDisplaySetting.defaultSettings(for: openedReader.metadata.channels)
-                self.applySavedCustomChannelNames(
-                    to: &nextSettings,
-                    slideKey: openedReader.metadata.sourceURL.standardizedFileURL.path
-                )
+                self.channelNameKey = nameKey
+                self.applySavedCustomChannelNames(to: &nextSettings, slideKey: nameKey,
+                                                  legacyPath: openedReader.metadata.sourceURL.standardizedFileURL.path)
 
                 self.reader = openedReader
                 self.metadata = openedReader.metadata
@@ -593,13 +785,19 @@ public final class SlideDocumentController {
                 self.soloBackupVisibility = nil
                 self.soloedChannelID = nil
                 self.overviewImage = nil
+                self.overviewLoadFailed = false
+                self.tileDecodeErrorContent = nil
                 self.associatedImages = [:]
                 self.isGPUViewportBudgetConstrained = false
                 self.isFittedToWindow = false
                 self.slideGeneration &+= 1
                 self.inspectorTab = nextShowInspector ? .channels : .info
                 self.showInspector = nextShowInspector
+                #if os(iOS)
+                self.showHUD = true
+                #endif
                 self.isLoading = false
+                self.releasePendingSecurityScopedTokens(forRequestID: effectiveRequestID)
                 self.cancelAutoFit()
                 self.capture.handleSlideOpened()
 
@@ -621,7 +819,10 @@ public final class SlideDocumentController {
                 self.loadOverview(for: openedReader, generation: self.slideGeneration)
                 self.loadAssociatedImages(for: openedReader, generation: self.slideGeneration)
             } catch SlideError.companionDirectoryAccessRequired(let expectedDirURL) {
-                guard !Task.isCancelled, !self.isWindowClosing, effectiveRequestID == self.activeOpenRequestID else { return }
+                guard !Task.isCancelled, !self.isWindowClosing, effectiveRequestID == self.activeOpenRequestID else {
+                    self.releasePendingSecurityScopedTokens(forRequestID: effectiveRequestID)
+                    return
+                }
                 self.isLoading = false
                 self.promptForMRXSCompanionFolder(
                     mrxsURL: targetURL,
@@ -630,7 +831,11 @@ public final class SlideDocumentController {
                     mismatchSelectedDirectoryURL: nil
                 )
             } catch SlideError.companionDirectoryMismatch(let expectedDirURL, let selectedDirURL) {
-                guard !Task.isCancelled, !self.isWindowClosing, effectiveRequestID == self.activeOpenRequestID else { return }
+                guard !Task.isCancelled, !self.isWindowClosing, effectiveRequestID == self.activeOpenRequestID else {
+                    self.releasePendingSecurityScopedTokens(forRequestID: effectiveRequestID)
+                    return
+                }
+                self.releasePendingSecurityScopedTokens(forRequestID: effectiveRequestID, onlyCompanion: true)
                 self.isLoading = false
                 self.promptForMRXSCompanionFolder(
                     mrxsURL: targetURL,
@@ -639,9 +844,13 @@ public final class SlideDocumentController {
                     mismatchSelectedDirectoryURL: selectedDirURL
                 )
             } catch {
-                guard !Task.isCancelled, !self.isWindowClosing, effectiveRequestID == self.activeOpenRequestID else { return }
+                guard !Task.isCancelled, !self.isWindowClosing, effectiveRequestID == self.activeOpenRequestID else {
+                    self.releasePendingSecurityScopedTokens(forRequestID: effectiveRequestID)
+                    return
+                }
                 self.isLoading = false
-                self.errorMessage = error.localizedDescription
+                self.releasePendingSecurityScopedTokens(forRequestID: effectiveRequestID)
+                self.presentError(titleKey: "Unable to Open Slide", error: error)
             }
         }
     }
@@ -654,7 +863,7 @@ public final class SlideDocumentController {
             var stale = false
             resolvedMain = try? URL(
                 resolvingBookmarkData: bm,
-                options: [.withSecurityScope],
+                options: SlideStorage.resolve,
                 relativeTo: nil,
                 bookmarkDataIsStale: &stale
             )
@@ -663,7 +872,7 @@ public final class SlideDocumentController {
             var stale = false
             resolvedCompanion = try? URL(
                 resolvingBookmarkData: cbm,
-                options: [.withSecurityScope],
+                options: SlideStorage.resolve,
                 relativeTo: nil,
                 bookmarkDataIsStale: &stale
             )
@@ -672,7 +881,22 @@ public final class SlideDocumentController {
         openSlide(at: finalURL, companionDirectoryURL: resolvedCompanion)
     }
 
+    func cancelOpening() {
+        guard isLoading else { return }
+        let cancelledRequestID = activeOpenRequestID
+        activeOpenRequestID &+= 1
+        openIntentSerial &+= 1
+        openTask?.cancel()
+        openTask = nil
+        isLoading = false
+        releasePendingSecurityScopedTokens(forRequestID: cancelledRequestID)
+        releasePendingSecurityScopedTokens()
+    }
+
     public func closeSlide() {
+        #if os(iOS)
+        folderRequest = nil
+        #endif
         openIntentSerial &+= 1
         activeOpenRequestID &+= 1
         pendingAccessOpenTask?.cancel()
@@ -696,13 +920,18 @@ public final class SlideDocumentController {
         reader = nil
         metadata = nil
         channelSettings = []
+        channelNameKey = nil
         soloBackupVisibility = nil
         soloedChannelID = nil
         overviewImage = nil
+        overviewLoadFailed = false
+        tileDecodeErrorContent = nil
         associatedImages = [:]
+        errorTitle = nil
         errorMessage = nil
+        releasePendingSecurityScopedTokens()
         let oldCache = self.tileCache
-        self.tileCache = TileCache(maxBytes: 512 * 1024 * 1024)
+        self.tileCache = TileCache(maxBytes: SlideStorage.cacheBytes)
         slideGeneration &+= 1
         requestRender()
         Task { await oldCache.removeAll() }
@@ -714,6 +943,7 @@ public final class SlideDocumentController {
         requestID: UInt64,
         mismatchSelectedDirectoryURL: URL?
     ) {
+        #if os(macOS)
         let panel = NSOpenPanel()
         panel.title = OpenLoupeLocalization.string("Grant Access to MRXS Data Folder")
         if let mismatchSelectedDirectoryURL {
@@ -739,12 +969,17 @@ public final class SlideDocumentController {
             guard requestID == activeOpenRequestID, !isWindowClosing else { return }
             openSlide(at: mrxsURL, companionDirectoryURL: grantedDir, requestID: requestID)
         } else {
+            releasePendingSecurityScopedTokens(forRequestID: requestID)
             guard requestID == activeOpenRequestID, !isWindowClosing else { return }
-            errorMessage = OpenLoupeLocalization.format(
-                "Folder access cancelled. You can also drag the '%@' folder directly into OpenLoupe.",
-                expectedDirectoryURL.lastPathComponent
+            presentError(
+                formatKey: "Folder access cancelled. You can also drag the '%@' folder directly into OpenLoupe.",
+                arguments: [expectedDirectoryURL.lastPathComponent]
             )
         }
+        #else
+        folderRequest = FolderRequest(id: requestID, file: mrxsURL, expectedName: expectedDirectoryURL.lastPathComponent,
+                                      mismatch: mismatchSelectedDirectoryURL != nil)
+        #endif
     }
 
     // MARK: - Viewport Controls
@@ -775,12 +1010,17 @@ public final class SlideDocumentController {
         if cancelPendingAutoFit {
             cancelAutoFit()
         }
+        #if os(macOS)
         let viewW = max(200.0, Double(canvasPointSize.width))
         let viewH = max(200.0, Double(canvasPointSize.height))
+        #else
+        let viewW = max(1.0, Double(canvasPointSize.width))
+        let viewH = max(1.0, Double(canvasPointSize.height))
+        #endif
         let padFactor = 0.94
         let scaleX = (viewW * padFactor) / Double(meta.baseWidth)
         let scaleY = (viewH * padFactor) / Double(meta.baseHeight)
-        let nextScale = max(1e-5, min(scaleX, scaleY))
+        let nextScale = min(scaleBounds.max, max(1e-5, min(scaleX, scaleY)))
         isFittedToWindow = true
         viewport = SlideViewportState(
             centerX: Double(meta.baseWidth) * 0.5,
@@ -839,18 +1079,24 @@ public final class SlideDocumentController {
         if let anchor = anchorInView {
             let effectiveW = canvasPointSize.width > 10 ? Double(canvasPointSize.width) : 1200.0
             let effectiveH = canvasPointSize.height > 10 ? Double(canvasPointSize.height) : 800.0
-            let dxView = Double(anchor.x) - effectiveW * 0.5
-            let dyView = Double(anchor.y) - effectiveH * 0.5
-            let slideX = viewport.centerX + dxView / oldScale
-            let slideY = viewport.centerY + dyView / oldScale
-            viewport.centerX = slideX - dxView / newScale
-            viewport.centerY = slideY - dyView / newScale
+            viewport = viewport.zoomed(scale: newScale, from: anchor, to: anchor,
+                                       viewSize: CGSize(width: effectiveW, height: effectiveH))
+        } else {
+            viewport.scale = newScale
         }
-        viewport.scale = newScale
         viewportScale = newScale
         clampViewportCenter()
         requestRender()
     }
+
+    #if os(iOS)
+    func pinch(by factor: Double, from previous: CGPoint, to current: CGPoint) {
+        guard metadata != nil, factor.isFinite, factor > 0 else { return }
+        let scale = min(max(viewport.scale * factor, scaleBounds.min), scaleBounds.max)
+        let next = viewport.zoomed(scale: scale, from: previous, to: current, viewSize: canvasPointSize)
+        applyPlannedViewport(centerL0: CGPoint(x: next.centerX, y: next.centerY), scale: next.scale)
+    }
+    #endif
 
     /// Physical display pixels per Level-0 slide pixel (`1.0` = razor-sharp native 1:1 on Retina and 1× displays).
     /// Reads scale-only `viewportScale` so scale-only HUD badges do not re-evaluate on 120 Hz panning.
@@ -1358,8 +1604,15 @@ public final class SlideDocumentController {
         applyVisibilityState(nextState, actionName: OpenLoupeLocalization.string("Toggle Channel Visibility"))
     }
 
+    func stepSoloChannel(forward: Bool) {
+        guard channelSettings.count > 1 else { return }
+        let start = channelSettings.firstIndex { $0.id == soloedChannelID }
+        let index = (start ?? (forward ? -1 : 0)) + (forward ? 1 : -1)
+        soloChannel(id: channelSettings[(index + channelSettings.count) % channelSettings.count].id)
+    }
+
     public func soloChannel(id: Int) {
-        guard !isLoading else { return }
+        guard !isLoading, channelSettings.contains(where: { $0.id == id }) else { return }
         let visibleIDs = channelSettings.filter(\.isVisible).map(\.id)
         let nextState: ChannelVisibilityState
         if visibleIDs == [id], let backup = soloBackupVisibility {
@@ -1435,14 +1688,20 @@ public final class SlideDocumentController {
         let originalName = metadata?.channels.first(where: { $0.id == id })?.name ?? "Channel \(id + 1)"
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedName = trimmed.isEmpty ? originalName : trimmed
+        let previousName = channelSettings[idx].name
+        guard previousName != resolvedName else { return }
+        flushPendingCoalescedUndo()
         channelSettings[idx].name = resolvedName
 
-        if let slideKey = metadata?.sourceURL.standardizedFileURL.path {
+        if let slideKey = channelNameKey {
             saveCustomChannelName(
                 resolvedName == originalName ? nil : resolvedName,
                 forChannelID: id,
                 slideKey: slideKey
             )
+        }
+        registerSynchronousUndo(generation: slideGeneration, actionName: OpenLoupeLocalization.string("Rename Channel")) { target in
+            target.renameChannel(id: id, newName: previousName)
         }
     }
 
@@ -1458,8 +1717,27 @@ public final class SlideDocumentController {
         return decoded
     }
 
-    private func applySavedCustomChannelNames(to settings: inout [ChannelDisplaySetting], slideKey: String) {
-        let store = loadCustomChannelNameStore()
+    // Freeze file identity at open time. An atomic replacement at this path may
+    // already refer to a different slide by the time a channel is renamed.
+    private nonisolated static func channelNameKey(for meta: SlideMetadata) -> String {
+        let url = meta.sourceURL.standardizedFileURL
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let inode = (attrs?[.systemFileNumber] as? NSNumber)?.stringValue ?? ""
+        let size = (attrs?[.size] as? NSNumber)?.stringValue ?? ""
+        let modified = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let names = meta.channels.map { "\($0.name.utf8.count):\($0.name)" }.joined()
+        return "v2:\(url.path):\(inode):\(size):\(modified):\(meta.baseWidth)x\(meta.baseHeight):\(names)"
+    }
+
+    private func applySavedCustomChannelNames(to settings: inout [ChannelDisplaySetting], slideKey: String, legacyPath: String) {
+        var store = loadCustomChannelNameStore()
+        // Bind existing path-only customizations to the first slide opened after upgrade.
+        if let legacy = store.removeValue(forKey: legacyPath) {
+            if store[slideKey] == nil { store[slideKey] = legacy }
+            if let encoded = try? JSONEncoder().encode(store) {
+                UserDefaults.standard.set(encoded, forKey: Self.customChannelNamesDefaultsKey)
+            }
+        }
         guard let saved = store[slideKey], !saved.isEmpty else { return }
         for i in settings.indices {
             if let custom = saved[String(settings[i].id)],
@@ -1549,6 +1827,7 @@ public final class SlideDocumentController {
                 guard !Task.isCancelled,
                       gen == self.slideGeneration,
                       requestID == self.activeAutoContrastRequestID else { return }
+                #if os(macOS)
                 self.capture.showToast(
                     title: OpenLoupeLocalization.string("Auto Contrast Failed"),
                     subtitle: error.localizedDescription,
@@ -1556,6 +1835,9 @@ public final class SlideDocumentController {
                     previewImage: nil,
                     isError: true
                 )
+                #else
+                self.presentError(titleKey: "Auto Contrast Failed", error: error)
+                #endif
             }
         }
     }
@@ -1573,15 +1855,24 @@ public final class SlideDocumentController {
 
     private func loadOverview(for reader: any SlideReader, generation: UInt64) {
         let settings = channelSettings
+        overviewLoadFailed = false
         overviewTask?.cancel()
         overviewTask = Task {
-            let overview = try? await Self.runCancellableDetached(priority: .utility) {
-                try await SlideCompositor.renderOverview(reader: reader, channelSettings: settings, maxDimension: 512)
-            }
-            guard !Task.isCancelled, generation == self.slideGeneration else { return }
-            self.overviewImage = overview
-            if overview != nil, self.metadata?.colorMode == .brightfieldRGB {
-                self.requestRender()
+            do {
+                let overview = try await Self.runCancellableDetached(priority: .utility) {
+                    try await SlideCompositor.renderOverview(reader: reader, channelSettings: settings, maxDimension: 512)
+                }
+                guard !Task.isCancelled, generation == self.slideGeneration else { return }
+                self.overviewImage = overview
+                self.overviewLoadFailed = (overview == nil)
+                if overview != nil, self.metadata?.colorMode == .brightfieldRGB {
+                    self.requestRender()
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, generation == self.slideGeneration else { return }
+                self.overviewLoadFailed = true
             }
         }
     }

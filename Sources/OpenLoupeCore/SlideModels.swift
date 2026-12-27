@@ -2,6 +2,39 @@ import CoreGraphics
 import Foundation
 import simd
 
+public struct SlideViewportState: Equatable, Sendable {
+    /// Center of viewport in Level-0 slide pixel coordinates.
+    public var centerX: Double = 0
+    public var centerY: Double = 0
+    /// Screen points per Level-0 pixel. Multiply by display scale for physical pixels.
+    public var scale: Double = 1.0
+
+    public init(centerX: Double = 0, centerY: Double = 0, scale: Double = 1.0) {
+        self.centerX = centerX
+        self.centerY = centerY
+        self.scale = scale
+    }
+
+    /// Keeps the same source pixel under a moving two-finger centroid or a stationary pointer.
+    public func zoomed(scale next: Double, from previous: CGPoint, to current: CGPoint, viewSize: CGSize) -> Self {
+        guard scale.isFinite, scale > 0, next.isFinite, next > 0,
+              viewSize.width > 0, viewSize.height > 0 else { return self }
+        let midX = viewSize.width * 0.5
+        let midY = viewSize.height * 0.5
+        let x = centerX + (previous.x - midX) / scale - (current.x - midX) / next
+        let y = centerY + (previous.y - midY) / scale - (current.y - midY) / next
+        guard x.isFinite, y.isFinite else { return self }
+        return Self(centerX: x, centerY: y, scale: next)
+    }
+
+    public func visibleLevel0Rect(viewSize: CGSize) -> CGRect {
+        let safeScale = max(scale, 1e-6)
+        let w = Double(viewSize.width) / safeScale
+        let h = Double(viewSize.height) / safeScale
+        return CGRect(x: centerX - w * 0.5, y: centerY - h * 0.5, width: w, height: h)
+    }
+}
+
 public enum SlideFormat: String, Sendable, CaseIterable {
     case mrxs = "3DHISTECH MRXS"
     case svs = "Aperio SVS"
@@ -16,6 +49,15 @@ public enum SlideFormat: String, Sendable, CaseIterable {
         case .ndpi: return "NDPI"
         case .omeTiff: return "OME-TIFF"
         case .tiff: return "TIFF"
+        }
+    }
+
+    public var localizedName: String {
+        switch self {
+        case .tiff:
+            return OpenLoupeLocalization.string("Pyramidal TIFF")
+        case .mrxs, .svs, .ndpi, .omeTiff:
+            return rawValue
         }
     }
 }
@@ -109,6 +151,8 @@ public struct PyramidLevel: Identifiable, Hashable, Sendable {
     public let width: Int
     public let height: Int
     public let downsample: Double
+    /// TIFF levels can round the two axes independently.
+    public let downsampleY: Double
     public let tileWidth: Int
     public let tileHeight: Int
     public let tilesX: Int
@@ -121,6 +165,7 @@ public struct PyramidLevel: Identifiable, Hashable, Sendable {
         width: Int,
         height: Int,
         downsample: Double,
+        downsampleY: Double? = nil,
         tileWidth: Int,
         tileHeight: Int,
         micronsPerPixelX: Double? = nil,
@@ -130,6 +175,7 @@ public struct PyramidLevel: Identifiable, Hashable, Sendable {
         self.width = max(1, width)
         self.height = max(1, height)
         self.downsample = max(1e-6, downsample)
+        self.downsampleY = max(1e-6, downsampleY ?? downsample)
         self.tileWidth = max(1, tileWidth)
         self.tileHeight = max(1, tileHeight)
         self.tilesX = (max(1, width) + max(1, tileWidth) - 1) / max(1, tileWidth)
@@ -332,9 +378,12 @@ public protocol SlideReader: AnyObject, Sendable {
     var metadata: SlideMetadata { get }
     func readTile(level: Int, col: Int, row: Int, planeGroup: Int) async throws -> DecodedTile?
     func readAssociatedImage(_ kind: AssociatedImageKind) async throws -> CGImage?
+    func purgeDecodedImages() async
 }
 
 public extension SlideReader {
+    func purgeDecodedImages() async {}
+
     /// Picks the best pyramid level whose downsample is <= requested downsample (or coarsest available).
     func bestLevel(forDownsample requestedDownsample: Double) -> PyramidLevel {
         guard let first = metadata.levels.first else {
@@ -668,35 +717,87 @@ public enum SlideGPUTileBudget {
         }
 
         // 2. Admit primary viewport cells atomically from viewport center outward with deterministic tie-breaking.
-        let centerCol = (Double(primaryColRange.lowerBound) + Double(primaryColRange.upperBound)) * 0.5
-        let centerRow = (Double(primaryRowRange.lowerBound) + Double(primaryRowRange.upperBound)) * 0.5
-        var primaryCells: [(row: Int, col: Int, distSq: Double)] = []
-        primaryCells.reserveCapacity((primaryRowRange.upperBound - primaryRowRange.lowerBound + 1) * (primaryColRange.upperBound - primaryColRange.lowerBound + 1))
-        for row in primaryRowRange {
-            for col in primaryColRange {
-                let dc = Double(col) - centerCol
-                let dr = Double(row) - centerRow
-                primaryCells.append((row: row, col: col, distSq: dc * dc + dr * dr))
-            }
-        }
-        primaryCells.sort { lhs, rhs in
-            if abs(lhs.distSq - rhs.distSq) > 1e-9 { return lhs.distSq < rhs.distSq }
-            if lhs.row != rhs.row { return lhs.row < rhs.row }
-            return lhs.col < rhs.col
-        }
-
+        // Bound candidate enumeration to O(admitted budget) around viewport center so zoomed-out
+        // single-level gigapixel grids never allocate or sort hundreds of thousands of unreachable tiles.
         let primaryCost = cellByteCost(at: primaryLevel)
-        for cell in primaryCells {
-            if primaryCost <= remaining {
-                remaining -= primaryCost
-                admittedBytes += primaryCost
-                admittedCells.insert(GPUTileCell(level: primaryLevel.index, col: cell.col, row: cell.row))
-                for group in sortedGroups {
-                    admittedKeys.insert(TileKey(level: primaryLevel.index, col: cell.col, row: cell.row, planeGroup: group))
-                }
-            } else {
+        let totalCols = primaryColRange.upperBound - primaryColRange.lowerBound + 1
+        let totalRows = primaryRowRange.upperBound - primaryRowRange.lowerBound + 1
+        let (totalCellsRaw, totalOverflow) = totalCols.multipliedReportingOverflow(by: totalRows)
+        let maxPrimaryCells = primaryCost > 0 ? (remaining / primaryCost) : 0
+
+        if totalCols > 0 && totalRows > 0 {
+            if maxPrimaryCells <= 0 {
                 constrained = true
-                break
+            } else {
+                let centerCol = (Double(primaryColRange.lowerBound) + Double(primaryColRange.upperBound)) * 0.5
+                let centerRow = (Double(primaryRowRange.lowerBound) + Double(primaryRowRange.upperBound)) * 0.5
+
+                let candColRange: ClosedRange<Int>
+                let candRowRange: ClosedRange<Int>
+                if !totalOverflow && maxPrimaryCells >= totalCellsRaw {
+                    candColRange = primaryColRange
+                    candRowRange = primaryRowRange
+                } else {
+                    constrained = true
+                    // Find minimal half-side `s` whose clamped inner rectangle contains >= maxPrimaryCells.
+                    // Because every cell inside that rectangle has distSq <= maxDistSq of its corners,
+                    // the top `maxPrimaryCells` cells (including any ties within 1e-9) MUST lie within
+                    // Chebyshev radius R = sqrt(maxDistSq + 1e-6) of (centerCol, centerRow).
+                    var lo = 0
+                    var hi = max(totalCols, totalRows)
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2
+                        let cL = max(primaryColRange.lowerBound, Int(floor(centerCol - Double(mid))))
+                        let cH = min(primaryColRange.upperBound, Int(ceil(centerCol + Double(mid))))
+                        let rL = max(primaryRowRange.lowerBound, Int(floor(centerRow - Double(mid))))
+                        let rH = min(primaryRowRange.upperBound, Int(ceil(centerRow + Double(mid))))
+                        let (cnt, ov) = (cH - cL + 1).multipliedReportingOverflow(by: rH - rL + 1)
+                        if ov || cnt >= maxPrimaryCells {
+                            hi = mid
+                        } else {
+                            lo = mid + 1
+                        }
+                    }
+                    let innerCLow = max(primaryColRange.lowerBound, Int(floor(centerCol - Double(lo))))
+                    let innerCHigh = min(primaryColRange.upperBound, Int(ceil(centerCol + Double(lo))))
+                    let innerRLow = max(primaryRowRange.lowerBound, Int(floor(centerRow - Double(lo))))
+                    let innerRHigh = min(primaryRowRange.upperBound, Int(ceil(centerRow + Double(lo))))
+                    let maxDC = max(abs(Double(innerCLow) - centerCol), abs(Double(innerCHigh) - centerCol))
+                    let maxDR = max(abs(Double(innerRLow) - centerRow), abs(Double(innerRHigh) - centerRow))
+                    let searchRadius = sqrt(maxDC * maxDC + maxDR * maxDR + 1e-6)
+                    candColRange = max(primaryColRange.lowerBound, Int(floor(centerCol - searchRadius)))...min(primaryColRange.upperBound, Int(ceil(centerCol + searchRadius)))
+                    candRowRange = max(primaryRowRange.lowerBound, Int(floor(centerRow - searchRadius)))...min(primaryRowRange.upperBound, Int(ceil(centerRow + searchRadius)))
+                }
+
+                let candCount = (candRowRange.upperBound - candRowRange.lowerBound + 1) * (candColRange.upperBound - candColRange.lowerBound + 1)
+                var primaryCells: [(row: Int, col: Int, distSq: Double)] = []
+                primaryCells.reserveCapacity(candCount)
+                for row in candRowRange {
+                    for col in candColRange {
+                        let dc = Double(col) - centerCol
+                        let dr = Double(row) - centerRow
+                        primaryCells.append((row: row, col: col, distSq: dc * dc + dr * dr))
+                    }
+                }
+                primaryCells.sort { lhs, rhs in
+                    if abs(lhs.distSq - rhs.distSq) > 1e-9 { return lhs.distSq < rhs.distSq }
+                    if lhs.row != rhs.row { return lhs.row < rhs.row }
+                    return lhs.col < rhs.col
+                }
+
+                for cell in primaryCells {
+                    if primaryCost <= remaining {
+                        remaining -= primaryCost
+                        admittedBytes += primaryCost
+                        admittedCells.insert(GPUTileCell(level: primaryLevel.index, col: cell.col, row: cell.row))
+                        for group in sortedGroups {
+                            admittedKeys.insert(TileKey(level: primaryLevel.index, col: cell.col, row: cell.row, planeGroup: group))
+                        }
+                    } else {
+                        constrained = true
+                        break
+                    }
+                }
             }
         }
 

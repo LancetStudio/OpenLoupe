@@ -94,19 +94,158 @@ public enum ImageCodec {
         return out
     }
 
-    /// Decodes a JPEG, PNG, BMP, or JPEG 2000 tile blob into raw RGBA8 bytes using
-    /// device-RGB color space (no ColorSync cross-channel bleed) and `noneSkipLast` alpha.
+    /// Decodes a JPEG, PNG, BMP, or JPEG 2000 tile blob into raw RGBA8 bytes.
+    /// Defaults to `DeviceRGB` (no ColorSync cross-channel bleed); brightfield callers with
+    /// embedded ICC profiles may supply `targetColorSpace` (e.g. sRGB) for single-pass conversion.
     public static func decodeToRGBA8(
         _ data: Data,
-        convertRawJ2KYCbCr: Bool = false
+        convertRawJ2KYCbCr: Bool = false,
+        targetColorSpace: CGColorSpace? = nil
     ) throws -> (width: Int, height: Int, rgba: Data) {
         let decodeInput = (data.count >= 4 && data[data.startIndex] == 0xFF && data[data.startIndex + 1] == 0x4F)
             ? wrapRawJ2KInJP2(data, isYCbCr: convertRawJ2KYCbCr)
             : data
         guard let cgImage = decodeCGImage(decodeInput) else {
-            throw SlideError.decodingFailure("ImageIO could not decode compressed tile (\(data.count) bytes)")
+            throw SlideError.decodingFailure(
+                OpenLoupeLocalization.format("Unable to decode compressed tile (%lld bytes).", Int64(data.count))
+            )
         }
-        return try extractRGBA8(from: cgImage)
+        return try extractRGBA8(from: cgImage, targetColorSpace: targetColorSpace)
+    }
+
+    /// Detects whether a JPEG, JP2, or PNG container embeds its own ICC color profile so callers
+    /// avoid double-converting when the enclosing TIFF IFD also carries Tag `34675`.
+    public static func hasEmbeddedICCProfile(_ data: Data) -> Bool {
+        let s = data.startIndex
+        let end = data.endIndex
+        guard end - s >= 12 else { return false }
+
+        // JPEG: scan segments before SOS for APP2 (0xFFE2) "ICC_PROFILE\0"
+        if data[s] == 0xFF && data[s + 1] == 0xD8 {
+            var i = s + 2
+            while i + 4 <= end {
+                guard data[i] == 0xFF else { break }
+                while i + 1 < end && data[i + 1] == 0xFF { i += 1 }
+                guard i + 1 < end else { break }
+                let mk = data[i + 1]
+                if mk == 0xD9 || mk == 0xDA { break }
+                if mk == 0x01 || (mk >= 0xD0 && mk <= 0xD8) {
+                    i += 2
+                    continue
+                }
+                guard i + 4 <= end else { break }
+                let segLen = (Int(data[i + 2]) << 8) | Int(data[i + 3])
+                guard segLen >= 2, i + 2 + segLen <= end else { break }
+                if mk == 0xE2 && segLen >= 16 {
+                    // "ICC_PROFILE\0"
+                    let sig: [UInt8] = [0x49, 0x43, 0x43, 0x5F, 0x50, 0x52, 0x4F, 0x46, 0x49, 0x4C, 0x45, 0x00]
+                    var matched = true
+                    for k in 0..<sig.count where data[i + 4 + k] != sig[k] {
+                        matched = false
+                        break
+                    }
+                    if matched { return true }
+                }
+                i += 2 + segLen
+            }
+            return false
+        }
+
+        // JP2 container signature: 00 00 00 0C 'jP  '
+        if data[s] == 0x00 && data[s + 1] == 0x00 && data[s + 2] == 0x00 && data[s + 3] == 0x0C &&
+            data[s + 4] == 0x6A && data[s + 5] == 0x50 && data[s + 6] == 0x20 && data[s + 7] == 0x20 {
+            func scanBoxes(from startPos: Int, to limit: Int, depth: Int) -> Bool {
+                guard depth < 3 else { return false }
+                var p = startPos
+                while p + 8 <= limit {
+                    let len = (Int(data[p]) << 24) | (Int(data[p + 1]) << 16) | (Int(data[p + 2]) << 8) | Int(data[p + 3])
+                    let boxEnd = (len == 0) ? limit : p + len
+                    guard len == 0 || (len >= 8 && boxEnd <= limit) else { break }
+                    let b0 = data[p + 4], b1 = data[p + 5], b2 = data[p + 6], b3 = data[p + 7]
+                    // 'colr': METH == 2 (Restricted ICC) or 3 (Any ICC)
+                    if b0 == 0x63 && b1 == 0x6F && b2 == 0x6C && b3 == 0x72 && p + 9 <= boxEnd {
+                        let meth = data[p + 8]
+                        if meth == 2 || meth == 3 { return true }
+                    }
+                    // 'jp2h' superbox
+                    if b0 == 0x6A && b1 == 0x70 && b2 == 0x32 && b3 == 0x68 {
+                        if scanBoxes(from: p + 8, to: boxEnd, depth: depth + 1) { return true }
+                    }
+                    if boxEnd <= p { break }
+                    p = boxEnd
+                }
+                return false
+            }
+            return scanBoxes(from: s, to: end, depth: 0)
+        }
+
+        // PNG signature: scan chunks before IDAT for 'iCCP'
+        if data[s] == 0x89 && data[s + 1] == 0x50 && data[s + 2] == 0x4E && data[s + 3] == 0x47 {
+            var p = s + 8
+            while p + 12 <= end {
+                let len = (Int(data[p]) << 24) | (Int(data[p + 1]) << 16) | (Int(data[p + 2]) << 8) | Int(data[p + 3])
+                guard len >= 0, p + 12 + len <= end else { break }
+                let t0 = data[p + 4], t1 = data[p + 5], t2 = data[p + 6], t3 = data[p + 7]
+                if t0 == 0x69 && t1 == 0x43 && t2 == 0x43 && t3 == 0x50 { return true } // iCCP
+                if t0 == 0x49 && t1 == 0x44 && t2 == 0x41 && t3 == 0x54 { break } // IDAT
+                p += 12 + len
+            }
+        }
+        return false
+    }
+
+    /// Converts an RGBA8 pixel buffer from `sourceColorSpace` to `destinationColorSpace` via ColorSync.
+    /// Preserves opaque alpha (`255`). Returns the original buffer if conversion cannot be initialized.
+    public static func convertRGBA8ColorSpace(
+        _ rgba: Data,
+        width: Int,
+        height: Int,
+        from sourceColorSpace: CGColorSpace,
+        to destinationColorSpace: CGColorSpace
+    ) -> Data {
+        guard width > 0, height > 0, rgba.count >= width * height * 4 else { return rgba }
+        let bitmapInfo = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.noneSkipLast.rawValue)
+        guard let provider = CGDataProvider(data: rgba as CFData),
+              let srcImage = CGImage(
+                  width: width,
+                  height: height,
+                  bitsPerComponent: 8,
+                  bitsPerPixel: 32,
+                  bytesPerRow: width * 4,
+                  space: sourceColorSpace,
+                  bitmapInfo: bitmapInfo,
+                  provider: provider,
+                  decode: nil,
+                  shouldInterpolate: false,
+                  intent: .defaultIntent
+              ) else {
+            return rgba
+        }
+        var converted = Data(count: width * height * 4)
+        let ok = converted.withUnsafeMutableBytes { ptr -> Bool in
+            guard let base = ptr.baseAddress else { return false }
+            guard let ctx = CGContext(
+                data: base,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: destinationColorSpace,
+                bitmapInfo: bitmapInfo.rawValue
+            ) else { return false }
+            ctx.interpolationQuality = .none
+            ctx.draw(srcImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard ok else { return rgba }
+        converted.withUnsafeMutableBytes { ptr in
+            guard let p = ptr.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            let count = width * height
+            for i in 0..<count {
+                p[i * 4 + 3] = 255
+            }
+        }
+        return converted
     }
 
     /// Decodes a JPEG, PNG, BMP, or JPEG 2000 tile blob into 3 independent 8-bit planar channels (R, G, B)
@@ -151,13 +290,15 @@ public enum ImageCodec {
             ? wrapRawJ2KInJP2(normalized, isYCbCr: false)
             : normalized
         guard let cgImage = decodeCGImage(decodeInput) else {
-            throw SlideError.decodingFailure("ImageIO could not decode fluorescence tile (\(data.count) bytes)")
+            throw SlideError.decodingFailure(
+                OpenLoupeLocalization.format("Unable to decode fluorescence tile (%lld bytes).", Int64(data.count))
+            )
         }
 
         let w = cgImage.width
         let h = cgImage.height
         guard w > 0, h > 0 else {
-            throw SlideError.decodingFailure("Zero-sized decoded fluorescence tile")
+            throw SlideError.decodingFailure(OpenLoupeLocalization.string("Decoded image tile is empty."))
         }
 
         if cgImage.bitsPerComponent > 8 {
@@ -180,7 +321,7 @@ public enum ImageCodec {
                 return true
             }
             guard ok else {
-                throw SlideError.decodingFailure("Failed to extract 16-bit RGB planes from fluorescence tile")
+                throw SlideError.decodingFailure(OpenLoupeLocalization.string("Unable to decode 16-bit fluorescence channel data."))
             }
 
             let count = w * h
@@ -319,7 +460,9 @@ public enum ImageCodec {
     /// Decodes a compressed grayscale (or single-channel) image into 8-bit or 16-bit intensity bytes.
     public static func decodeToGrayscale(_ data: Data) throws -> DecodedTile {
         guard let cgImage = decodeCGImage(data) else {
-            throw SlideError.decodingFailure("ImageIO could not decode grayscale tile (\(data.count) bytes)")
+            throw SlideError.decodingFailure(
+                OpenLoupeLocalization.format("Unable to decode grayscale tile (%lld bytes).", Int64(data.count))
+            )
         }
         let w = cgImage.width
         let h = cgImage.height
@@ -345,7 +488,7 @@ public enum ImageCodec {
                 return true
             }
             guard ok else {
-                throw SlideError.decodingFailure("Failed to render 16-bit grayscale tile")
+                throw SlideError.decodingFailure(OpenLoupeLocalization.string("Unable to render decoded tile pixels."))
             }
             return .gray16(width: w, height: h, data: out)
         } else {
@@ -367,7 +510,7 @@ public enum ImageCodec {
                 return true
             }
             guard ok else {
-                throw SlideError.decodingFailure("Failed to render 8-bit grayscale tile")
+                throw SlideError.decodingFailure(OpenLoupeLocalization.string("Unable to render decoded tile pixels."))
             }
             return .gray8(width: w, height: h, data: out)
         }
@@ -385,13 +528,16 @@ public enum ImageCodec {
         return CGImageSourceCreateImageAtIndex(source, 0, options as CFDictionary)
     }
 
-    public static func extractRGBA8(from cgImage: CGImage) throws -> (width: Int, height: Int, rgba: Data) {
+    public static func extractRGBA8(
+        from cgImage: CGImage,
+        targetColorSpace: CGColorSpace? = nil
+    ) throws -> (width: Int, height: Int, rgba: Data) {
         let w = cgImage.width
         let h = cgImage.height
         guard w > 0, h > 0 else {
-            throw SlideError.decodingFailure("Zero-sized decoded image")
+            throw SlideError.decodingFailure(OpenLoupeLocalization.string("Decoded image tile is empty."))
         }
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let colorSpace = targetColorSpace ?? CGColorSpaceCreateDeviceRGB()
         var rgba = Data(count: w * h * 4)
         let ok = rgba.withUnsafeMutableBytes { ptr -> Bool in
             guard let base = ptr.baseAddress else { return false }
@@ -410,7 +556,7 @@ public enum ImageCodec {
             return true
         }
         guard ok else {
-            throw SlideError.decodingFailure("Failed to extract RGBA8 pixels from CGImage")
+            throw SlideError.decodingFailure(OpenLoupeLocalization.string("Unable to render decoded tile pixels."))
         }
         // Set alpha channel to 255 explicitly since noneSkipLast leaves alpha undefined.
         rgba.withUnsafeMutableBytes { ptr in
@@ -517,7 +663,9 @@ public enum ImageCodec {
         var stream = z_stream()
         let initStatus = inflateInit2_(&stream, windowBits, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size))
         guard initStatus == Z_OK else {
-            throw SlideError.decodingFailure("zlib inflateInit2 failed with status \(initStatus)")
+            throw SlideError.decodingFailure(
+                OpenLoupeLocalization.format("Unable to decompress Deflate stream (code %lld).", Int64(initStatus))
+            )
         }
         defer { inflateEnd(&stream) }
 
@@ -554,7 +702,9 @@ public enum ImageCodec {
         }
 
         guard status == Z_STREAM_END || (status == Z_OK && !output.isEmpty) else {
-            throw SlideError.decodingFailure("zlib inflate failed with status \(status)")
+            throw SlideError.decodingFailure(
+                OpenLoupeLocalization.format("Unable to decompress Deflate stream (code %lld).", Int64(status))
+            )
         }
         return output
     }
@@ -637,7 +787,7 @@ public enum ImageCodec {
 
                 if prevCode == -1 {
                     guard code < 256 else {
-                        throw SlideError.decodingFailure("Corrupt TIFF LZW stream: initial code \(code) >= 256")
+                        throw SlideError.decodingFailure(OpenLoupeLocalization.string("Corrupt TIFF LZW compressed stream."))
                     }
                     output.append(UInt8(code))
                     prevCode = code
@@ -653,7 +803,7 @@ public enum ImageCodec {
                     emitCode(prevCode)
                     output.append(curFirstByte)
                 } else {
-                    throw SlideError.decodingFailure("Corrupt TIFF LZW code \(code) > nextCode \(nextCode)")
+                    throw SlideError.decodingFailure(OpenLoupeLocalization.string("Corrupt TIFF LZW compressed stream."))
                 }
 
                 if nextCode < 4096 {

@@ -73,8 +73,16 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         private var entries: [RawRecordKey: Entry] = [:]
         private var inFlight: [RawRecordKey: Task<DecodedTile, Error>] = [:]
 
-        init(maxBytes: Int = 128 * 1024 * 1024) {
+        init(maxBytes: Int) {
             self.maxBytes = maxBytes
+        }
+
+        private var generation: UInt64 = 0
+
+        func purge() {
+            generation &+= 1
+            entries.removeAll()
+            currentBytes = 0
         }
 
         func decodeOnce(
@@ -94,10 +102,12 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             let task = Task.detached(priority: .userInitiated) {
                 try loader()
             }
+            let initialGeneration = generation
             inFlight[key] = task
             do {
                 let decoded = try await task.value
                 inFlight.removeValue(forKey: key)
+                guard initialGeneration == generation else { return decoded }
                 let cost = max(1, decoded.estimatedByteCost)
                 if cost <= maxBytes / 2 {
                     if let old = entries.removeValue(forKey: key) {
@@ -158,7 +168,9 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
 
         func read(fileNumber: Int, offset: UInt64, length: Int) throws -> Data {
             guard fileNumber >= 0, fileNumber < urls.count else {
-                throw SlideError.ioFailure("Invalid MRXS data file index \(fileNumber)")
+                throw SlideError.ioFailure(
+                    OpenLoupeLocalization.format("Invalid MRXS data file index (%lld).", Int64(fileNumber))
+                )
             }
 
             let raf: RandomAccessFile
@@ -175,7 +187,9 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                 let resolvedTargetPath = targetURL.resolvingSymlinksInPath().standardizedFileURL.path
                 let dirPrefix = allowedDirectoryPath.hasSuffix("/") ? allowedDirectoryPath : (allowedDirectoryPath + "/")
                 guard resolvedTargetPath.hasPrefix(dirPrefix) else {
-                    throw SlideError.ioFailure("MRXS data file '\(targetURL.lastPathComponent)' escapes companion directory")
+                    throw SlideError.ioFailure(
+                        OpenLoupeLocalization.format("MRXS data file '%@' is outside the companion folder.", targetURL.lastPathComponent)
+                    )
                 }
                 let opened = try RandomAccessFile(url: targetURL)
                 lock.lock()
@@ -318,6 +332,9 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                     )
                 }
             } else {
+                guard fm.isReadableFile(atPath: expectedParent.path) else {
+                    throw SlideError.companionDirectoryAccessRequired(expectedDirectoryURL: expectedParent)
+                }
                 resolvedDataDir = expectedParent
             }
             displayTitle = expectedParent.lastPathComponent
@@ -360,12 +377,14 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                     } else if !fm.isReadableFile(atPath: expectedDir.path) {
                         throw SlideError.companionDirectoryAccessRequired(expectedDirectoryURL: expectedDir)
                     } else {
-                        throw SlideError.corruptMetadata("Slidedat.ini not found inside '\(expectedDir.lastPathComponent)'")
+                        throw SlideError.corruptMetadata(
+                            OpenLoupeLocalization.format("Slidedat.ini was not found inside '%@'.", expectedDir.lastPathComponent)
+                        )
                     }
                 } else {
                     // Under macOS App Sandbox, `fileExists` returns false for sibling folders without permission.
                     let probeParent = expectedDir.deletingLastPathComponent()
-                    if !fm.isReadableFile(atPath: probeParent.path) {
+                    if !fm.isReadableFile(atPath: probeParent.path) || Self.readAccessDenied(expectedDir) {
                         throw SlideError.companionDirectoryAccessRequired(expectedDirectoryURL: expectedDir)
                     }
                     throw SlideError.companionDirectoryMissing(expectedDirectoryURL: expectedDir)
@@ -374,7 +393,9 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             displayTitle = expectedDir.lastPathComponent
             sourceURL = url
         } else {
-            throw SlideError.unsupportedFormat("Not an MRXS slide or directory: \(url.lastPathComponent)")
+            throw SlideError.unsupportedFormat(
+                OpenLoupeLocalization.format("'%@' is not a valid MRXS slide or folder.", url.lastPathComponent)
+            )
         }
 
         self.accessGroup = SecurityScopedAccessGroup(tokens: heldTokens)
@@ -385,7 +406,9 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
 
         // Locate Slidedat.ini
         guard let iniURL = dirMap["slidedat.ini"] ?? Self.findFileCaseInsensitive(named: "Slidedat.ini", in: resolvedDataDir) else {
-            throw SlideError.corruptMetadata("Slidedat.ini not found inside '\(resolvedDataDir.lastPathComponent)'")
+            throw SlideError.corruptMetadata(
+                OpenLoupeLocalization.format("Slidedat.ini was not found inside '%@'.", resolvedDataDir.lastPathComponent)
+            )
         }
 
         let ini = try Self.parseSlidedatINI(at: iniURL)
@@ -393,7 +416,16 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
 
         // Locate Index.dat
         guard let indexURL = dirMap[ini.indexFileName.lowercased()] ?? Self.findFileCaseInsensitive(named: ini.indexFileName, in: resolvedDataDir) else {
-            throw SlideError.corruptIndex("\(ini.indexFileName) not found inside '\(resolvedDataDir.lastPathComponent)'")
+            if companionDirectoryURL == nil, Self.readAccessDenied(resolvedDataDir.appendingPathComponent(ini.indexFileName)) {
+                throw SlideError.companionDirectoryAccessRequired(expectedDirectoryURL: resolvedDataDir)
+            }
+            throw SlideError.corruptIndex(
+                OpenLoupeLocalization.format("Index file '%@' was not found inside '%@'.", ini.indexFileName, resolvedDataDir.lastPathComponent)
+            )
+        }
+
+        if companionDirectoryURL == nil, !fm.isReadableFile(atPath: indexURL.path) {
+            throw SlideError.companionDirectoryAccessRequired(expectedDirectoryURL: resolvedDataDir)
         }
 
         // Validate Data*.dat file paths without eagerly opening all file descriptors
@@ -401,7 +433,9 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         resolvedDataURLs.reserveCapacity(ini.dataFileNames.count)
         for name in ini.dataFileNames {
             guard let fileURL = dirMap[name.lowercased()] ?? Self.findFileCaseInsensitive(named: name, in: resolvedDataDir) else {
-                throw SlideError.ioFailure("Missing MRXS data file '\(name)' in '\(resolvedDataDir.lastPathComponent)'")
+                throw SlideError.ioFailure(
+                    OpenLoupeLocalization.format("Missing MRXS data file '%@' in '%@'.", name, resolvedDataDir.lastPathComponent)
+                )
             }
             resolvedDataURLs.append(fileURL)
         }
@@ -503,7 +537,7 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         // Build PyramidLevels (normalize downsample relative to Level 0's concat step so sub-sampled
         // quick-save MRXS files whose Level 0 has IMAGE_CONCAT_FACTOR > 0 still report L0 downsample == 1.0)
         guard let baseZoom = ini.zoomLevels.first else {
-            throw SlideError.corruptMetadata("Slidedat.ini contains no zoom levels")
+            throw SlideError.corruptMetadata(OpenLoupeLocalization.string("Slidedat.ini contains no valid zoom levels."))
         }
         let baseStep = max(1, steps[0])
         let groupCount = max(1, distinctFilterLevels.count)
@@ -565,7 +599,7 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                 camRows = ceilCamRows
                 guard let dx = Int32(exactly: (Double(baseZoom.tileWidth * div) - ini.overlapX * Double(baseStep)).rounded()),
                       let dy = Int32(exactly: (Double(baseZoom.tileHeight * div) - ini.overlapY * Double(baseStep)).rounded()) else {
-                    throw SlideError.corruptMetadata("Invalid OVERLAP_X/Y")
+                    throw SlideError.corruptMetadata(OpenLoupeLocalization.string("Invalid MRXS overlap or geometry configuration."))
                 }
                 advanceX = Int64(dx)
                 advanceY = Int64(dy)
@@ -736,7 +770,11 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             self.usesStitchedVirtualGrid = true
             self.stitchedBuckets = builtBuckets
             self.stitchedLevelPositionsPerImage = builtPosPerImage
+            #if os(iOS)
+            self.rawImageCache = RawImageDecodeCache(maxBytes: 32 * 1024 * 1024)
+            #else
             self.rawImageCache = RawImageDecodeCache(maxBytes: 128 * 1024 * 1024)
+            #endif
         } else {
             let baseWidth = max(1, Int(ceil((Double(ini.tileCountX) / Double(baseStep)) * Double(baseZoom.tileWidth))))
             let baseHeight = max(1, Int(ceil((Double(ini.tileCountY) / Double(baseStep)) * Double(baseZoom.tileHeight))))
@@ -784,6 +822,10 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
     }
 
     // MARK: - SlideReader
+
+    public func purgeDecodedImages() async {
+        await rawImageCache?.purge()
+    }
 
     public func readTile(level: Int, col: Int, row: Int, planeGroup: Int) async throws -> DecodedTile? {
         guard level >= 0, level < metadata.levels.count, col >= 0, row >= 0 else {
@@ -1039,7 +1081,7 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         } else if let latin1 = String(data: rawData, encoding: .isoLatin1) {
             text = latin1
         } else {
-            throw SlideError.corruptMetadata("Cannot decode Slidedat.ini text encoding")
+            throw SlideError.corruptMetadata(OpenLoupeLocalization.string("Cannot decode Slidedat.ini text encoding."))
         }
 
         // Case-insensitive INI dictionary: [UPPER_SECTION: [UPPER_KEY: VALUE]]
@@ -1063,23 +1105,23 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         }
 
         guard let general = sections["GENERAL"] else {
-            throw SlideError.corruptMetadata("Missing [GENERAL] section in Slidedat.ini")
+            throw SlideError.corruptMetadata(OpenLoupeLocalization.format("Required section '%@' is missing from Slidedat.ini.", "[GENERAL]"))
         }
         guard let hier = sections["HIERARCHICAL"] else {
-            throw SlideError.corruptMetadata("Missing [HIERARCHICAL] section in Slidedat.ini")
+            throw SlideError.corruptMetadata(OpenLoupeLocalization.format("Required section '%@' is missing from Slidedat.ini.", "[HIERARCHICAL]"))
         }
         guard let datafile = sections["DATAFILE"] else {
-            throw SlideError.corruptMetadata("Missing [DATAFILE] section in Slidedat.ini")
+            throw SlideError.corruptMetadata(OpenLoupeLocalization.format("Required section '%@' is missing from Slidedat.ini.", "[DATAFILE]"))
         }
 
         guard let slideID = general["SLIDE_ID"], !slideID.isEmpty else {
-            throw SlideError.corruptMetadata("Missing GENERAL.SLIDE_ID")
+            throw SlideError.corruptMetadata(OpenLoupeLocalization.format("Invalid MRXS metadata entry '%@' in Slidedat.ini.", "GENERAL.SLIDE_ID"))
         }
         // Index.dat stores the flattened image index as a signed 32-bit integer.
         guard let tileCountX = Int(general["IMAGENUMBER_X"] ?? ""), tileCountX > 0,
               let tileCountY = Int(general["IMAGENUMBER_Y"] ?? ""), tileCountY > 0,
               tileCountX <= (Int(Int32.max) + 1) / tileCountY else {
-            throw SlideError.corruptMetadata("Missing or invalid GENERAL.IMAGENUMBER_X/Y")
+            throw SlideError.corruptMetadata(OpenLoupeLocalization.format("Invalid MRXS metadata entry '%@' in Slidedat.ini.", "GENERAL.IMAGENUMBER_X/Y"))
         }
 
         let slideVersion = general["SLIDE_VERSION"] ?? general["CURRENT_SLIDE_VERSION"] ?? ""
@@ -1096,13 +1138,13 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         )
         let indexFileName = (hier["INDEXFILE"] ?? "Index.dat").trimmingCharacters(in: .whitespacesAndNewlines)
         guard Self.isSafeSingleFilename(indexFileName) else {
-            throw SlideError.corruptMetadata("Invalid HIERARCHICAL.INDEXFILE '\(indexFileName)'")
+            throw SlideError.corruptMetadata(OpenLoupeLocalization.format("Invalid MRXS metadata entry '%@' in Slidedat.ini.", "HIERARCHICAL.INDEXFILE"))
         }
 
         // Parse HIER_* layers dynamically
         let hierCount = Int(hier["HIER_COUNT"] ?? "") ?? 0
         guard hierCount >= 0, hierCount <= 64 else {
-            throw SlideError.corruptMetadata("Invalid HIER_COUNT \(hierCount)")
+            throw SlideError.corruptMetadata(OpenLoupeLocalization.format("Invalid MRXS metadata entry '%@' in Slidedat.ini.", "HIER_COUNT"))
         }
         var hierLayers: [MRXSHierLayer] = []
         hierLayers.reserveCapacity(hierCount)
@@ -1113,7 +1155,7 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             let name = hier["HIER_\(i)_NAME"] ?? ""
             let count = Int(hier["HIER_\(i)_COUNT"] ?? "") ?? 0
             guard count >= 0, count <= 4096 else {
-                throw SlideError.corruptMetadata("Invalid HIER_\(i)_COUNT \(count)")
+                throw SlideError.corruptMetadata(OpenLoupeLocalization.format("Invalid MRXS metadata entry '%@' in Slidedat.ini.", "HIER_\(i)_COUNT"))
             }
             var vals: [String] = []
             vals.reserveCapacity(count)
@@ -1132,7 +1174,7 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         // Parse NONHIER_* layers
         let nonHierCount = Int(hier["NONHIER_COUNT"] ?? "") ?? 0
         guard nonHierCount >= 0, nonHierCount <= 256 else {
-            throw SlideError.corruptMetadata("Invalid NONHIER_COUNT \(nonHierCount)")
+            throw SlideError.corruptMetadata(OpenLoupeLocalization.format("Invalid MRXS metadata entry '%@' in Slidedat.ini.", "NONHIER_COUNT"))
         }
         var nonHierLayers: [MRXSNonHierLayer] = []
         nonHierLayers.reserveCapacity(nonHierCount)
@@ -1140,7 +1182,7 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             let name = hier["NONHIER_\(i)_NAME"] ?? ""
             let count = Int(hier["NONHIER_\(i)_COUNT"] ?? "") ?? 0
             guard count >= 0, count <= 4096 else {
-                throw SlideError.corruptMetadata("Invalid NONHIER_\(i)_COUNT \(count)")
+                throw SlideError.corruptMetadata(OpenLoupeLocalization.format("Invalid MRXS metadata entry '%@' in Slidedat.ini.", "NONHIER_\(i)_COUNT"))
             }
             var vals: [String] = []
             vals.reserveCapacity(count)
@@ -1153,17 +1195,17 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         // Parse DATAFILE list strictly preserving original file indices (missing FILE_i rejects the slide rather than shifting indices)
         let fileCount = Int(datafile["FILE_COUNT"] ?? "") ?? 0
         guard fileCount > 0, fileCount <= 65_536 else {
-            throw SlideError.corruptMetadata("Invalid DATAFILE.FILE_COUNT \(fileCount)")
+            throw SlideError.corruptMetadata(OpenLoupeLocalization.format("Invalid MRXS metadata entry '%@' in Slidedat.ini.", "DATAFILE.FILE_COUNT"))
         }
         var dataFileNames: [String] = []
         dataFileNames.reserveCapacity(fileCount)
         for i in 0..<fileCount {
             guard let rawFn = datafile["FILE_\(i)"]?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !rawFn.isEmpty else {
-                throw SlideError.corruptMetadata("Missing DATAFILE entry FILE_\(i)")
+                throw SlideError.corruptMetadata(OpenLoupeLocalization.format("Invalid MRXS metadata entry '%@' in Slidedat.ini.", "DATAFILE.FILE_\(i)"))
             }
             guard Self.isSafeSingleFilename(rawFn) else {
-                throw SlideError.corruptMetadata("Invalid DATAFILE entry FILE_\(i) '\(rawFn)'")
+                throw SlideError.corruptMetadata(OpenLoupeLocalization.format("Invalid MRXS metadata entry '%@' in Slidedat.ini.", "DATAFILE.FILE_\(i)"))
             }
             dataFileNames.append(rawFn)
         }
@@ -1182,7 +1224,7 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             let ovY = Double(sec["OVERLAP_Y"] ?? "") ?? 0
             guard (1...32_768).contains(w), (1...32_768).contains(h),
                   (0...28).contains(concat), ovX.isFinite, ovY.isFinite else {
-                throw SlideError.corruptMetadata("Invalid MRXS geometry in [\(secName)]")
+                throw SlideError.corruptMetadata(OpenLoupeLocalization.string("Invalid MRXS overlap or geometry configuration."))
             }
             let mppX = Double(sec["MICROMETER_PER_PIXEL_X"] ?? "").flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
             let mppY = Double(sec["MICROMETER_PER_PIXEL_Y"] ?? "").flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
@@ -1338,23 +1380,23 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         let idBytes = Array(ini.slideID.utf8)
         let headerAfterID = versionLen + idBytes.count
         guard data.count >= headerAfterID + 8 else {
-            throw SlideError.corruptIndex("Index.dat too small (\(data.count) bytes)")
+            throw SlideError.corruptIndex(OpenLoupeLocalization.string("Index.dat is incomplete or corrupt."))
         }
 
         let versionStr = String(bytes: data[0..<versionLen], encoding: .ascii) ?? ""
         guard versionStr == "01.02" else {
-            throw SlideError.corruptIndex("Unsupported Index.dat version '\(versionStr)' (expected '01.02')")
+            throw SlideError.corruptIndex(OpenLoupeLocalization.format("Unsupported Index.dat version '%@'.", versionStr))
         }
 
         let foundID = String(bytes: data[versionLen..<headerAfterID], encoding: .ascii) ?? ""
         guard foundID.caseInsensitiveCompare(ini.slideID) == .orderedSame else {
-            throw SlideError.corruptIndex("Index.dat SLIDE_ID mismatch ('\(foundID)' != '\(ini.slideID)')")
+            throw SlideError.corruptIndex(OpenLoupeLocalization.string("Index.dat slide ID does not match Slidedat.ini."))
         }
 
         let hierRoot = Int(try slice.readUInt32(at: headerAfterID))
         let nonHierRoot = Int(try slice.readUInt32(at: headerAfterID + 4))
         guard hierRoot > 0, hierRoot < data.count else {
-            throw SlideError.corruptIndex("Invalid hier_root pointer \(hierRoot)")
+            throw SlideError.corruptIndex(OpenLoupeLocalization.string("Index.dat is incomplete or corrupt."))
         }
 
         let zoomCount = ini.zoomLevels.count
@@ -2028,6 +2070,15 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             }
         }
         return nil
+    }
+
+    private static func readAccessDenied(_ url: URL) -> Bool {
+        do {
+            _ = try FileManager.default.attributesOfItem(atPath: url.path)
+            return false
+        } catch {
+            return (error as? CocoaError)?.code == .fileReadNoPermission
+        }
     }
 
     private static func buildCaseInsensitiveLookupMap(in directory: URL) -> [String: URL] {

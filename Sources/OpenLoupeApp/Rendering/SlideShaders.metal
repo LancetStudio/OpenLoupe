@@ -118,3 +118,14 @@ fragment float4 fluorescenceTileFragment(
     float val = (abs(u.invGamma - 1.0) < 0.001) ? norm : pow(norm, u.invGamma);
     return float4(val * u.colorRGB.xyz, 1.0);
 }
+
+struct SolidColorUniforms {
+    float4 color;
+};
+
+fragment float4 solidColorFragment(
+    VertexOut in [[stage_in]],
+    constant SolidColorUniforms &u [[buffer(0)]]
+) {
+    return u.color;
+}
