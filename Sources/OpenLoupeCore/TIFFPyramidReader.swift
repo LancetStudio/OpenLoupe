@@ -30,6 +30,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
     private struct StripKey: Hashable, Sendable {
         let ifdOffset: UInt64
         let stripIndex: Int
+        let applyICC: Bool
     }
 
     /// Single-flight coalesced LRU cache for decoded TIFF strips so adjacent virtual tiles
@@ -821,6 +822,13 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         self.ifdRGBColorSpaces = parsedColorSpaces
         self.baseRGBColorSpace = parsedColorSpaces[baseIFD.offset]
 
+        let pyramidIFDs = levelMaps.flatMap { $0.values }
+        let hasPyramidICC = !isFluo && pyramidIFDs.contains { ifd in
+            if parsedColorSpaces[ifd.offset] != nil { return true }
+            if let tables = ifd.jpegTables, ImageCodec.hasEmbeddedICCProfile(tables) { return true }
+            return Self.probeCompressedContainerICC(in: ifd, file: file)
+        }
+
         let compressionDesc = Self.compressionName(baseIFD.compression)
         props["Compression"] = compressionDesc
         props["Bit Depth"] = "\(baseIFD.bitsPerSample)-bit"
@@ -837,6 +845,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             micronsPerPixelY: mppY ?? mppX,
             backgroundColor: isFluo ? SIMD3<Float>(0, 0, 0) : SIMD3<Float>(1, 1, 1),
             availableAssociatedImages: AssociatedImageKind.allCases.filter { assocMap[$0] != nil },
+            hasEmbeddedICCProfile: hasPyramidICC,
             properties: props
         )
     }
@@ -848,6 +857,16 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
     }
 
     public func readTile(level: Int, col: Int, row: Int, planeGroup: Int) async throws -> DecodedTile? {
+        try await readTile(level: level, col: col, row: row, planeGroup: planeGroup, applyEmbeddedICCProfile: true)
+    }
+
+    public func readTile(
+        level: Int,
+        col: Int,
+        row: Int,
+        planeGroup: Int,
+        applyEmbeddedICCProfile: Bool
+    ) async throws -> DecodedTile? {
         guard level >= 0, level < levelIFDs.count,
               let ifd = levelIFDs[level][planeGroup] else {
             return nil
@@ -857,9 +876,9 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         guard col >= 0, row >= 0, col < grid.tilesX, row < grid.tilesY else { return nil }
         let tile: DecodedTile?
         if ifd.orientation == 1 && grid.tileWidth == ifd.virtualTileWidth && grid.tileHeight == ifd.virtualTileHeight {
-            tile = try await readNativeTile(ifd, col: col, row: row)
+            tile = try await readNativeTile(ifd, col: col, row: row, applyICC: applyEmbeddedICCProfile)
         } else {
-            tile = try await readDisplayTile(ifd, col: col, row: row, width: grid.tileWidth, height: grid.tileHeight)
+            tile = try await readDisplayTile(ifd, col: col, row: row, width: grid.tileWidth, height: grid.tileHeight, applyICC: applyEmbeddedICCProfile)
         }
         // A monochrome scanner level still participates in the brightfield pipeline.
         guard !isFluorescence, ifd.isGray, let tile, let gray = tile.channelPlane(componentIndex: 0) else { return tile }
@@ -881,7 +900,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
 
     /// Each plane may have its own storage grid. Map the requested display rectangle
     /// back to native coordinates before decoding, excluding padding at image edges.
-    private func readDisplayTile(_ ifd: TIFFIFD, col: Int, row: Int, width: Int, height: Int) async throws -> DecodedTile? {
+    private func readDisplayTile(_ ifd: TIFFIFD, col: Int, row: Int, width: Int, height: Int, applyICC: Bool) async throws -> DecodedTile? {
         let flipX = [2, 3, 6, 7].contains(ifd.orientation)
         let flipY = [3, 4, 7, 8].contains(ifd.orientation)
         let x = col * width, y = row * height
@@ -898,7 +917,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         for r in (sy / th)...((ey - 1) / th) {
             for c in (sx / tw)...((ex - 1) / tw) {
                 try Task.checkCancellation()
-                guard let tile = try await readNativeTile(ifd, col: c, row: r) else { continue }
+                guard let tile = try await readNativeTile(ifd, col: c, row: r, applyICC: applyICC) else { continue }
                 let sources: [Data], bytes: Int, isPlanar: Bool
                 switch tile {
                 case .rgba8(_, _, let data): (sources, bytes, isPlanar) = ([data], 4, false)
@@ -957,7 +976,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                                : .gray8(width: width, height: height, data: first)
     }
 
-    private func readNativeTile(_ ifd: TIFFIFD, col: Int, row: Int) async throws -> DecodedTile? {
+    private func readNativeTile(_ ifd: TIFFIFD, col: Int, row: Int, applyICC: Bool) async throws -> DecodedTile? {
         if ifd.isTiled {
             let tilesX = (ifd.width + ifd.tileWidth - 1) / ifd.tileWidth
             let tilesY = (ifd.height + ifd.tileHeight - 1) / ifd.tileHeight
@@ -988,7 +1007,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                     planes.append(try decodeSinglePlaneBlock(raw: raw, ifd: ifd, blockWidth: ifd.tileWidth, blockHeight: ifd.tileHeight))
                 }
                 guard hasAnyData else { return nil }
-                return combinePlanarSamplePlanes(planes, width: ifd.tileWidth, height: ifd.tileHeight, ifd: ifd)
+                return combinePlanarSamplePlanes(planes, width: ifd.tileWidth, height: ifd.tileHeight, ifd: ifd, applyICC: applyICC)
             }
 
             guard baseIndex < ifd.tileOffsets.count, baseIndex < ifd.tileByteCounts.count else {
@@ -1002,10 +1021,10 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 return nil
             }
             let raw = try file.read(offset: offset, length: byteCount)
-            return try decodeBlock(raw: raw, ifd: ifd, blockWidth: ifd.tileWidth, blockHeight: ifd.tileHeight)
+            return try decodeBlock(raw: raw, ifd: ifd, blockWidth: ifd.tileWidth, blockHeight: ifd.tileHeight, applyICC: applyICC)
         } else {
             // Stripped IFD: synthesize virtual tile `(col, row)` using coalesced strip cache or NDPI restart slicing
-            return try await readStrippedVirtualTile(ifd: ifd, col: col, row: row)
+            return try await readStrippedVirtualTile(ifd: ifd, col: col, row: row, applyICC: applyICC)
         }
     }
 
@@ -1035,8 +1054,8 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         return inheritBase ? baseRGBColorSpace : nil
     }
 
-    private func applyBrightfieldICCIfNeeded(_ rgba: inout Data, width: Int, height: Int, ifd: TIFFIFD) {
-        guard let icc = brightfieldICCColorSpace(for: ifd) else { return }
+    private func applyBrightfieldICCIfNeeded(_ rgba: inout Data, width: Int, height: Int, ifd: TIFFIFD, applyICC: Bool) {
+        guard applyICC, let icc = brightfieldICCColorSpace(for: ifd) else { return }
         rgba = ImageCodec.convertRGBA8ColorSpace(
             rgba,
             width: width,
@@ -1046,7 +1065,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         )
     }
 
-    private func decodeBlock(raw: Data, ifd: TIFFIFD, blockWidth: Int, blockHeight: Int) throws -> DecodedTile {
+    private func decodeBlock(raw: Data, ifd: TIFFIFD, blockWidth: Int, blockHeight: Int, applyICC: Bool) throws -> DecodedTile {
         let comp = ifd.compression
         let spp = max(1, ifd.samplesPerPixel)
         let bps = ifd.bitsPerSample
@@ -1069,10 +1088,11 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 var (w, h, rgba) = try ImageCodec.decodeToRGBA8(
                     merged,
                     convertRawJ2KYCbCr: false,
-                    targetColorSpace: hasContainerICC ? SlideCompositor.outputColorSpace : nil
+                    targetColorSpace: (applyICC && hasContainerICC) ? SlideCompositor.outputColorSpace : nil,
+                    ignoreEmbeddedColorSpace: !applyICC && hasContainerICC
                 )
                 if !hasContainerICC {
-                    applyBrightfieldICCIfNeeded(&rgba, width: w, height: h, ifd: ifd)
+                    applyBrightfieldICCIfNeeded(&rgba, width: w, height: h, ifd: ifd, applyICC: applyICC)
                 }
                 return .rgba8(width: w, height: h, data: rgba)
             }
@@ -1091,10 +1111,11 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 var (w, h, rgba) = try ImageCodec.decodeToRGBA8(
                     wrapped,
                     convertRawJ2KYCbCr: false,
-                    targetColorSpace: hasContainerICC ? SlideCompositor.outputColorSpace : nil
+                    targetColorSpace: (applyICC && hasContainerICC) ? SlideCompositor.outputColorSpace : nil,
+                    ignoreEmbeddedColorSpace: !applyICC && hasContainerICC
                 )
                 if !hasContainerICC {
-                    applyBrightfieldICCIfNeeded(&rgba, width: w, height: h, ifd: ifd)
+                    applyBrightfieldICCIfNeeded(&rgba, width: w, height: h, ifd: ifd, applyICC: applyICC)
                 }
                 return .rgba8(width: w, height: h, data: rgba)
             }
@@ -1160,7 +1181,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 }
             }
             convertPhotometric(&rgba, ifd: ifd)
-            applyBrightfieldICCIfNeeded(&rgba, width: blockWidth, height: blockHeight, ifd: ifd)
+            applyBrightfieldICCIfNeeded(&rgba, width: blockWidth, height: blockHeight, ifd: ifd, applyICC: applyICC)
             return .rgba8(width: blockWidth, height: blockHeight, data: rgba)
         }
         guard decoded.count >= fullBytes else {
@@ -1183,7 +1204,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             )
         }
 
-        return packRawPixels(decoded, width: blockWidth, height: blockHeight, ifd: ifd)
+        return packRawPixels(decoded, width: blockWidth, height: blockHeight, ifd: ifd, applyICC: applyICC)
     }
 
     /// Decodes a single sample plane (used for `PlanarConfiguration == 2` tiled or stripped TIFFs)
@@ -1309,7 +1330,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         return out
     }
 
-    private func combinePlanarSamplePlanes(_ planes: [Data], width: Int, height: Int, ifd: TIFFIFD) -> DecodedTile {
+    private func combinePlanarSamplePlanes(_ planes: [Data], width: Int, height: Int, ifd: TIFFIFD, applyICC: Bool) -> DecodedTile {
         let is16 = ifd.bitsPerSample > 8
         if isFluorescence {
             return is16
@@ -1351,7 +1372,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             }
         }
         convertPhotometric(&rgba, ifd: ifd)
-        applyBrightfieldICCIfNeeded(&rgba, width: width, height: height, ifd: ifd)
+        applyBrightfieldICCIfNeeded(&rgba, width: width, height: height, ifd: ifd, applyICC: applyICC)
         return .rgba8(width: width, height: height, data: rgba)
     }
 
@@ -1370,7 +1391,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         }
     }
 
-    private func packRawPixels(_ raw: Data, width: Int, height: Int, ifd: TIFFIFD) -> DecodedTile {
+    private func packRawPixels(_ raw: Data, width: Int, height: Int, ifd: TIFFIFD, applyICC: Bool) -> DecodedTile {
         let spp = max(1, ifd.samplesPerPixel)
         let bps = ifd.bitsPerSample
         let pixelCount = width * height
@@ -1388,7 +1409,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                     }
                 }
             }
-            applyBrightfieldICCIfNeeded(&rgba, width: width, height: height, ifd: ifd)
+            applyBrightfieldICCIfNeeded(&rgba, width: width, height: height, ifd: ifd, applyICC: applyICC)
             return .rgba8(width: width, height: height, data: rgba)
         }
 
@@ -1508,11 +1529,11 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             }
         }
         convertPhotometric(&rgba, ifd: ifd)
-        applyBrightfieldICCIfNeeded(&rgba, width: width, height: height, ifd: ifd)
+        applyBrightfieldICCIfNeeded(&rgba, width: width, height: height, ifd: ifd, applyICC: applyICC)
         return .rgba8(width: width, height: height, data: rgba)
     }
 
-    private func readStrippedVirtualTile(ifd: TIFFIFD, col: Int, row: Int) async throws -> DecodedTile? {
+    private func readStrippedVirtualTile(ifd: TIFFIFD, col: Int, row: Int, applyICC: Bool) async throws -> DecodedTile? {
         let tw = ifd.virtualTileWidth
         let th = ifd.virtualTileHeight
         let x0 = col * tw
@@ -1578,7 +1599,8 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                     regionX: x0,
                     regionY: localY0,
                     regionW: copyW,
-                    regionH: localY1 - localY0
+                    regionH: localY1 - localY0,
+                    applyICC: applyICC
                 ) {
                     stripSlices.append((stripY: stripY + localY0, stripH: localY1 - localY0, originX: x0, originY: stripY + localY0, tile: sliced))
                     continue
@@ -1596,7 +1618,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 )
             }
 
-            let key = StripKey(ifdOffset: ifd.offset, stripIndex: stripIdx)
+            let key = StripKey(ifdOffset: ifd.offset, stripIndex: stripIdx, applyICC: applyICC)
             let decoded = try await stripCache.decodeOnce(key: key) { [self] in
                 if ifd.planarConfiguration == 2 && spp > 1 {
                     var planes: [Data] = []
@@ -1617,7 +1639,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                         let raw = try self.file.read(offset: ifd.stripOffsets[idx], length: len)
                         planes.append(try self.decodeSinglePlaneBlock(raw: raw, ifd: ifd, blockWidth: ifd.width, blockHeight: stripH))
                     }
-                    return self.combinePlanarSamplePlanes(planes, width: ifd.width, height: stripH, ifd: ifd)
+                    return self.combinePlanarSamplePlanes(planes, width: ifd.width, height: stripH, ifd: ifd, applyICC: applyICC)
                 } else {
                     guard stripIdx < ifd.stripOffsets.count, stripIdx < ifd.stripByteCounts.count else {
                         throw SlideError.ioFailure(
@@ -1626,7 +1648,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                     }
                     let len = try Self.checkedByteCount(ifd.stripByteCounts[stripIdx])
                     let raw = try self.file.read(offset: ifd.stripOffsets[stripIdx], length: len)
-                    return try self.decodeBlock(raw: raw, ifd: ifd, blockWidth: ifd.width, blockHeight: stripH)
+                    return try self.decodeBlock(raw: raw, ifd: ifd, blockWidth: ifd.width, blockHeight: stripH, applyICC: applyICC)
                 }
             }
             stripSlices.append((stripY: stripY, stripH: stripH, originX: 0, originY: stripY, tile: decoded))
@@ -1784,9 +1806,10 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         regionX: Int,
         regionY: Int,
         regionW: Int,
-        regionH: Int
+        regionH: Int,
+        applyICC: Bool
     ) async throws -> DecodedTile? {
-        let key = StripKey(ifdOffset: ifd.offset, stripIndex: stripIdx)
+        let key = StripKey(ifdOffset: ifd.offset, stripIndex: stripIdx, applyICC: true)
         guard let index = try await jpegRestartCache.getOrBuild(key: key, builder: { [self] in
             try self.buildJPEGRestartIndex(
                 ifd: ifd,
@@ -1822,6 +1845,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 regionY: regionY,
                 regionW: regionW,
                 regionH: regionH,
+                applyICC: applyICC,
                 blockOriginAndInterval: {
                     var jobs: [(bx: Int, by: Int, bw: Int, bh: Int, idx: Int)] = []
                     for r in rMin...rMax {
@@ -1860,6 +1884,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 regionY: regionY,
                 regionW: regionW,
                 regionH: regionH,
+                applyICC: applyICC,
                 blockOriginAndInterval: jobs
             )
         }
@@ -1874,6 +1899,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         regionY: Int,
         regionW: Int,
         regionH: Int,
+        applyICC: Bool,
         blockOriginAndInterval jobs: [(bx: Int, by: Int, bw: Int, bh: Int, idx: Int)]
     ) throws -> DecodedTile {
         let spp = max(1, ifd.samplesPerPixel)
@@ -1977,7 +2003,8 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 let (dw, dh, rgba) = try ImageCodec.decodeToRGBA8(
                     mini,
                     convertRawJ2KYCbCr: false,
-                    targetColorSpace: hasContainerICC ? SlideCompositor.outputColorSpace : nil
+                    targetColorSpace: (applyICC && hasContainerICC) ? SlideCompositor.outputColorSpace : nil,
+                    ignoreEmbeddedColorSpace: !applyICC && hasContainerICC
                 )
                 let xStart = max(regionX, job.bx)
                 let xEnd = min(regionX + regionW, job.bx + min(job.bw, dw))
@@ -2000,7 +2027,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 }
             }
             if !hasContainerICC {
-                applyBrightfieldICCIfNeeded(&outRGBA, width: regionW, height: regionH, ifd: ifd)
+                applyBrightfieldICCIfNeeded(&outRGBA, width: regionW, height: regionH, ifd: ifd, applyICC: applyICC)
             }
             return .rgba8(width: regionW, height: regionH, data: outRGBA)
         }
@@ -2217,9 +2244,9 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         for r in 0..<rows {
             for c in 0..<cols {
                 let tile = if ifd.orientation == 1 {
-                    try await readNativeTile(ifd, col: c, row: r)
+                    try await readNativeTile(ifd, col: c, row: r, applyICC: true)
                 } else {
-                    try await readDisplayTile(ifd, col: c, row: r, width: tw, height: th)
+                    try await readDisplayTile(ifd, col: c, row: r, width: tw, height: th, applyICC: true)
                 }
                 guard let tile else { continue }
                 let dw = tile.width
@@ -2340,6 +2367,46 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
     private static let maxDecodedBlockBytes = 256 * 1024 * 1024
     private static let maxSubIFDDepth = 16
     private static let maxTotalIFDs = 8192
+    private static let maxContainerICCProbeBytes = 65_536
+
+    /// Bounded header probe for brightfield JPEG/JP2 pyramid IFDs that omit TIFF Tag `34675`
+    /// and `JPEGTables` ICC yet embed an APP2 ICC profile or JP2 `colr` ICC box inside tile/strip payloads.
+    private static func probeCompressedContainerICC(in ifd: TIFFIFD, file: RandomAccessFile) -> Bool {
+        guard ifd.samplesPerPixel > 1 else { return false }
+        let isJPEG = (ifd.compression == 6 || ifd.compression == 7)
+        let isJP2 = (ifd.compression == 33003 || ifd.compression == 33005 || ifd.compression == 34712)
+        guard isJPEG || isJP2 else { return false }
+
+        let offsets = ifd.isTiled ? ifd.tileOffsets : ifd.stripOffsets
+        let counts = ifd.isTiled ? ifd.tileByteCounts : ifd.stripByteCounts
+        let limit = min(offsets.count, counts.count)
+        guard limit > 0 else { return false }
+
+        // Scan up to the first 64 blocks to skip leading empty/sparse border tiles without scanning whole gigapixel slides.
+        let maxBlocksToCheck = min(limit, 64)
+        for idx in 0..<maxBlocksToCheck {
+            let byteCount = counts[idx]
+            guard byteCount > 0 else { continue }
+            let offset = offsets[idx]
+            guard offset < file.fileSize else { return false }
+            let probeLen = Int(min(byteCount, UInt64(maxContainerICCProbeBytes), file.fileSize - offset))
+            guard probeLen >= 12, let prefix = try? file.read(offset: offset, length: probeLen) else {
+                return false
+            }
+            if isJPEG {
+                let merged = ImageCodec.mergeTIFFJPEGTables(
+                    tables: ifd.jpegTables,
+                    tileData: prefix,
+                    photometric: ifd.photometric,
+                    samplesPerPixel: ifd.samplesPerPixel
+                )
+                return ImageCodec.hasEmbeddedICCProfile(merged)
+            } else {
+                return ImageCodec.hasEmbeddedICCProfile(prefix)
+            }
+        }
+        return false
+    }
 
     private static func checkedByteCount(_ raw: UInt64, maxBytes: Int = maxDecodedBlockBytes) throws -> Int {
         guard let value = Int(exactly: raw), value >= 0, value <= maxBytes else {

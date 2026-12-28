@@ -21,6 +21,7 @@ struct SlideMetalCanvasView: UIViewRepresentable {
     func updateUIView(_ view: SlideMetalMTKView, context: Context) {
         view.syncWithController(
             slideGeneration: controller.slideGeneration,
+            brightfieldTileGeneration: controller.brightfieldTileGeneration,
             tileDecodeRetryTick: controller.tileDecodeRetryTick
         )
     }
@@ -42,6 +43,7 @@ struct SlideMetalCanvasView: NSViewRepresentable {
     func updateNSView(_ nsView: SlideMetalMTKView, context: Context) {
         nsView.syncWithController(
             slideGeneration: controller.slideGeneration,
+            brightfieldTileGeneration: controller.brightfieldTileGeneration,
             tileDecodeRetryTick: controller.tileDecodeRetryTick,
             canvasFocusRequestTick: controller.canvasFocusRequestTick
         )
@@ -72,6 +74,10 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
     private struct BrightfieldUniforms {
         var uvBounds: SIMD4<Float>
         var texelScale: Float
+        var brightness: Float
+        var contrast: Float
+        var invGamma: Float
+        var saturation: Float
         var _pad0: Float = 0
         var _pad1: Float = 0
         var _pad2: Float = 0
@@ -168,6 +174,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
     private var activeBackgroundLoadCount: Int = 0
     private var hadThrottledTiles = false
     private var lastSyncedSlideGeneration: UInt64 = 0
+    private var lastSyncedBrightfieldTileGeneration: UInt64 = 0
     private var lastSyncedRetryTick: UInt64 = 0
 
     #if os(macOS)
@@ -187,6 +194,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
 
     init(frame frameRect: CGRect, device: MTLDevice?, controller: SlideDocumentController) {
         self.controller = controller
+        self.lastSyncedBrightfieldTileGeneration = controller.brightfieldTileGeneration
         #if os(iOS)
         self.lastSyncedSlideGeneration = controller.slideGeneration
         // Leave room for the drawable, decoded tiles, export and other foreground apps.
@@ -299,6 +307,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
 
     func syncWithController(
         slideGeneration: UInt64,
+        brightfieldTileGeneration: UInt64,
         tileDecodeRetryTick: UInt64,
         canvasFocusRequestTick: UInt64 = 0
     ) {
@@ -307,6 +316,12 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         }
         if slideGeneration != lastSyncedSlideGeneration {
             lastSyncedSlideGeneration = slideGeneration
+            lastSyncedBrightfieldTileGeneration = brightfieldTileGeneration
+            lastSyncedRetryTick = tileDecodeRetryTick
+            clearGPUCache()
+            invalidateCanvas()
+        } else if brightfieldTileGeneration != lastSyncedBrightfieldTileGeneration {
+            lastSyncedBrightfieldTileGeneration = brightfieldTileGeneration
             lastSyncedRetryTick = tileDecodeRetryTick
             clearGPUCache()
             invalidateCanvas()
@@ -1074,6 +1089,17 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
               let descriptor = currentRenderPassDescriptor,
               let drawable = currentDrawable else { return }
 
+        if controller.slideGeneration != lastSyncedSlideGeneration {
+            lastSyncedSlideGeneration = controller.slideGeneration
+            lastSyncedBrightfieldTileGeneration = controller.brightfieldTileGeneration
+            lastSyncedRetryTick = controller.tileDecodeRetryTick
+            clearGPUCache()
+        } else if controller.brightfieldTileGeneration != lastSyncedBrightfieldTileGeneration {
+            lastSyncedBrightfieldTileGeneration = controller.brightfieldTileGeneration
+            lastSyncedRetryTick = controller.tileDecodeRetryTick
+            clearGPUCache()
+        }
+
         descriptor.colorAttachments[0].clearColor = workspaceSurroundClearColor(for: controller.metadata?.colorMode)
         descriptor.colorAttachments[0].loadAction = .clear
         descriptor.colorAttachments[0].storeAction = .store
@@ -1260,7 +1286,10 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
             let borderColor: SIMD4<Float> = (meta.colorMode == .fluorescenceMultiChannel || isDarkAppearance)
                 ? SIMD4<Float>(1.0, 1.0, 1.0, 0.16)
                 : SIMD4<Float>(0.0, 0.0, 0.0, 0.12)
-            let slideBG = SIMD4<Float>(meta.backgroundColor.x, meta.backgroundColor.y, meta.backgroundColor.z, 1.0)
+            let resolvedBG: SIMD3<Float> = (meta.colorMode == .brightfieldRGB)
+                ? controller.brightfieldSettings.clamped().apply(to: meta.backgroundColor)
+                : meta.backgroundColor
+            let slideBG = SIMD4<Float>(resolvedBG.x, resolvedBG.y, resolvedBG.z, 1.0)
             let unitUV = SIMD4<Float>(0, 0, 1, 1)
 
             encoder.setRenderPipelineState(solidPipeline)
@@ -1279,6 +1308,8 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
 
         if meta.colorMode == .brightfieldRGB {
             guard let pipeline = brightfieldPipeline else { return }
+            let bf = controller.brightfieldSettings.clamped()
+            let bfInvGamma = 1.0 / max(bf.gamma, 0.05)
             encoder.setRenderPipelineState(pipeline)
             encoder.setFragmentSamplerState(sampler, index: 0)
 
@@ -1330,7 +1361,14 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                     )
                     var vu = TileVertexUniforms(tileRect: screenRect, uvRect: uvRect, viewportSize: viewportSizeVec)
                     let uvBounds = SIMD4<Float>(uvRect.x, uvRect.y, uvRect.x + uvRect.z, uvRect.y + uvRect.w)
-                    var bu = BrightfieldUniforms(uvBounds: uvBounds, texelScale: texelScale)
+                    var bu = BrightfieldUniforms(
+                        uvBounds: uvBounds,
+                        texelScale: texelScale,
+                        brightness: bf.brightness,
+                        contrast: bf.contrast,
+                        invGamma: bfInvGamma,
+                        saturation: bf.saturation
+                    )
                     encoder.setVertexBytes(&vu, length: MemoryLayout<TileVertexUniforms>.stride, index: 0)
                     encoder.setFragmentBytes(&bu, length: MemoryLayout<BrightfieldUniforms>.stride, index: 0)
                     encoder.setFragmentTexture(drawTex, index: 0)
@@ -1558,7 +1596,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
     }
 
     private func ensureBrightfieldOverviewTexture() -> MTLTexture? {
-        guard let overview = controller.overviewImage, let device else { return nil }
+        guard let overview = controller.rawBrightfieldOverviewImage, let device else { return nil }
         let sourceID = ObjectIdentifier(overview)
         if overviewFallbackSourceID == sourceID, let existing = overviewFallbackTexture {
             return existing
@@ -1838,7 +1876,8 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         cache: TileCache,
         key: TileKey,
         validW: Int,
-        validH: Int
+        validH: Int,
+        applyEmbeddedICCProfile: Bool
     ) async -> TileLoadOutcome {
         if Task.isCancelled { return .cancelled }
         if let cached = await cache.tile(for: key) {
@@ -1852,7 +1891,8 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                 level: key.level,
                 col: key.col,
                 row: key.row,
-                planeGroup: key.planeGroup
+                planeGroup: key.planeGroup,
+                applyEmbeddedICCProfile: applyEmbeddedICCProfile
             )
             if Task.isCancelled { return .cancelled }
             if let loaded {
@@ -1879,6 +1919,8 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         inFlightKeys.insert(key)
         activeBackgroundLoadCount += 1
         let cache = controller.tileCache
+        let applyICC = controller.brightfieldSettings.applyEmbeddedICCProfile
+        let bfTileGen = controller.brightfieldTileGeneration
         let taskID = UUID()
 
         let task = Task { [weak self] in
@@ -1887,7 +1929,8 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                 cache: cache,
                 key: key,
                 validW: validW,
-                validH: validH
+                validH: validH,
+                applyEmbeddedICCProfile: applyICC
             )
 
             await MainActor.run { [weak self] in
@@ -1898,7 +1941,9 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                     self.inFlightKeys.remove(key)
                 }
                 let shouldWakeThrottled = self.hadThrottledTiles && self.activeBackgroundLoadCount < self.maxConcurrentTileLoads
-                guard !Task.isCancelled, generation == self.controller.slideGeneration else {
+                guard !Task.isCancelled,
+                      generation == self.controller.slideGeneration,
+                      bfTileGen == self.controller.brightfieldTileGeneration else {
                     // Even if an old-generation or cancelled tile exits, wake any throttled loads on the active slide.
                     if shouldWakeThrottled {
                         self.hadThrottledTiles = false
@@ -2093,7 +2138,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
     #include <metal_stdlib>
     using namespace metal;
     struct TileVertexUniforms { float4 tileRect; float4 uvRect; float2 viewportSize; };
-    struct BrightfieldUniforms { float4 uvBounds; float texelScale; float _pad0; float _pad1; float _pad2; };
+    struct BrightfieldUniforms { float4 uvBounds; float texelScale; float brightness; float contrast; float invGamma; float saturation; float _pad0; float _pad1; float _pad2; };
     struct FluorescenceUniforms { float4 uvBounds; float4 colorRGB; float minLevel; float invRange; float invGamma; float texelScale; int componentIndex; int _pad0; int _pad1; int _pad2; };
     struct VertexOut { float4 position [[position]]; float2 uv; };
     vertex VertexOut slideQuadVertex(uint vertexID [[vertex_id]], constant TileVertexUniforms &u [[buffer(0)]]) {
@@ -2120,7 +2165,18 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         return tileTex.sample(tileSampler, clamp(uv, minUV, maxUV), bias(-0.25));
     }
     fragment float4 brightfieldTileFragment(VertexOut in [[stage_in]], texture2d<float> tileTex [[texture(0)]], sampler tileSampler [[sampler(0)]], constant BrightfieldUniforms &u [[buffer(0)]]) {
-        return float4(sampleSharpTile(tileTex, tileSampler, in.uv, u.uvBounds, u.texelScale).rgb, 1.0);
+        float3 rgb = sampleSharpTile(tileTex, tileSampler, in.uv, u.uvBounds, u.texelScale).rgb;
+        if (abs(u.brightness) >= 1e-4 || abs(u.contrast - 1.0) >= 1e-4) {
+            rgb = clamp((rgb - 0.5) * u.contrast + 0.5 + u.brightness, 0.0, 1.0);
+        }
+        if (abs(u.invGamma - 1.0) >= 0.001) {
+            rgb = pow(max(rgb, float3(0.0)), float3(u.invGamma));
+        }
+        if (abs(u.saturation - 1.0) >= 0.001) {
+            float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+            rgb = clamp(mix(float3(luma), rgb, u.saturation), 0.0, 1.0);
+        }
+        return float4(rgb, 1.0);
     }
     fragment float4 fluorescenceTileFragment(VertexOut in [[stage_in]], texture2d<float> tileTex [[texture(0)]], sampler tileSampler [[sampler(0)]], constant FluorescenceUniforms &u [[buffer(0)]]) {
         float4 s = sampleSharpTile(tileTex, tileSampler, in.uv, u.uvBounds, u.texelScale);

@@ -420,6 +420,7 @@ struct ExportSnapshotSheet: View {
 
         // Freeze immutable export settings before NSSavePanel runs.
         let frozenSettings = controller.channelSettings
+        let frozenBrightfield = controller.brightfieldSettings
         let frozenAsTIFF = (exportFormat == .tiff)
         let frozenDrawBar = includeScaleBar && canUseMicrons
         let sourceURL = meta.sourceURL
@@ -459,6 +460,7 @@ struct ExportSnapshotSheet: View {
                         rectL0: rectL0,
                         finalSize: finalSize,
                         settings: frozenSettings,
+                        brightfield: frozenBrightfield,
                         drawBar: frozenDrawBar
                     )
                     guard !Task.isCancelled,
@@ -544,6 +546,7 @@ struct ExportSnapshotSheet: View {
         rectL0: CGRect,
         finalSize: CGSize,
         settings: [ChannelDisplaySetting],
+        brightfield: BrightfieldDisplaySetting,
         drawBar: Bool
     ) async throws -> CGImage {
         let detached = Task.detached(priority: .userInitiated) { () async throws -> CGImage in
@@ -553,6 +556,7 @@ struct ExportSnapshotSheet: View {
                 rectInLevel0: rectL0,
                 outputSize: finalSize,
                 channelSettings: settings,
+                brightfieldSettings: brightfield,
                 includeScaleBar: drawBar
             ) else {
                 throw SlideError.decodingFailure(OpenLoupeLocalization.string("Could not render export region."))

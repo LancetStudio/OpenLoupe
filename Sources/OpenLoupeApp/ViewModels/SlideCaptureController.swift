@@ -1561,6 +1561,7 @@ public final class SlideCaptureController {
 
         // Freeze immutable capture parameters before any modal folder/save panel runs.
         let frozenSettings = doc.channelSettings
+        let frozenBrightfield = doc.brightfieldSettings
         let frozenAsTIFF = format.isTIFF
         let frozenExt = format.fileExtension
         let frozenDrawBar = includeScaleBar && canUseMicrons
@@ -1576,6 +1577,7 @@ public final class SlideCaptureController {
                 meta: meta,
                 spec: spec,
                 settings: frozenSettings,
+                brightfield: frozenBrightfield,
                 asTIFF: frozenAsTIFF,
                 fileExtension: frozenExt,
                 drawBar: frozenDrawBar,
@@ -1634,6 +1636,7 @@ public final class SlideCaptureController {
                     reader: reader,
                     spec: spec,
                     settings: frozenSettings,
+                    brightfield: frozenBrightfield,
                     drawBar: frozenDrawBar,
                     asTIFF: frozenAsTIFF
                 )
@@ -1759,6 +1762,7 @@ public final class SlideCaptureController {
             meta: meta,
             spec: spec,
             settings: doc.channelSettings,
+            brightfield: doc.brightfieldSettings,
             asTIFF: format.isTIFF,
             fileExtension: format.fileExtension,
             drawBar: includeScaleBar && canUseMicrons,
@@ -1774,6 +1778,7 @@ public final class SlideCaptureController {
         meta: SlideMetadata,
         spec: CaptureTargetSpec,
         settings: [ChannelDisplaySetting],
+        brightfield: BrightfieldDisplaySetting,
         asTIFF: Bool,
         fileExtension: String,
         drawBar: Bool,
@@ -1827,6 +1832,7 @@ public final class SlideCaptureController {
                         reader: reader,
                         spec: spec,
                         settings: settings,
+                        brightfield: brightfield,
                         drawBar: drawBar,
                         asTIFF: asTIFF
                     )
@@ -1934,6 +1940,7 @@ public final class SlideCaptureController {
         }
 
         let settings = doc.channelSettings
+        let brightfield = doc.brightfieldSettings
         let drawBar = includeScaleBar && canUseMicrons
         let gen = doc.slideGeneration
         let openID = doc.activeOpenRequestID
@@ -1951,13 +1958,14 @@ public final class SlideCaptureController {
             do {
                 #if os(iOS)
                 let payload = try await Self.runOffMainRenderAndEncode(
-                    reader: reader, spec: spec, settings: settings, drawBar: drawBar, asTIFF: false
+                    reader: reader, spec: spec, settings: settings, brightfield: brightfield, drawBar: drawBar, asTIFF: false
                 )
                 #else
                 let payload = try await Self.runOffMainClipboardRender(
                     reader: reader,
                     spec: spec,
                     settings: settings,
+                    brightfield: brightfield,
                     drawBar: drawBar
                 )
 
@@ -2098,6 +2106,7 @@ public final class SlideCaptureController {
         reader: any SlideReader,
         spec: CaptureTargetSpec,
         settings: [ChannelDisplaySetting],
+        brightfield: BrightfieldDisplaySetting,
         drawBar: Bool,
         asTIFF: Bool
     ) async throws -> (data: Data, thumb: CGImage?) {
@@ -2108,6 +2117,7 @@ public final class SlideCaptureController {
                 rectInLevel0: spec.level0Rect,
                 outputSize: CGSize(width: spec.outputWidth, height: spec.outputHeight),
                 channelSettings: settings,
+                brightfieldSettings: brightfield,
                 includeScaleBar: drawBar
             ) else {
                 throw SlideError.decodingFailure(OpenLoupeLocalization.string("Could not render capture region."))
@@ -2129,6 +2139,7 @@ public final class SlideCaptureController {
         reader: any SlideReader,
         spec: CaptureTargetSpec,
         settings: [ChannelDisplaySetting],
+        brightfield: BrightfieldDisplaySetting,
         drawBar: Bool
     ) async throws -> (png: Data, tiff: Data, thumb: CGImage?) {
         try Task.checkCancellation()
@@ -2137,6 +2148,7 @@ public final class SlideCaptureController {
             rectInLevel0: spec.level0Rect,
             outputSize: CGSize(width: spec.outputWidth, height: spec.outputHeight),
             channelSettings: settings,
+            brightfieldSettings: brightfield,
             includeScaleBar: drawBar
         ) else {
             throw SlideError.decodingFailure(OpenLoupeLocalization.string("Could not render capture region."))

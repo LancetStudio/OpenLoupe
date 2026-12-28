@@ -93,6 +93,7 @@ public enum SlideCompositor {
     public static func renderOverview(
         reader: any SlideReader,
         channelSettings: [ChannelDisplaySetting],
+        brightfieldSettings: BrightfieldDisplaySetting = .default,
         maxDimension: Int = 640
     ) async throws -> CGImage? {
         let meta = reader.metadata
@@ -113,8 +114,44 @@ public enum SlideCompositor {
             rectInLevel0: CGRect(x: 0, y: 0, width: meta.baseWidth, height: meta.baseHeight),
             outputSize: CGSize(width: outW, height: outH),
             channelSettings: channelSettings,
+            brightfieldSettings: brightfieldSettings,
             includeScaleBar: false,
             forceLevel: level
+        )
+    }
+
+    /// Applies brightfield display adjustments (brightness, contrast, gamma, saturation) to an already-rendered
+    /// overview `CGImage` without re-reading slide tiles from disk.
+    public static func applyBrightfieldDisplay(
+        _ setting: BrightfieldDisplaySetting,
+        to image: CGImage
+    ) -> CGImage? {
+        let clamped = setting.clamped()
+        if clamped.isIdentityColorAdjustment {
+            return image
+        }
+        guard let extracted = try? ImageCodec.extractRGBA8(from: image, targetColorSpace: outputColorSpace) else {
+            return image
+        }
+        let w = extracted.width
+        let h = extracted.height
+        var rgba = extracted.rgba
+        clamped.applyInPlace(rgba: &rgba)
+        guard let provider = CGDataProvider(data: rgba as CFData) else {
+            return image
+        }
+        return CGImage(
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: w * 4,
+            space: outputColorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.noneSkipLast.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
         )
     }
 
@@ -695,10 +732,12 @@ public enum SlideCompositor {
         rectInLevel0: CGRect,
         outputSize: CGSize,
         channelSettings: [ChannelDisplaySetting],
+        brightfieldSettings: BrightfieldDisplaySetting = .default,
         includeScaleBar: Bool = false,
         forceLevel: PyramidLevel? = nil
     ) async throws -> CGImage? {
         let meta = reader.metadata
+        let resolvedBrightfield = brightfieldSettings.clamped()
         let outW = max(1, Int(outputSize.width.rounded()))
         let outH = max(1, Int(outputSize.height.rounded()))
         guard rectInLevel0.width > 0, rectInLevel0.height > 0 else { return nil }
@@ -717,7 +756,9 @@ public enum SlideCompositor {
         let minRow = max(0, Int(floor(ly0 / Double(level.tileHeight))))
         let maxRow = min(level.tilesY - 1, Int(floor((ly1 - 1e-6) / Double(level.tileHeight))))
 
-        let bg = meta.backgroundColor
+        let bg: SIMD3<Float> = (meta.colorMode == .brightfieldRGB)
+            ? resolvedBrightfield.apply(to: meta.backgroundColor)
+            : meta.backgroundColor
         var outRGBA = Data(count: outW * outH * 4)
         let bgR = UInt8(clamping: Int((bg.x * 255).rounded()))
         let bgG = UInt8(clamping: Int((bg.y * 255).rounded()))
@@ -750,6 +791,7 @@ public enum SlideCompositor {
             let spansY = level.tilesY > 1 && scaleY >= max(2, Double(level.tileHeight) / 2)
             if spansX || spansY {
                 try await renderAreaAverage(reader: reader, level: level, settings: channelSettings,
+                                            brightfieldSettings: resolvedBrightfield,
                                             columns: minCol...maxCol, rows: minRow...maxRow,
                                             x: lx0, y: ly0, sx: scaleX, sy: scaleY,
                                             output: &outRGBA, width: outW, height: outH)
@@ -757,7 +799,13 @@ public enum SlideCompositor {
                 for row in minRow...maxRow {
                     for col in minCol...maxCol {
                         try Task.checkCancellation()
-                        guard let tile = try await reader.readTile(level: level.index, col: col, row: row, planeGroup: 0),
+                        guard let tile = try await reader.readTile(
+                            level: level.index,
+                            col: col,
+                            row: row,
+                            planeGroup: 0,
+                            applyEmbeddedICCProfile: resolvedBrightfield.applyEmbeddedICCProfile
+                        ),
                               case .rgba8(let tw, let th, let tData) = tile else { continue }
                         guard let crop = clippedTile(col: col, row: row, tile: tile) else { continue }
                         blitRGBATile(
@@ -765,6 +813,7 @@ public enum SlideCompositor {
                             validW: crop.w, validH: crop.h,
                             tileOriginX: Double(crop.x), tileOriginY: Double(crop.y),
                             lx0: lx0, ly0: ly0, scaleX: scaleX, scaleY: scaleY,
+                            brightfieldSettings: resolvedBrightfield,
                             outRGBA: &outRGBA, outW: outW, outH: outH
                         )
                     }
@@ -1042,6 +1091,7 @@ public enum SlideCompositor {
     /// Missing tiles contribute background. Never allocate a level-sized mosaic.
     private static func renderAreaAverage(
         reader: any SlideReader, level: PyramidLevel, settings: [ChannelDisplaySetting],
+        brightfieldSettings: BrightfieldDisplaySetting,
         columns: ClosedRange<Int>, rows: ClosedRange<Int>, x: Double, y: Double, sx: Double, sy: Double,
         output: inout Data, width: Int, height: Int
     ) async throws {
@@ -1056,6 +1106,7 @@ public enum SlideCompositor {
         let maxPlanes = rgb ? 3 : (groups.values.map(\.count).max() ?? 1)
         let band = max(1, min(512, (48 * 1024 * 1024) / (width * (16 + 4 * maxPlanes))))
         let background = meta.backgroundColor
+        let applyBF = rgb && !brightfieldSettings.isIdentityColorAdjustment
         for start in stride(from: 0, to: height, by: band) {
             let end = min(start + band, height)
             let count = width * (end - start)
@@ -1069,7 +1120,13 @@ public enum SlideCompositor {
                 for row in first...last {
                     for col in columns {
                         try Task.checkCancellation()
-                        guard let tile = try await reader.readTile(level: level.index, col: col, row: row, planeGroup: key) else { continue }
+                        guard let tile = try await reader.readTile(
+                            level: level.index,
+                            col: col,
+                            row: row,
+                            planeGroup: key,
+                            applyEmbeddedICCProfile: brightfieldSettings.applyEmbeddedICCProfile
+                        ) else { continue }
                         let tx = col * level.tileWidth, ty = row * level.tileHeight
                         let w = min(tile.width, level.width - tx), h = min(tile.height, level.height - ty)
                         for c in sums.indices {
@@ -1103,8 +1160,9 @@ public enum SlideCompositor {
             }
             output.withUnsafeMutableBytes { (out: UnsafeMutableRawBufferPointer) in
                 for i in colors.indices {
+                    let finalColor = applyBF ? brightfieldSettings.apply(to: colors[i]) : colors[i]
                     for c in 0..<3 {
-                        out[4 * (start * width + i) + c] = UInt8((min(1, max(0, colors[i][c])) * 255).rounded())
+                        out[4 * (start * width + i) + c] = UInt8((min(1, max(0, finalColor[c])) * 255).rounded())
                     }
                 }
             }
@@ -1181,6 +1239,7 @@ public enum SlideCompositor {
         validW: Int, validH: Int,
         tileOriginX: Double, tileOriginY: Double,
         lx0: Double, ly0: Double, scaleX: Double, scaleY: Double,
+        brightfieldSettings: BrightfieldDisplaySetting,
         outRGBA: inout Data, outW: Int, outH: Int
     ) {
         let oxStart = max(0, Int(floor((tileOriginX - lx0) / scaleX)))
@@ -1195,6 +1254,8 @@ public enum SlideCompositor {
                                      bytesPerPixel: 4, scaleX: scaleX, scaleY: scaleY)
         let ratioX = Double(samples.width) / Double(validW)
         let ratioY = Double(samples.height) / Double(validH)
+        let applyBF = !brightfieldSettings.isIdentityColorAdjustment
+        let inv255: Float = 1.0 / 255.0
         samples.bytes.withUnsafeBytes { sRaw in
             outRGBA.withUnsafeMutableBytes { dRaw in
                 guard let s = sRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
@@ -1238,9 +1299,16 @@ public enum SlideCompositor {
                         let b = Float(s[i00 + 2]) * w00 + Float(s[i10 + 2]) * w10 + Float(s[i01 + 2]) * w01 + Float(s[i11 + 2]) * w11
 
                         let dIdx = (oy * outW + ox) * 4
-                        d[dIdx] = UInt8(clamping: Int(r + 0.5))
-                        d[dIdx + 1] = UInt8(clamping: Int(g + 0.5))
-                        d[dIdx + 2] = UInt8(clamping: Int(b + 0.5))
+                        if applyBF {
+                            let adj = brightfieldSettings.apply(to: SIMD3<Float>(r, g, b) * inv255)
+                            d[dIdx] = UInt8(clamping: Int((adj.x * 255.0).rounded()))
+                            d[dIdx + 1] = UInt8(clamping: Int((adj.y * 255.0).rounded()))
+                            d[dIdx + 2] = UInt8(clamping: Int((adj.z * 255.0).rounded()))
+                        } else {
+                            d[dIdx] = UInt8(clamping: Int(r + 0.5))
+                            d[dIdx + 1] = UInt8(clamping: Int(g + 0.5))
+                            d[dIdx + 2] = UInt8(clamping: Int(b + 0.5))
+                        }
                         d[dIdx + 3] = 255
                     }
                 }

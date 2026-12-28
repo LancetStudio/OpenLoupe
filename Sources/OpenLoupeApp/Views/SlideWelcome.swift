@@ -230,14 +230,24 @@ struct MinimapNavigatorView: View {
                     .interpolation(.medium)
                     .frame(width: size.width, height: size.height)
             } else if controller.overviewLoadFailed {
-                Rectangle()
-                    .fill(Color.primary.opacity(0.08))
-                    .frame(width: size.width, height: size.height)
-                    .overlay(
-                        Image(systemName: "photo.badge.exclamationmark")
-                            .font(.callout)
+                Button {
+                    controller.retryTileDecoding()
+                } label: {
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.08))
+                        .frame(width: size.width, height: size.height)
+                        .overlay(
+                            VStack(spacing: 4) {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.callout.weight(.semibold))
+                                Text("Retry")
+                                    .font(.caption2.weight(.medium))
+                            }
                             .foregroundStyle(.secondary)
-                    )
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("Retry")
             } else {
                 Rectangle()
                     .fill(Color.primary.opacity(0.08))
@@ -273,11 +283,17 @@ struct MinimapNavigatorView: View {
                     let nx = min(max((value.location.x - 7) / size.width, 0), 1)
                     let ny = min(max((value.location.y - 7) / size.height, 0), 1)
                     controller.jumpToNormalizedPoint(CGPoint(x: nx, y: ny))
-                }
+                },
+            including: controller.overviewLoadFailed ? .subviews : .all
         )
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Minimap Navigator")
         .accessibilityValue(normalizedCenterDescription)
+        .accessibilityAction(named: Text("Retry")) {
+            if controller.overviewLoadFailed {
+                controller.retryTileDecoding()
+            }
+        }
         .accessibilityAction(named: Text("Center Slide")) {
             controller.jumpToNormalizedPoint(CGPoint(x: 0.5, y: 0.5))
         }

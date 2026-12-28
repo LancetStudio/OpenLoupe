@@ -8,13 +8,19 @@ struct InspectorSidebarView: View {
     @Environment(\.colorScheme) private var colorScheme
     private var languageStore: AppLanguageStore { .shared }
 
+    private var primarySectionTitle: String {
+        controller.metadata?.colorMode == .brightfieldRGB
+            ? languageStore.string("Adjust")
+            : languageStore.string("Channels")
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             // Keep only the compact section switcher pinned so narrow / AX3-AX5 heights always leave
             // generous room for scrolling channels and controls together.
             InspectorSectionSegmentedControl(
                 selection: $controller.inspectorTab,
-                channelsTitle: languageStore.string("Channels"),
+                channelsTitle: primarySectionTitle,
                 infoTitle: languageStore.string("Slide Info"),
                 accessibilityLabel: languageStore.string("Inspector Section")
             )
@@ -207,15 +213,12 @@ struct InspectorSidebarView: View {
                 .id(controller.slideGeneration)
                 .disabled(controller.isLoading)
             } else {
-                VStack(alignment: .leading, spacing: 8) {
-                    Label("Brightfield RGB Slide", systemImage: "sun.max")
-                        .font(OpenLoupeDesign.sectionTitleFont)
-                    Text("This slide is stored as brightfield RGB imagery (e.g., H&E or chromogenic IHC). Per-channel fluorescence controls appear automatically for multiplex fluorescence slides.")
-                        .font(OpenLoupeDesign.rowDetailFont)
-                        .foregroundStyle(OpenLoupeDesign.secondaryText(for: colorScheme))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .workspaceSectionCard()
+                BrightfieldAdjustmentsSection(
+                    controller: controller,
+                    hasEmbeddedICCProfile: meta.hasEmbeddedICCProfile
+                )
+                .id(controller.slideGeneration)
+                .disabled(controller.isLoading)
             }
         }
     }
@@ -252,6 +255,16 @@ struct InspectorSidebarView: View {
                         }
                     }
                     infoRow("Pyramid Levels", "\(meta.levels.count)")
+                    if meta.hasEmbeddedICCProfile {
+                        infoRow(
+                            "Color Profile",
+                            languageStore.string(
+                                controller.brightfieldSettings.applyEmbeddedICCProfile
+                                    ? "Embedded ICC"
+                                    : "Embedded ICC (Off)"
+                            )
+                        )
+                    }
                 }
             }
             .workspaceSectionCard()
@@ -960,4 +973,197 @@ private func localizedChannelDisplayName(
         return languageStore.format("Channel %lld", num)
     }
     return rawName
+}
+
+private struct BrightfieldAdjustmentsSection: View {
+    @Bindable var controller: SlideDocumentController
+    let hasEmbeddedICCProfile: Bool
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.colorScheme) private var colorScheme
+    private var languageStore: AppLanguageStore { .shared }
+
+    private var settings: BrightfieldDisplaySetting {
+        controller.brightfieldSettings
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Button {
+                controller.resetBrightfieldSettings()
+            } label: {
+                Label("Reset", systemImage: "arrow.counterclockwise")
+                    .frame(maxWidth: .infinity)
+            }
+            .softCapsuleActionButton(controlSize: .regular)
+            .disabled(controller.isLoading || settings.isDefault)
+            .accessibilityIdentifier("brightfield.reset")
+
+            VStack(alignment: .leading, spacing: 12) {
+                Label("Brightfield Display", systemImage: "sun.max")
+                    .font(OpenLoupeDesign.sectionTitleFont)
+                    .accessibilityAddTraits(.isHeader)
+
+                VStack(spacing: 10) {
+                    adjustmentSliderRow(
+                        parameter: .brightness,
+                        label: "Brightness",
+                        accessibilityName: languageStore.string("Brightness"),
+                        accessibilityID: "brightfield.brightness",
+                        value: Binding(
+                            get: { Double(settings.brightness) },
+                            set: { controller.updateBrightfieldDisplayLive(parameter: .brightness, value: Float($0)) }
+                        ),
+                        range: Double(BrightfieldDisplaySetting.brightnessRange.lowerBound)...Double(BrightfieldDisplaySetting.brightnessRange.upperBound),
+                        formattedValue: formatSignedPercent(settings.brightness)
+                    )
+
+                    adjustmentSliderRow(
+                        parameter: .contrast,
+                        label: "Contrast",
+                        accessibilityName: languageStore.string("Contrast"),
+                        accessibilityID: "brightfield.contrast",
+                        value: Binding(
+                            get: { Double(settings.contrast) },
+                            set: { controller.updateBrightfieldDisplayLive(parameter: .contrast, value: Float($0)) }
+                        ),
+                        range: Double(BrightfieldDisplaySetting.contrastRange.lowerBound)...Double(BrightfieldDisplaySetting.contrastRange.upperBound),
+                        formattedValue: formatPercent(settings.contrast)
+                    )
+
+                    adjustmentSliderRow(
+                        parameter: .gamma,
+                        label: "Gamma",
+                        accessibilityName: languageStore.string("Gamma"),
+                        accessibilityID: "brightfield.gamma",
+                        value: Binding(
+                            get: { Double(settings.gamma) },
+                            set: { controller.updateBrightfieldDisplayLive(parameter: .gamma, value: Float($0)) }
+                        ),
+                        range: Double(BrightfieldDisplaySetting.gammaRange.lowerBound)...Double(BrightfieldDisplaySetting.gammaRange.upperBound),
+                        formattedValue: String(format: "%.2f", settings.gamma)
+                    )
+
+                    adjustmentSliderRow(
+                        parameter: .saturation,
+                        label: "Saturation",
+                        accessibilityName: languageStore.string("Saturation"),
+                        accessibilityID: "brightfield.saturation",
+                        value: Binding(
+                            get: { Double(settings.saturation) },
+                            set: { controller.updateBrightfieldDisplayLive(parameter: .saturation, value: Float($0)) }
+                        ),
+                        range: Double(BrightfieldDisplaySetting.saturationRange.lowerBound)...Double(BrightfieldDisplaySetting.saturationRange.upperBound),
+                        formattedValue: formatPercent(settings.saturation)
+                    )
+                }
+            }
+            .workspaceSectionCard()
+
+            if hasEmbeddedICCProfile {
+                VStack(alignment: .leading, spacing: 8) {
+                    if typeSize.isAccessibilitySize {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Label("Embedded ICC Profile", systemImage: "paintpalette")
+                                .font(OpenLoupeDesign.sectionTitleFont)
+                            HStack {
+                                Spacer(minLength: 0)
+                                iccToggle
+                            }
+                        }
+                    } else {
+                        HStack(spacing: 8) {
+                            Label("Embedded ICC Profile", systemImage: "paintpalette")
+                                .font(OpenLoupeDesign.sectionTitleFont)
+                            Spacer(minLength: 8)
+                            iccToggle
+                        }
+                    }
+
+                    Text("Apply the slide’s embedded ICC color profile. Turn off to view raw scanner colors.")
+                        .font(OpenLoupeDesign.rowDetailFont)
+                        .foregroundStyle(OpenLoupeDesign.secondaryText(for: colorScheme))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .workspaceSectionCard()
+            }
+        }
+    }
+
+    private var iccToggle: some View {
+        Toggle(
+            "Apply Embedded ICC Profile",
+            isOn: Binding(
+                get: { settings.applyEmbeddedICCProfile },
+                set: { controller.setBrightfieldEmbeddedICCEnabled($0) }
+            )
+        )
+        .labelsHidden()
+        .toggleStyle(.switch)
+        .controlSize(.small)
+        .tint(OpenLoupeDesign.switchTint)
+        .accessibilityIdentifier("brightfield.iccToggle")
+    }
+
+    private func adjustmentSliderRow(
+        parameter: SlideDocumentController.BrightfieldAdjustmentParameter,
+        label: LocalizedStringKey,
+        accessibilityName: String,
+        accessibilityID: String,
+        value: Binding<Double>,
+        range: ClosedRange<Double>,
+        formattedValue: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if typeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(label)
+                        .font(OpenLoupeDesign.rowDetailFont)
+                        .foregroundStyle(OpenLoupeDesign.secondaryText(for: colorScheme))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityHidden(true)
+                    Text(formattedValue)
+                        .font(.caption.monospacedDigit().weight(.medium))
+                        .foregroundStyle(.primary)
+                        .accessibilityHidden(true)
+                }
+            } else {
+                HStack {
+                    Text(label)
+                        .font(OpenLoupeDesign.rowDetailFont)
+                        .foregroundStyle(OpenLoupeDesign.secondaryText(for: colorScheme))
+                        .lineLimit(1)
+                        .accessibilityHidden(true)
+                    Spacer(minLength: 8)
+                    Text(formattedValue)
+                        .font(.caption.monospacedDigit().weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .accessibilityHidden(true)
+                }
+            }
+            Slider(value: value, in: range) { editing in
+                if editing {
+                    controller.beginBrightfieldDisplayDrag(parameter: parameter)
+                } else {
+                    controller.endBrightfieldDisplayDrag(parameter: parameter)
+                }
+            }
+            .labelsHidden()
+            .controlSize(.small)
+            .tint(OpenLoupeDesign.primaryTint)
+            .accessibilityLabel(accessibilityName)
+            .accessibilityValue(formattedValue)
+            .accessibilityIdentifier(accessibilityID)
+        }
+    }
+
+    private func formatPercent(_ value: Float) -> String {
+        "\(Int((Double(value) * 100.0).rounded()))%"
+    }
+
+    private func formatSignedPercent(_ value: Float) -> String {
+        let pct = Int((Double(value) * 100.0).rounded())
+        if pct > 0 { return "+\(pct)%" }
+        return "\(pct)%"
+    }
 }

@@ -417,6 +417,10 @@ private struct SlideMenuCommands: Commands {
         controller?.metadata?.colorMode == .fluorescenceMultiChannel
     }
 
+    private var isBrightfieldSlide: Bool {
+        controller?.metadata?.colorMode == .brightfieldRGB
+    }
+
     var body: some Commands {
         #if OPENLOUPE_APPSTORE
         CommandGroup(after: .appInfo) {
@@ -636,6 +640,11 @@ private struct SlideMenuCommands: Commands {
                 controller?.resetAllChannels()
             }
             .disabled(!isFluorescenceSlide || (controller?.isLoading ?? false))
+
+            Button(t("Reset Brightfield Display")) {
+                controller?.resetBrightfieldSettings()
+            }
+            .disabled(!isBrightfieldSlide || (controller?.isLoading ?? false) || (controller?.brightfieldSettings.isDefault ?? true))
 
             Divider()
 

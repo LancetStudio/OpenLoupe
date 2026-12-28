@@ -12,6 +12,7 @@ struct MobileSnapshot: Identifiable, Sendable {
     let selection: CaptureTargetSpec?
     let fixedUnit: FixedCaptureUnit?
     let channels: [ChannelDisplaySetting]
+    let brightfield: BrightfieldDisplaySetting
     let pixelScale: Double
 
     @MainActor
@@ -27,6 +28,7 @@ struct MobileSnapshot: Identifiable, Sendable {
         generation = controller.slideGeneration
         requestID = controller.activeOpenRequestID
         channels = controller.channelSettings
+        brightfield = controller.brightfieldSettings
         pixelScale = controller.physicalPixelsPerLevel0
     }
 
@@ -34,7 +36,7 @@ struct MobileSnapshot: Identifiable, Sendable {
         try Task.checkCancellation()
         guard let image = try await SlideCompositor.renderRegion(
             reader: reader, rectInLevel0: rect, outputSize: size,
-            channelSettings: channels, includeScaleBar: scaleBar
+            channelSettings: channels, brightfieldSettings: brightfield, includeScaleBar: scaleBar
         ) else {
             throw SlideError.decodingFailure(OpenLoupeLocalization.string("Could not render export region."))
         }

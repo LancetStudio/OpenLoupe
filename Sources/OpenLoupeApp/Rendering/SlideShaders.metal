@@ -10,6 +10,10 @@ struct TileVertexUniforms {
 struct BrightfieldUniforms {
     float4 uvBounds;      // minU, minV, maxU, maxV valid region inside texture
     float texelScale;     // screen physical pixels per source texel (>1.0 = magnifying)
+    float brightness;     // additive offset in [-0.5, 0.5]
+    float contrast;       // multiplier around 0.5 in [0.5, 2.0]
+    float invGamma;       // 1.0 / max(gamma, 0.05)
+    float saturation;     // Rec. 709 saturation multiplier in [0.0, 2.0]
     float _pad0;
     float _pad1;
     float _pad2;
@@ -95,8 +99,18 @@ fragment float4 brightfieldTileFragment(
     sampler tileSampler [[sampler(0)]],
     constant BrightfieldUniforms &u [[buffer(0)]]
 ) {
-    float4 c = sampleSharpTile(tileTex, tileSampler, in.uv, u.uvBounds, u.texelScale);
-    return float4(c.rgb, 1.0);
+    float3 rgb = sampleSharpTile(tileTex, tileSampler, in.uv, u.uvBounds, u.texelScale).rgb;
+    if (abs(u.brightness) >= 1e-4 || abs(u.contrast - 1.0) >= 1e-4) {
+        rgb = clamp((rgb - 0.5) * u.contrast + 0.5 + u.brightness, 0.0, 1.0);
+    }
+    if (abs(u.invGamma - 1.0) >= 0.001) {
+        rgb = pow(max(rgb, float3(0.0)), float3(u.invGamma));
+    }
+    if (abs(u.saturation - 1.0) >= 0.001) {
+        float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+        rgb = clamp(mix(float3(luma), rgb, u.saturation), 0.0, 1.0);
+    }
+    return float4(rgb, 1.0);
 }
 
 fragment float4 fluorescenceTileFragment(

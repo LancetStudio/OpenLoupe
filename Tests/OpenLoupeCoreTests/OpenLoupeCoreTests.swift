@@ -4290,6 +4290,348 @@ final class OpenLoupeCoreTests: XCTestCase {
         let ch1 = try XCTUnwrap(rawCh1)
         XCTAssertEqual(ch0.channelPlane(componentIndex: 0)?.data.first, 180)
         XCTAssertEqual(ch1.channelPlane(componentIndex: 0)?.data.first, 60)
+        XCTAssertTrue(bfReader.metadata.hasEmbeddedICCProfile)
+        XCTAssertFalse(fluoReader.metadata.hasEmbeddedICCProfile)
+    }
+
+    func testBrightfieldDisplaySettingClampingParityAndPureWhiteGammaPreservation() {
+        let clamped = BrightfieldDisplaySetting(
+            brightness: 2.0,
+            contrast: 0.1,
+            gamma: Float.nan,
+            saturation: -5.0,
+            applyEmbeddedICCProfile: false
+        )
+        XCTAssertEqual(clamped.brightness, BrightfieldDisplaySetting.brightnessRange.upperBound, accuracy: 1e-6)
+        XCTAssertEqual(clamped.contrast, BrightfieldDisplaySetting.contrastRange.lowerBound, accuracy: 1e-6)
+        XCTAssertEqual(clamped.gamma, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(clamped.saturation, BrightfieldDisplaySetting.saturationRange.lowerBound, accuracy: 1e-6)
+        XCTAssertFalse(clamped.applyEmbeddedICCProfile)
+        XCTAssertFalse(clamped.isDefault)
+        XCTAssertFalse(clamped.isIdentityColorAdjustment)
+        XCTAssertTrue(BrightfieldDisplaySetting.default.isDefault)
+        XCTAssertTrue(BrightfieldDisplaySetting.default.isIdentityColorAdjustment)
+
+        // Gamma < 1 darkens H&E midtones while preserving pure white slide glass (1,1,1) and black (0,0,0)
+        let darkenMidtones = BrightfieldDisplaySetting(gamma: 0.65)
+        let whiteOut = darkenMidtones.apply(to: SIMD3<Float>(1, 1, 1))
+        let blackOut = darkenMidtones.apply(to: SIMD3<Float>(0, 0, 0))
+        let midOut = darkenMidtones.apply(to: SIMD3<Float>(0.75, 0.40, 0.72))
+        XCTAssertEqual(whiteOut.x, 1.0, accuracy: 1e-5)
+        XCTAssertEqual(whiteOut.y, 1.0, accuracy: 1e-5)
+        XCTAssertEqual(whiteOut.z, 1.0, accuracy: 1e-5)
+        XCTAssertEqual(blackOut.x, 0.0, accuracy: 1e-5)
+        XCTAssertLessThan(midOut.x, 0.75)
+        XCTAssertLessThan(midOut.y, 0.40)
+
+        // Saturation == 0 converts to exact Rec. 709 grayscale
+        let mono = BrightfieldDisplaySetting(saturation: 0.0)
+        let gray = mono.apply(to: SIMD3<Float>(0.88, 0.30, 0.85))
+        let expectedLuma: Float = 0.88 * 0.2126 + 0.30 * 0.7152 + 0.85 * 0.0722
+        XCTAssertEqual(gray.x, expectedLuma, accuracy: 1e-4)
+        XCTAssertEqual(gray.y, expectedLuma, accuracy: 1e-4)
+        XCTAssertEqual(gray.z, expectedLuma, accuracy: 1e-4)
+
+        // Direct property mutation with out-of-range/NaN values must still clamp consistently in apply(to:)
+        var mutated = BrightfieldDisplaySetting.default
+        mutated.brightness = 5.0
+        mutated.contrast = -2.0
+        mutated.gamma = Float.nan
+        mutated.saturation = Float.infinity
+        let mutatedOut = mutated.apply(to: SIMD3<Float>(0.5, 0.5, 0.5))
+        let clampedOut = mutated.clamped().apply(to: SIMD3<Float>(0.5, 0.5, 0.5))
+        XCTAssertTrue(mutatedOut.x.isFinite && mutatedOut.y.isFinite && mutatedOut.z.isFinite)
+        XCTAssertEqual(mutatedOut.x, clampedOut.x, accuracy: 1e-6)
+        XCTAssertEqual(mutatedOut.y, clampedOut.y, accuracy: 1e-6)
+        XCTAssertEqual(mutatedOut.z, clampedOut.z, accuracy: 1e-6)
+
+        // Exact parity between apply(to:) and LUT-accelerated applyInPlace(rgba:)
+        let combined = BrightfieldDisplaySetting(brightness: -0.14, contrast: 1.25, gamma: 0.82, saturation: 0.68)
+        let testPixels: [(UInt8, UInt8, UInt8)] = [
+            (255, 255, 255),
+            (0, 0, 0),
+            (224, 120, 222),
+            (197, 137, 193),
+            (84, 42, 136),
+            (240, 210, 235)
+        ]
+        var buf = Data()
+        for p in testPixels { buf.append(contentsOf: [p.0, p.1, p.2, 255]) }
+        combined.applyInPlace(rgba: &buf)
+        for (idx, p) in testPixels.enumerated() {
+            let expected = combined.apply(to: SIMD3<Float>(Float(p.0) / 255.0, Float(p.1) / 255.0, Float(p.2) / 255.0))
+            XCTAssertEqual(Int(buf[idx * 4]), Int((expected.x * 255.0).rounded()), accuracy: 1)
+            XCTAssertEqual(Int(buf[idx * 4 + 1]), Int((expected.y * 255.0).rounded()), accuracy: 1)
+            XCTAssertEqual(Int(buf[idx * 4 + 2]), Int((expected.z * 255.0).rounded()), accuracy: 1)
+            XCTAssertEqual(buf[idx * 4 + 3], 255)
+        }
+    }
+
+    func testBrightfieldICCToggleStripCacheIsolationAndCompositorParity() async throws {
+        let p3Space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.displayP3))
+        let p3ICC = try XCTUnwrap(p3Space.copyICCData() as Data?)
+
+        // Stripped brightfield TIFF with Display P3 Tag 34675 so we test StripDecodeCache key isolation too
+        let pixelRGB: [UInt8] = [180, 60, 80]
+        var stripBytes = Data(capacity: 32 * 32 * 3)
+        for _ in 0..<(32 * 32) { stripBytes.append(contentsOf: pixelRGB) }
+
+        var builder = SimpleClassicTIFFBuilder()
+        builder.addRawIFD(width: 32, height: 32, samples: 3, photo: 2, blocks: [stripBytes], rowsPerStrip: 32, iccProfile: p3ICC)
+        let url = tempDir.appendingPathComponent("brightfield_p3_strip.tif")
+        try builder.finalize().write(to: url)
+
+        let reader = try OpenLoupeLoader.open(url: url)
+        XCTAssertTrue(reader.metadata.hasEmbeddedICCProfile)
+
+        // Read with ICC enabled first (populates stripCache with applyICC=true)
+        let rawTileICC = try await reader.readTile(level: 0, col: 0, row: 0, planeGroup: 0, applyEmbeddedICCProfile: true)
+        let tileICC = try XCTUnwrap(rawTileICC)
+        guard case .rgba8(_, _, let rgbaICC) = tileICC else {
+            XCTFail("Expected RGBA8 tile with ICC")
+            return
+        }
+        XCTAssertEqual(Int(rgbaICC[0]), 196, accuracy: 3)
+        XCTAssertEqual(Int(rgbaICC[1]), 47, accuracy: 3)
+
+        // Read with ICC disabled immediately after: must NOT return cached ICC-converted strip!
+        let rawTileNoICC = try await reader.readTile(level: 0, col: 0, row: 0, planeGroup: 0, applyEmbeddedICCProfile: false)
+        let tileRaw = try XCTUnwrap(rawTileNoICC)
+        guard case .rgba8(_, _, let rgbaRaw) = tileRaw else {
+            XCTFail("Expected RGBA8 tile without ICC")
+            return
+        }
+        XCTAssertEqual(rgbaRaw[0], 180)
+        XCTAssertEqual(rgbaRaw[1], 60)
+        XCTAssertEqual(rgbaRaw[2], 80)
+
+        // Verify SlideCompositor.renderRegion honors both applyEmbeddedICCProfile=false and brightness/saturation adjustments
+        let adjusted = BrightfieldDisplaySetting(
+            brightness: -0.15,
+            contrast: 1.1,
+            gamma: 0.9,
+            saturation: 0.5,
+            applyEmbeddedICCProfile: false
+        )
+        let renderedOpt = try await SlideCompositor.renderRegion(
+            reader: reader,
+            rectInLevel0: CGRect(x: 0, y: 0, width: 32, height: 32),
+            outputSize: CGSize(width: 16, height: 16),
+            channelSettings: [],
+            brightfieldSettings: adjusted,
+            includeScaleBar: false
+        )
+        let rendered = try XCTUnwrap(renderedOpt)
+        let (_, _, outRGBA) = try ImageCodec.extractRGBA8(from: rendered, targetColorSpace: SlideCompositor.outputColorSpace)
+        let expected = adjusted.apply(to: SIMD3<Float>(180.0 / 255.0, 60.0 / 255.0, 80.0 / 255.0))
+        XCTAssertEqual(Int(outRGBA[0]), Int((expected.x * 255.0).rounded()), accuracy: 2)
+        XCTAssertEqual(Int(outRGBA[1]), Int((expected.y * 255.0).rounded()), accuracy: 2)
+        XCTAssertEqual(Int(outRGBA[2]), Int((expected.z * 255.0).rounded()), accuracy: 2)
+
+        // Verify SlideCompositor.applyBrightfieldDisplay matches renderRegion output from a raw overview
+        let rawOverviewOpt = try await SlideCompositor.renderOverview(
+            reader: reader,
+            channelSettings: [],
+            brightfieldSettings: BrightfieldDisplaySetting(applyEmbeddedICCProfile: false),
+            maxDimension: 64
+        )
+        let rawOverview = try XCTUnwrap(rawOverviewOpt)
+        let adjustedOverview = try XCTUnwrap(SlideCompositor.applyBrightfieldDisplay(adjusted, to: rawOverview))
+        let (_, _, ovRGBA) = try ImageCodec.extractRGBA8(from: adjustedOverview, targetColorSpace: SlideCompositor.outputColorSpace)
+        XCTAssertEqual(Int(ovRGBA[0]), Int(outRGBA[0]), accuracy: 1)
+        XCTAssertEqual(Int(ovRGBA[1]), Int(outRGBA[1]), accuracy: 1)
+        XCTAssertEqual(Int(ovRGBA[2]), Int(outRGBA[2]), accuracy: 1)
+
+        // Verify concurrent ICC on/off reads never cross-contaminate StripDecodeCache
+        try await withThrowingTaskGroup(of: (Bool, UInt8, UInt8).self) { group in
+            for i in 0..<16 {
+                let useICC = (i % 2 == 0)
+                group.addTask {
+                    let tile = try await reader.readTile(level: 0, col: 0, row: 0, planeGroup: 0, applyEmbeddedICCProfile: useICC)
+                    guard case .rgba8(_, _, let rgba)? = tile else {
+                        throw SlideError.decodingFailure("Missing RGBA8 tile")
+                    }
+                    return (useICC, rgba[0], rgba[1])
+                }
+            }
+            for try await (useICC, r, g) in group {
+                if useICC {
+                    XCTAssertEqual(Int(r), 196, accuracy: 3)
+                    XCTAssertEqual(Int(g), 47, accuracy: 3)
+                } else {
+                    XCTAssertEqual(r, 180)
+                    XCTAssertEqual(g, 60)
+                }
+            }
+        }
+
+        // Verify container-ICC JPEG bypass when ignoreEmbeddedColorSpace == true (safe buffer lifetime)
+        let jpegData = try Self.makeSinglePixelJPEG(rgba: [180, 60, 80, 255], colorSpace: p3Space)
+        XCTAssertTrue(ImageCodec.hasEmbeddedICCProfile(jpegData))
+        let (_, _, jpegConverted) = try ImageCodec.decodeToRGBA8(
+            jpegData,
+            targetColorSpace: SlideCompositor.outputColorSpace,
+            ignoreEmbeddedColorSpace: false
+        )
+        let (_, _, jpegRaw) = try ImageCodec.decodeToRGBA8(
+            jpegData,
+            targetColorSpace: nil,
+            ignoreEmbeddedColorSpace: true
+        )
+        XCTAssertEqual(Int(jpegConverted[0]), 196, accuracy: 4)
+        XCTAssertEqual(Int(jpegRaw[0]), 180, accuracy: 3)
+        XCTAssertEqual(Int(jpegRaw[1]), 60, accuracy: 3)
+
+        // Verify tile-embedded JPEG APP2 ICC detection when Tag 34675 and JPEGTables are both absent
+        let p3TileJPEG = try Self.makeSolidJPEG(width: 16, height: 16, rgba: [180, 60, 80, 255], colorSpace: p3Space)
+        var jpegTileBuilder = SimpleClassicTIFFBuilder()
+        jpegTileBuilder.addRawIFD(
+            width: 16, height: 16, samples: 3, photo: 6,
+            blocks: [p3TileJPEG], tileEdge: 16, compression: 7, iccProfile: nil
+        )
+        let jpegTileURL = tempDir.appendingPathComponent("brightfield_tile_app2_icc.tif")
+        try jpegTileBuilder.finalize().write(to: jpegTileURL)
+        let jpegTileReader = try OpenLoupeLoader.open(url: jpegTileURL)
+        XCTAssertTrue(jpegTileReader.metadata.hasEmbeddedICCProfile, "Tile-embedded JPEG APP2 ICC must be detected without Tag 34675")
+        let jpegTileOnOpt = try await jpegTileReader.readTile(level: 0, col: 0, row: 0, planeGroup: 0, applyEmbeddedICCProfile: true)
+        let jpegTileOffOpt = try await jpegTileReader.readTile(level: 0, col: 0, row: 0, planeGroup: 0, applyEmbeddedICCProfile: false)
+        guard case .rgba8(_, _, let jtOn)? = jpegTileOnOpt,
+              case .rgba8(_, _, let jtOff)? = jpegTileOffOpt else {
+            XCTFail("Expected RGBA8 tiles for JPEG APP2 ICC slide")
+            return
+        }
+        XCTAssertEqual(Int(jtOn[0]), 196, accuracy: 4)
+        XCTAssertEqual(Int(jtOff[0]), 180, accuracy: 4)
+        XCTAssertEqual(Int(jtOff[1]), 60, accuracy: 4)
+
+        // Verify non-ICC brightfield JPEG tile reports hasEmbeddedICCProfile == false
+        let plainJPEG = try Self.makeSolidJPEG(width: 16, height: 16, rgba: [180, 60, 80, 255], colorSpace: CGColorSpaceCreateDeviceRGB())
+        XCTAssertFalse(ImageCodec.hasEmbeddedICCProfile(plainJPEG))
+        var plainBuilder = SimpleClassicTIFFBuilder()
+        plainBuilder.addRawIFD(width: 16, height: 16, samples: 3, photo: 6, blocks: [plainJPEG], tileEdge: 16, compression: 7, iccProfile: nil)
+        let plainURL = tempDir.appendingPathComponent("brightfield_tile_no_icc.tif")
+        try plainBuilder.finalize().write(to: plainURL)
+        let plainReader = try OpenLoupeLoader.open(url: plainURL)
+        XCTAssertFalse(plainReader.metadata.hasEmbeddedICCProfile)
+
+        // Verify JP2 XLBox (LBox == 1, 64-bit length) colr METH=2 ICC detection
+        var colrBody = Data([2, 0, 0]) // METH=2 (Restricted ICC)
+        colrBody.append(contentsOf: [0, 0, 0, 0])
+        var colrXLBox = Data([0, 0, 0, 1, 0x63, 0x6F, 0x6C, 0x72]) // LBox=1, TBox='colr'
+        var colrLen64 = UInt64(16 + colrBody.count).bigEndian
+        withUnsafeBytes(of: &colrLen64) { colrXLBox.append(contentsOf: $0) }
+        colrXLBox.append(colrBody)
+        var jp2hXLBox = Data([0, 0, 0, 1, 0x6A, 0x70, 0x32, 0x68]) // LBox=1, TBox='jp2h'
+        var jp2hLen64 = UInt64(16 + colrXLBox.count).bigEndian
+        withUnsafeBytes(of: &jp2hLen64) { jp2hXLBox.append(contentsOf: $0) }
+        jp2hXLBox.append(colrXLBox)
+        var jp2XL = Data([0x00, 0x00, 0x00, 0x0C, 0x6A, 0x50, 0x20, 0x20, 0x0D, 0x0A, 0x87, 0x0A])
+        jp2XL.append(jp2hXLBox)
+        XCTAssertTrue(ImageCodec.hasEmbeddedICCProfile(jp2XL), "JP2 XLBox (LBox=1) colr METH=2 ICC must be detected")
+    }
+
+    func testBrightfieldFloatCompositorParityExtremeStretchAreaAverageAndEmptyBackdrop() async throws {
+        // 1. Float bilinear sampling parity under extreme brightness/contrast/gamma (no premature 8-bit quantization):
+        // Adjacent black (0) and white (255) pixels magnified 1.5x -> midpoint sample is exact float 0.5.
+        // With brightness = -0.5, contrast = 2.0, gamma = 2.5: (0.5 - 0.5)*2 + 0.5 - 0.5 = 0.0 -> output 0 (not ~28).
+        var bwRGB = Data(capacity: 2 * 1 * 3)
+        bwRGB.append(contentsOf: [0, 0, 0, 255, 255, 255])
+        var bwBuilder = SimpleClassicTIFFBuilder()
+        bwBuilder.addRawIFD(width: 2, height: 1, samples: 3, photo: 2, blocks: [bwRGB], rowsPerStrip: 1)
+        let bwURL = tempDir.appendingPathComponent("brightfield_float_midpoint.tif")
+        try bwBuilder.finalize().write(to: bwURL)
+        let bwReader = try OpenLoupeLoader.open(url: bwURL)
+
+        let extreme = BrightfieldDisplaySetting(brightness: -0.5, contrast: 2.0, gamma: 2.5, saturation: 1.0)
+        let magOpt = try await SlideCompositor.renderRegion(
+            reader: bwReader,
+            rectInLevel0: CGRect(x: 0, y: 0, width: 2, height: 1),
+            outputSize: CGSize(width: 3, height: 1),
+            channelSettings: [],
+            brightfieldSettings: extreme,
+            includeScaleBar: false
+        )
+        let magImg = try XCTUnwrap(magOpt)
+        let (_, _, magRGBA) = try ImageCodec.extractRGBA8(from: magImg, targetColorSpace: SlideCompositor.outputColorSpace)
+        // Center pixel (ox = 1) samples exact midpoint x = 1.0 -> fx = 0.5 between 0 and 255 -> float 0.5 -> 0
+        XCTAssertEqual(magRGBA[4], 0, "Center interpolated pixel must adjust in float space without premature 8-bit rounding")
+        XCTAssertEqual(magRGBA[5], 0)
+        XCTAssertEqual(magRGBA[6], 0)
+
+        // 2. Multi-tile renderAreaAverage path + off-slide background parity
+        let tileA = Data(repeating: 0, count: 16 * 16 * 3)
+        let tileB = Data(repeating: 255, count: 16 * 16 * 3)
+        var gridBuilder = SimpleClassicTIFFBuilder()
+        gridBuilder.addRawIFD(width: 32, height: 16, samples: 3, photo: 2, blocks: [tileA, tileB], tileEdge: 16)
+        let gridURL = tempDir.appendingPathComponent("brightfield_area_avg.tif")
+        try gridBuilder.finalize().write(to: gridURL)
+        let gridReader = try OpenLoupeLoader.open(url: gridURL)
+
+        // scaleX = 32 / 1 = 32 >= tileWidth / 2 (8) -> exercises renderAreaAverage with 50% black + 50% white = float 0.5
+        let areaOpt = try await SlideCompositor.renderRegion(
+            reader: gridReader,
+            rectInLevel0: CGRect(x: 0, y: 0, width: 32, height: 16),
+            outputSize: CGSize(width: 1, height: 1),
+            channelSettings: [],
+            brightfieldSettings: extreme,
+            includeScaleBar: false
+        )
+        let areaImg = try XCTUnwrap(areaOpt)
+        let (_, _, areaRGBA) = try ImageCodec.extractRGBA8(from: areaImg, targetColorSpace: SlideCompositor.outputColorSpace)
+        XCTAssertEqual(areaRGBA[0], 0, "Area-average brightfield must adjust in float before 8-bit quantization")
+        XCTAssertEqual(areaRGBA[1], 0)
+        XCTAssertEqual(areaRGBA[2], 0)
+
+        // Off-slide backdrop must also receive brightfield display adjustment
+        let dim = BrightfieldDisplaySetting(brightness: -0.25)
+        let offSlideOpt = try await SlideCompositor.renderRegion(
+            reader: gridReader,
+            rectInLevel0: CGRect(x: 100, y: 100, width: 16, height: 16),
+            outputSize: CGSize(width: 8, height: 8),
+            channelSettings: [],
+            brightfieldSettings: dim,
+            includeScaleBar: false
+        )
+        let offSlideImg = try XCTUnwrap(offSlideOpt)
+        let (_, _, offRGBA) = try ImageCodec.extractRGBA8(from: offSlideImg, targetColorSpace: SlideCompositor.outputColorSpace)
+        let expectedBG = UInt8((dim.apply(to: SIMD3<Float>(1, 1, 1)).x * 255.0).rounded())
+        XCTAssertEqual(Int(offRGBA[0]), Int(expectedBG), accuracy: 1)
+        XCTAssertEqual(Int(offRGBA[1]), Int(expectedBG), accuracy: 1)
+        XCTAssertEqual(Int(offRGBA[2]), Int(expectedBG), accuracy: 1)
+    }
+
+    private static func makeSinglePixelJPEG(rgba: [UInt8], colorSpace: CGColorSpace) throws -> Data {
+        try makeSolidJPEG(width: 1, height: 1, rgba: rgba, colorSpace: colorSpace)
+    }
+
+    private static func makeSolidJPEG(width: Int, height: Int, rgba: [UInt8], colorSpace: CGColorSpace) throws -> Data {
+        var pixels = Data(capacity: width * height * 4)
+        for _ in 0..<(width * height) { pixels.append(contentsOf: rgba) }
+        let cgImage: CGImage = try pixels.withUnsafeMutableBytes { rawBuf in
+            guard let base = rawBuf.baseAddress,
+                  let ctx = CGContext(
+                    data: base,
+                    width: width,
+                    height: height,
+                    bitsPerComponent: 8,
+                    bytesPerRow: width * 4,
+                    space: colorSpace,
+                    bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.noneSkipLast.rawValue
+                  ),
+                  let image = ctx.makeImage() else {
+                throw SlideError.decodingFailure("Unable to construct test JPEG CGImage")
+            }
+            return image
+        }
+        let jpegData = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(jpegData, UTType.jpeg.identifier as CFString, 1, nil) else {
+            throw SlideError.ioFailure("Unable to create JPEG destination")
+        }
+        CGImageDestinationAddImage(dest, cgImage, [kCGImageDestinationLossyCompressionQuality: 1.0] as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else {
+            throw SlideError.ioFailure("Unable to finalize test JPEG")
+        }
+        return jpegData as Data
     }
 
     func testUnsupportedTIFFCompressionFailsImmediatelyOnOpen() throws {

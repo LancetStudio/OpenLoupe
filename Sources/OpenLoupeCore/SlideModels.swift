@@ -145,6 +145,155 @@ public struct ChannelDisplaySetting: Identifiable, Hashable, Sendable {
     }
 }
 
+/// Real-time display adjustments for brightfield RGB slides (e.g., H&E or chromogenic IHC).
+/// Shared between Metal GPU shaders and CPU `SlideCompositor` exports for exact visual parity.
+public struct BrightfieldDisplaySetting: Equatable, Hashable, Sendable {
+    public static let brightnessRange: ClosedRange<Float> = -0.5...0.5
+    public static let contrastRange: ClosedRange<Float> = 0.5...2.0
+    public static let gammaRange: ClosedRange<Float> = 0.4...2.5
+    public static let saturationRange: ClosedRange<Float> = 0.0...2.0
+
+    public static let `default` = BrightfieldDisplaySetting()
+
+    /// Additive brightness offset in `[-0.5, 0.5]` (`0.0` = neutral).
+    public var brightness: Float
+    /// Contrast multiplier around mid-gray (`0.5`) in `[0.5, 2.0]` (`1.0` = neutral).
+    public var contrast: Float
+    /// Display gamma in `[0.4, 2.5]` (`1.0` = neutral; `> 1.0` brightens midtones, `< 1.0` darkens midtones while preserving pure white/black).
+    public var gamma: Float
+    /// Rec. 709 saturation multiplier in `[0.0, 2.0]` (`1.0` = neutral; `0.0` = grayscale).
+    public var saturation: Float
+    /// Whether to apply an embedded brightfield ICC color profile (TIFF Tag `34675` or container ICC) when present.
+    public var applyEmbeddedICCProfile: Bool
+
+    public init(
+        brightness: Float = 0.0,
+        contrast: Float = 1.0,
+        gamma: Float = 1.0,
+        saturation: Float = 1.0,
+        applyEmbeddedICCProfile: Bool = true
+    ) {
+        self.brightness = Self.clamp(brightness, to: Self.brightnessRange, fallback: 0.0)
+        self.contrast = Self.clamp(contrast, to: Self.contrastRange, fallback: 1.0)
+        self.gamma = Self.clamp(gamma, to: Self.gammaRange, fallback: 1.0)
+        self.saturation = Self.clamp(saturation, to: Self.saturationRange, fallback: 1.0)
+        self.applyEmbeddedICCProfile = applyEmbeddedICCProfile
+    }
+
+    private static func clamp(_ value: Float, to range: ClosedRange<Float>, fallback: Float) -> Float {
+        guard value.isFinite else { return fallback }
+        return min(max(value, range.lowerBound), range.upperBound)
+    }
+
+    public func clamped() -> BrightfieldDisplaySetting {
+        BrightfieldDisplaySetting(
+            brightness: brightness,
+            contrast: contrast,
+            gamma: gamma,
+            saturation: saturation,
+            applyEmbeddedICCProfile: applyEmbeddedICCProfile
+        )
+    }
+
+    public var isIdentityColorAdjustment: Bool {
+        abs(brightness) < 1e-4
+            && abs(contrast - 1.0) < 1e-4
+            && abs(gamma - 1.0) < 1e-4
+            && abs(saturation - 1.0) < 1e-4
+    }
+
+    public var isDefault: Bool {
+        isIdentityColorAdjustment && applyEmbeddedICCProfile
+    }
+
+    /// Transforms an sRGB-encoded normalized `[0, 1]` color matching `brightfieldTileFragment` in `SlideShaders.metal`.
+    @inlinable
+    public func apply(to rgb: SIMD3<Float>) -> SIMD3<Float> {
+        let s = clamped()
+        let clampedInput = simd_clamp(rgb, SIMD3<Float>(repeating: 0), SIMD3<Float>(repeating: 1))
+        if s.isIdentityColorAdjustment {
+            return clampedInput
+        }
+        var c = clampedInput
+        if abs(s.brightness) >= 1e-4 || abs(s.contrast - 1.0) >= 1e-4 {
+            c = (c - SIMD3<Float>(repeating: 0.5)) * s.contrast + SIMD3<Float>(repeating: 0.5 + s.brightness)
+            c = simd_clamp(c, SIMD3<Float>(repeating: 0), SIMD3<Float>(repeating: 1))
+        }
+        let invGamma = 1.0 / max(s.gamma, 0.05)
+        if abs(invGamma - 1.0) >= 0.001 {
+            c = SIMD3<Float>(powf(c.x, invGamma), powf(c.y, invGamma), powf(c.z, invGamma))
+        }
+        if abs(s.saturation - 1.0) >= 0.001 {
+            let luma = c.x * 0.2126 + c.y * 0.7152 + c.z * 0.0722
+            let gray = SIMD3<Float>(repeating: luma)
+            c = gray + (c - gray) * s.saturation
+            c = simd_clamp(c, SIMD3<Float>(repeating: 0), SIMD3<Float>(repeating: 1))
+        }
+        return c
+    }
+
+    /// Applies the brightfield color adjustment in place across an interleaved RGBA8 pixel buffer
+    /// using a precomputed 256-entry tone curve LUT for high-throughput 8K export parity.
+    public func applyInPlace(rgba: inout Data) {
+        let s = clamped()
+        guard !s.isIdentityColorAdjustment else { return }
+        let pixelCount = rgba.count / 4
+        guard pixelCount > 0 else { return }
+
+        let applyBC = abs(s.brightness) >= 1e-4 || abs(s.contrast - 1.0) >= 1e-4
+        let invGamma = 1.0 / max(s.gamma, 0.05)
+        let applyGamma = abs(invGamma - 1.0) >= 0.001
+        let applySat = abs(s.saturation - 1.0) >= 0.001
+
+        var toneLUT = [Float](repeating: 0, count: 256)
+        for i in 0..<256 {
+            var v = Float(i) / 255.0
+            if applyBC {
+                v = min(max((v - 0.5) * s.contrast + 0.5 + s.brightness, 0), 1)
+            }
+            if applyGamma {
+                v = powf(v, invGamma)
+            }
+            toneLUT[i] = v
+        }
+
+        if !applySat {
+            var byteLUT = [UInt8](repeating: 0, count: 256)
+            for i in 0..<256 {
+                byteLUT[i] = UInt8(clamping: Int((toneLUT[i] * 255.0).rounded()))
+            }
+            rgba.withUnsafeMutableBytes { raw in
+                guard let p = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                for i in 0..<pixelCount {
+                    let idx = i * 4
+                    p[idx] = byteLUT[Int(p[idx])]
+                    p[idx + 1] = byteLUT[Int(p[idx + 1])]
+                    p[idx + 2] = byteLUT[Int(p[idx + 2])]
+                }
+            }
+            return
+        }
+
+        let sat = s.saturation
+        rgba.withUnsafeMutableBytes { raw in
+            guard let p = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            for i in 0..<pixelCount {
+                let idx = i * 4
+                let r0 = toneLUT[Int(p[idx])]
+                let g0 = toneLUT[Int(p[idx + 1])]
+                let b0 = toneLUT[Int(p[idx + 2])]
+                let luma = r0 * 0.2126 + g0 * 0.7152 + b0 * 0.0722
+                let r = min(max(luma + (r0 - luma) * sat, 0), 1)
+                let g = min(max(luma + (g0 - luma) * sat, 0), 1)
+                let b = min(max(luma + (b0 - luma) * sat, 0), 1)
+                p[idx] = UInt8(clamping: Int((r * 255.0).rounded()))
+                p[idx + 1] = UInt8(clamping: Int((g * 255.0).rounded()))
+                p[idx + 2] = UInt8(clamping: Int((b * 255.0).rounded()))
+            }
+        }
+    }
+}
+
 public struct PyramidLevel: Identifiable, Hashable, Sendable {
     public var id: Int { index }
     public let index: Int
@@ -206,6 +355,8 @@ public struct SlideMetadata: Sendable {
     /// Background color normalized `[0, 1]` (white for brightfield, near-black for fluorescence).
     public let backgroundColor: SIMD3<Float>
     public let availableAssociatedImages: [AssociatedImageKind]
+    /// True when a brightfield slide carries an embedded ICC color profile (e.g. TIFF Tag `34675`) that can be toggled.
+    public let hasEmbeddedICCProfile: Bool
     public let properties: [String: String]
 
     public var baseWidth: Int { levels.first?.width ?? 1 }
@@ -234,6 +385,7 @@ public struct SlideMetadata: Sendable {
         micronsPerPixelY: Double? = nil,
         backgroundColor: SIMD3<Float>? = nil,
         availableAssociatedImages: [AssociatedImageKind] = [],
+        hasEmbeddedICCProfile: Bool = false,
         properties: [String: String] = [:]
     ) {
         self.title = title
@@ -247,6 +399,7 @@ public struct SlideMetadata: Sendable {
         self.micronsPerPixelY = micronsPerPixelY
         self.backgroundColor = backgroundColor ?? (colorMode == .fluorescenceMultiChannel ? SIMD3<Float>(0, 0, 0) : SIMD3<Float>(1, 1, 1))
         self.availableAssociatedImages = availableAssociatedImages
+        self.hasEmbeddedICCProfile = hasEmbeddedICCProfile
         self.properties = properties
     }
 }
@@ -377,11 +530,16 @@ public enum SlideError: LocalizedError, Sendable {
 public protocol SlideReader: AnyObject, Sendable {
     var metadata: SlideMetadata { get }
     func readTile(level: Int, col: Int, row: Int, planeGroup: Int) async throws -> DecodedTile?
+    func readTile(level: Int, col: Int, row: Int, planeGroup: Int, applyEmbeddedICCProfile: Bool) async throws -> DecodedTile?
     func readAssociatedImage(_ kind: AssociatedImageKind) async throws -> CGImage?
     func purgeDecodedImages() async
 }
 
 public extension SlideReader {
+    func readTile(level: Int, col: Int, row: Int, planeGroup: Int, applyEmbeddedICCProfile: Bool) async throws -> DecodedTile? {
+        try await readTile(level: level, col: col, row: row, planeGroup: planeGroup)
+    }
+
     func purgeDecodedImages() async {}
 
     /// Picks the best pyramid level whose downsample is <= requested downsample (or coarsest available).

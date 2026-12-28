@@ -91,6 +91,7 @@ public final class SlideDocumentController {
     public private(set) var metadata: SlideMetadata?
     public private(set) var tileCache = TileCache(maxBytes: SlideStorage.cacheBytes)
     public var channelSettings: [ChannelDisplaySetting] = []
+    public private(set) var brightfieldSettings: BrightfieldDisplaySetting = .default
     public var viewport = SlideViewportState()
     /// Scale-only observable mirror of `viewport.scale` so scale-only HUD leaves do not re-evaluate during 120 Hz panning.
     public private(set) var viewportScale: Double = 1.0
@@ -110,6 +111,7 @@ public final class SlideDocumentController {
     public var isGPUViewportBudgetConstrained: Bool = false
 
     public private(set) var overviewImage: CGImage?
+    public private(set) var rawBrightfieldOverviewImage: CGImage?
     public private(set) var overviewLoadFailed = false
     public private(set) var associatedImages: [AssociatedImageKind: CGImage] = [:]
     public private(set) var isLoading = false
@@ -188,6 +190,8 @@ public final class SlideDocumentController {
     }
     /// Incremented whenever the active slide changes so Metal view discards old GPU textures.
     public private(set) var slideGeneration: UInt64 = 0
+    /// Incremented when brightfield decoded-tile inputs change (e.g. toggling embedded ICC profile) without changing slides.
+    public private(set) var brightfieldTileGeneration: UInt64 = 0
     /// Incremented when floating controls finish text editing so macOS restores keyboard focus to the canvas.
     public private(set) var canvasFocusRequestTick: UInt64 = 0
     /// Currently soloed channel ID, if any (observable so UI & VoiceOver reflect solo state).
@@ -226,9 +230,17 @@ public final class SlideDocumentController {
     @ObservationIgnored private var pendingSecurityScopedTokens: [(requestID: UInt64?, intentID: UInt64, isCompanion: Bool, token: SecurityScopedToken)] = []
     private static let customChannelNamesDefaultsKey = "OpenLoupe.CustomChannelNames.v1"
 
+    public enum BrightfieldAdjustmentParameter: Equatable, Sendable {
+        case brightness
+        case contrast
+        case gamma
+        case saturation
+    }
+
     private enum ActiveChannelSliderDrag {
         case levels(channelID: Int, initialMin: Float, initialMax: Float, generation: UInt64)
         case gamma(channelID: Int, initialGamma: Float, generation: UInt64)
+        case brightfield(parameter: BrightfieldAdjustmentParameter, initial: BrightfieldDisplaySetting, generation: UInt64)
     }
 
     private struct ChannelLevelDelta: Equatable {
@@ -261,10 +273,11 @@ public final class SlideDocumentController {
         case color(channelID: Int, initialColor: SIMD3<Float>, generation: UInt64, task: Task<Void, Never>)
         case levels(channelID: Int, initialMin: Float, initialMax: Float, generation: UInt64, task: Task<Void, Never>)
         case gamma(channelID: Int, initialGamma: Float, generation: UInt64, task: Task<Void, Never>)
+        case brightfield(parameter: BrightfieldAdjustmentParameter, initial: BrightfieldDisplaySetting, generation: UInt64, task: Task<Void, Never>)
 
         var task: Task<Void, Never> {
             switch self {
-            case .color(_, _, _, let t), .levels(_, _, _, _, let t), .gamma(_, _, _, let t):
+            case .color(_, _, _, let t), .levels(_, _, _, _, let t), .gamma(_, _, _, let t), .brightfield(_, _, _, let t):
                 return t
             }
         }
@@ -572,7 +585,9 @@ public final class SlideDocumentController {
     public func retryTileDecoding() {
         tileDecodeErrorContent = nil
         tileDecodeRetryTick &+= 1
-        if overviewImage == nil, let reader {
+        let needsOverview = overviewImage == nil
+            || (metadata?.colorMode == .brightfieldRGB && rawBrightfieldOverviewImage == nil)
+        if needsOverview, let reader {
             overviewLoadFailed = false
             loadOverview(for: reader, generation: slideGeneration)
         }
@@ -788,16 +803,19 @@ public final class SlideDocumentController {
                 self.reader = openedReader
                 self.metadata = openedReader.metadata
                 self.channelSettings = nextSettings
+                self.brightfieldSettings = .default
                 self.soloBackupVisibility = nil
                 self.soloedChannelID = nil
                 self.overviewImage = nil
+                self.rawBrightfieldOverviewImage = nil
                 self.overviewLoadFailed = false
                 self.tileDecodeErrorContent = nil
                 self.associatedImages = [:]
                 self.isGPUViewportBudgetConstrained = false
                 self.isFittedToWindow = false
                 self.slideGeneration &+= 1
-                self.inspectorTab = nextShowInspector ? .channels : .info
+                self.brightfieldTileGeneration &+= 1
+                self.inspectorTab = .channels
                 self.showInspector = nextShowInspector
                 #if os(iOS)
                 self.showHUD = true
@@ -926,10 +944,12 @@ public final class SlideDocumentController {
         reader = nil
         metadata = nil
         channelSettings = []
+        brightfieldSettings = .default
         channelNameKey = nil
         soloBackupVisibility = nil
         soloedChannelID = nil
         overviewImage = nil
+        rawBrightfieldOverviewImage = nil
         overviewLoadFailed = false
         tileDecodeErrorContent = nil
         associatedImages = [:]
@@ -939,6 +959,7 @@ public final class SlideDocumentController {
         let oldCache = self.tileCache
         self.tileCache = TileCache(maxBytes: SlideStorage.cacheBytes)
         slideGeneration &+= 1
+        brightfieldTileGeneration &+= 1
         requestRender()
         Task { await oldCache.removeAll() }
     }
@@ -1233,6 +1254,14 @@ public final class SlideDocumentController {
                    abs(ch.gamma - initialGamma) > 1e-6 {
                     registerChannelGammaUndo(id: channelID, previousGamma: initialGamma, generation: gen)
                 }
+            case .brightfield(_, let initial, let gen):
+                if gen == slideGeneration, brightfieldSettings != initial {
+                    registerBrightfieldUndo(
+                        previous: initial,
+                        actionName: OpenLoupeLocalization.string("Adjust Brightfield Display"),
+                        generation: gen
+                    )
+                }
             }
         }
         guard let pending = pendingCoalescedUndo else { return }
@@ -1259,6 +1288,13 @@ public final class SlideDocumentController {
                   let ch = channelSettings.first(where: { $0.id == channelID }),
                   abs(ch.gamma - initialGamma) > 1e-6 else { return }
             registerChannelGammaUndo(id: channelID, previousGamma: initialGamma, generation: gen)
+        case .brightfield(_, let initial, let gen, _):
+            guard gen == slideGeneration, brightfieldSettings != initial else { return }
+            registerBrightfieldUndo(
+                previous: initial,
+                actionName: OpenLoupeLocalization.string("Adjust Brightfield Display"),
+                generation: gen
+            )
         }
     }
 
@@ -1853,6 +1889,165 @@ public final class SlideDocumentController {
         refreshOverviewForCurrentChannels()
     }
 
+    // MARK: - Brightfield RGB Display Adjustments & Synchronous Undo/Redo
+
+    private func registerBrightfieldUndo(
+        previous: BrightfieldDisplaySetting,
+        actionName: String,
+        generation: UInt64
+    ) {
+        registerSynchronousUndo(generation: generation, actionName: actionName) { target in
+            target.applyBrightfieldSettings(previous, actionName: actionName)
+        }
+    }
+
+    private func applyBrightfieldSettings(_ target: BrightfieldDisplaySetting, actionName: String) {
+        flushPendingCoalescedUndo()
+        guard metadata?.colorMode == .brightfieldRGB else { return }
+        let clamped = target.clamped()
+        let previous = brightfieldSettings
+        guard previous != clamped else { return }
+        let gen = slideGeneration
+        let iccChanged = (previous.applyEmbeddedICCProfile != clamped.applyEmbeddedICCProfile)
+        brightfieldSettings = clamped
+
+        if iccChanged {
+            invalidateBrightfieldTileCacheAndReloadOverview()
+        } else {
+            refreshBrightfieldOverview()
+        }
+        requestRender()
+        registerBrightfieldUndo(previous: previous, actionName: actionName, generation: gen)
+    }
+
+    public func beginBrightfieldDisplayDrag(parameter: BrightfieldAdjustmentParameter) {
+        guard !isLoading, metadata?.colorMode == .brightfieldRGB else { return }
+        let gen = slideGeneration
+        if case .brightfield(let existingParam, let prevInitial, let existingGen, let existingTask) = pendingCoalescedUndo,
+           existingParam == parameter, existingGen == gen {
+            existingTask.cancel()
+            pendingCoalescedUndo = nil
+            activeSliderDrag = .brightfield(parameter: parameter, initial: prevInitial, generation: gen)
+            return
+        }
+        flushPendingCoalescedUndo()
+        activeSliderDrag = .brightfield(parameter: parameter, initial: brightfieldSettings, generation: gen)
+    }
+
+    public func updateBrightfieldDisplayLive(
+        parameter: BrightfieldAdjustmentParameter,
+        value: Float
+    ) {
+        guard !isLoading, metadata?.colorMode == .brightfieldRGB else { return }
+        let current = brightfieldSettings
+        let next = BrightfieldDisplaySetting(
+            brightness: parameter == .brightness ? value : current.brightness,
+            contrast: parameter == .contrast ? value : current.contrast,
+            gamma: parameter == .gamma ? value : current.gamma,
+            saturation: parameter == .saturation ? value : current.saturation,
+            applyEmbeddedICCProfile: current.applyEmbeddedICCProfile
+        )
+        guard next != current else { return }
+
+        let gen = slideGeneration
+        if case .brightfield(let dragParam, _, let dragGen) = activeSliderDrag,
+           dragParam == parameter, dragGen == gen {
+            brightfieldSettings = next
+            requestRender()
+            refreshBrightfieldOverview()
+            return
+        }
+
+        let initialSetting: BrightfieldDisplaySetting
+        if case .brightfield(let existingParam, let prevInitial, let existingGen, let existingTask) = pendingCoalescedUndo,
+           existingParam == parameter, existingGen == gen {
+            existingTask.cancel()
+            initialSetting = prevInitial
+        } else {
+            flushPendingCoalescedUndo()
+            initialSetting = current
+        }
+
+        brightfieldSettings = next
+        requestRender()
+        refreshBrightfieldOverview()
+
+        let task = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard let self, !Task.isCancelled else { return }
+            self.flushPendingCoalescedUndo()
+        }
+        pendingCoalescedUndo = .brightfield(parameter: parameter, initial: initialSetting, generation: gen, task: task)
+    }
+
+    public func endBrightfieldDisplayDrag(parameter: BrightfieldAdjustmentParameter) {
+        guard case .brightfield(let dragParam, let initial, let dragGen) = activeSliderDrag,
+              dragParam == parameter else { return }
+        activeSliderDrag = nil
+        guard dragGen == slideGeneration, brightfieldSettings != initial else { return }
+        registerBrightfieldUndo(
+            previous: initial,
+            actionName: OpenLoupeLocalization.string("Adjust Brightfield Display"),
+            generation: dragGen
+        )
+    }
+
+    public func setBrightfieldEmbeddedICCEnabled(_ enabled: Bool) {
+        guard !isLoading, metadata?.colorMode == .brightfieldRGB else { return }
+        var next = brightfieldSettings
+        next.applyEmbeddedICCProfile = enabled
+        applyBrightfieldSettings(
+            next,
+            actionName: OpenLoupeLocalization.string("Toggle Embedded ICC Profile")
+        )
+    }
+
+    public func resetBrightfieldSettings() {
+        guard !isLoading, metadata?.colorMode == .brightfieldRGB else { return }
+        applyBrightfieldSettings(
+            .default,
+            actionName: OpenLoupeLocalization.string("Reset Brightfield Display")
+        )
+    }
+
+    private func invalidateBrightfieldTileCacheAndReloadOverview() {
+        let oldCache = tileCache
+        tileCache = TileCache(maxBytes: SlideStorage.cacheBytes)
+        Task { await oldCache.removeAll() }
+        brightfieldTileGeneration &+= 1
+        rawBrightfieldOverviewImage = nil
+        overviewImage = nil
+        overviewLoadFailed = false
+        if let reader {
+            loadOverview(for: reader, generation: slideGeneration)
+        }
+    }
+
+    private func refreshBrightfieldOverview() {
+        guard metadata?.colorMode == .brightfieldRGB,
+              let raw = rawBrightfieldOverviewImage else { return }
+        let target = brightfieldSettings.clamped()
+        if target.isIdentityColorAdjustment {
+            overviewTask?.cancel()
+            overviewImage = raw
+            return
+        }
+        let gen = slideGeneration
+        let bfTileGen = brightfieldTileGeneration
+        overviewTask?.cancel()
+        overviewTask = Task {
+            try? await Task.sleep(for: .milliseconds(32))
+            guard !Task.isCancelled, gen == self.slideGeneration, bfTileGen == self.brightfieldTileGeneration else { return }
+            let adjusted = try? await Self.runCancellableDetached(priority: .userInitiated) {
+                SlideCompositor.applyBrightfieldDisplay(target, to: raw)
+            }
+            guard !Task.isCancelled, gen == self.slideGeneration, bfTileGen == self.brightfieldTileGeneration else { return }
+            if let adjusted {
+                self.overviewImage = adjusted
+            }
+        }
+    }
+
     public func requestRender() {
         canvasRenderHook?()
     }
@@ -1861,23 +2056,47 @@ public final class SlideDocumentController {
 
     private func loadOverview(for reader: any SlideReader, generation: UInt64) {
         let settings = channelSettings
+        let isBrightfield = (reader.metadata.colorMode == .brightfieldRGB)
+        let rawBrightfield = BrightfieldDisplaySetting(applyEmbeddedICCProfile: brightfieldSettings.applyEmbeddedICCProfile)
+        let bfTileGen = brightfieldTileGeneration
         overviewLoadFailed = false
         overviewTask?.cancel()
         overviewTask = Task {
             do {
                 let overview = try await Self.runCancellableDetached(priority: .utility) {
-                    try await SlideCompositor.renderOverview(reader: reader, channelSettings: settings, maxDimension: 512)
+                    try await SlideCompositor.renderOverview(
+                        reader: reader,
+                        channelSettings: settings,
+                        brightfieldSettings: rawBrightfield,
+                        maxDimension: 512
+                    )
                 }
-                guard !Task.isCancelled, generation == self.slideGeneration else { return }
-                self.overviewImage = overview
+                guard !Task.isCancelled,
+                      generation == self.slideGeneration,
+                      (!isBrightfield || bfTileGen == self.brightfieldTileGeneration) else { return }
+                if isBrightfield {
+                    self.rawBrightfieldOverviewImage = overview
+                    if let overview {
+                        let currentBF = self.brightfieldSettings.clamped()
+                        self.overviewImage = currentBF.isIdentityColorAdjustment
+                            ? overview
+                            : (SlideCompositor.applyBrightfieldDisplay(currentBF, to: overview) ?? overview)
+                    } else {
+                        self.overviewImage = nil
+                    }
+                } else {
+                    self.overviewImage = overview
+                }
                 self.overviewLoadFailed = (overview == nil)
-                if overview != nil, self.metadata?.colorMode == .brightfieldRGB {
+                if overview != nil, isBrightfield {
                     self.requestRender()
                 }
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled, generation == self.slideGeneration else { return }
+                guard !Task.isCancelled,
+                      generation == self.slideGeneration,
+                      (!isBrightfield || bfTileGen == self.brightfieldTileGeneration) else { return }
                 self.overviewLoadFailed = true
             }
         }

@@ -100,7 +100,8 @@ public enum ImageCodec {
     public static func decodeToRGBA8(
         _ data: Data,
         convertRawJ2KYCbCr: Bool = false,
-        targetColorSpace: CGColorSpace? = nil
+        targetColorSpace: CGColorSpace? = nil,
+        ignoreEmbeddedColorSpace: Bool = false
     ) throws -> (width: Int, height: Int, rgba: Data) {
         let decodeInput = (data.count >= 4 && data[data.startIndex] == 0xFF && data[data.startIndex + 1] == 0x4F)
             ? wrapRawJ2KInJP2(data, isYCbCr: convertRawJ2KYCbCr)
@@ -110,7 +111,11 @@ public enum ImageCodec {
                 OpenLoupeLocalization.format("Unable to decode compressed tile (%lld bytes).", Int64(data.count))
             )
         }
-        return try extractRGBA8(from: cgImage, targetColorSpace: targetColorSpace)
+        return try extractRGBA8(
+            from: cgImage,
+            targetColorSpace: targetColorSpace,
+            ignoreEmbeddedColorSpace: ignoreEmbeddedColorSpace
+        )
     }
 
     /// Detects whether a JPEG, JP2, or PNG container embeds its own ICC color profile so callers
@@ -135,9 +140,9 @@ public enum ImageCodec {
                 }
                 guard i + 4 <= end else { break }
                 let segLen = (Int(data[i + 2]) << 8) | Int(data[i + 3])
-                guard segLen >= 2, i + 2 + segLen <= end else { break }
-                if mk == 0xE2 && segLen >= 16 {
-                    // "ICC_PROFILE\0"
+                guard segLen >= 2 else { break }
+                if mk == 0xE2 && segLen >= 16 && i + 16 <= end {
+                    // "ICC_PROFILE\0" (match even when probing a bounded header prefix shorter than segLen)
                     let sig: [UInt8] = [0x49, 0x43, 0x43, 0x5F, 0x50, 0x52, 0x4F, 0x46, 0x49, 0x4C, 0x45, 0x00]
                     var matched = true
                     for k in 0..<sig.count where data[i + 4 + k] != sig[k] {
@@ -146,6 +151,7 @@ public enum ImageCodec {
                     }
                     if matched { return true }
                 }
+                guard i + 2 + segLen <= end else { break }
                 i += 2 + segLen
             }
             return false
@@ -155,24 +161,43 @@ public enum ImageCodec {
         if data[s] == 0x00 && data[s + 1] == 0x00 && data[s + 2] == 0x00 && data[s + 3] == 0x0C &&
             data[s + 4] == 0x6A && data[s + 5] == 0x50 && data[s + 6] == 0x20 && data[s + 7] == 0x20 {
             func scanBoxes(from startPos: Int, to limit: Int, depth: Int) -> Bool {
-                guard depth < 3 else { return false }
+                guard depth < 4 else { return false }
                 var p = startPos
                 while p + 8 <= limit {
-                    let len = (Int(data[p]) << 24) | (Int(data[p + 1]) << 16) | (Int(data[p + 2]) << 8) | Int(data[p + 3])
-                    let boxEnd = (len == 0) ? limit : p + len
-                    guard len == 0 || (len >= 8 && boxEnd <= limit) else { break }
+                    let rawLen = (UInt64(data[p]) << 24)
+                        | (UInt64(data[p + 1]) << 16)
+                        | (UInt64(data[p + 2]) << 8)
+                        | UInt64(data[p + 3])
                     let b0 = data[p + 4], b1 = data[p + 5], b2 = data[p + 6], b3 = data[p + 7]
+                    let headerSize: Int
+                    let boxEnd: Int?
+                    if rawLen == 0 {
+                        headerSize = 8
+                        boxEnd = limit
+                    } else if rawLen == 1 {
+                        guard p + 16 <= limit else { break }
+                        var xl: UInt64 = 0
+                        for k in 0..<8 { xl = (xl << 8) | UInt64(data[p + 8 + k]) }
+                        guard xl >= 16 else { break }
+                        headerSize = 16
+                        boxEnd = (xl <= UInt64(limit - p)) ? (p + Int(xl)) : nil
+                    } else {
+                        guard rawLen >= 8 else { break }
+                        headerSize = 8
+                        boxEnd = (rawLen <= UInt64(limit - p)) ? (p + Int(rawLen)) : nil
+                    }
+                    let effectiveEnd = boxEnd ?? limit
                     // 'colr': METH == 2 (Restricted ICC) or 3 (Any ICC)
-                    if b0 == 0x63 && b1 == 0x6F && b2 == 0x6C && b3 == 0x72 && p + 9 <= boxEnd {
-                        let meth = data[p + 8]
+                    if b0 == 0x63 && b1 == 0x6F && b2 == 0x6C && b3 == 0x72 && p + headerSize + 1 <= effectiveEnd {
+                        let meth = data[p + headerSize]
                         if meth == 2 || meth == 3 { return true }
                     }
                     // 'jp2h' superbox
                     if b0 == 0x6A && b1 == 0x70 && b2 == 0x32 && b3 == 0x68 {
-                        if scanBoxes(from: p + 8, to: boxEnd, depth: depth + 1) { return true }
+                        if scanBoxes(from: p + headerSize, to: effectiveEnd, depth: depth + 1) { return true }
                     }
-                    if boxEnd <= p { break }
-                    p = boxEnd
+                    guard let nextPos = boxEnd, nextPos > p else { break }
+                    p = nextPos
                 }
                 return false
             }
@@ -530,14 +555,26 @@ public enum ImageCodec {
 
     public static func extractRGBA8(
         from cgImage: CGImage,
-        targetColorSpace: CGColorSpace? = nil
+        targetColorSpace: CGColorSpace? = nil,
+        ignoreEmbeddedColorSpace: Bool = false
     ) throws -> (width: Int, height: Int, rgba: Data) {
         let w = cgImage.width
         let h = cgImage.height
         guard w > 0, h > 0 else {
             throw SlideError.decodingFailure(OpenLoupeLocalization.string("Decoded image tile is empty."))
         }
-        let colorSpace = targetColorSpace ?? CGColorSpaceCreateDeviceRGB()
+        let deviceRGB = CGColorSpaceCreateDeviceRGB()
+        let drawImage: CGImage
+        let colorSpace: CGColorSpace
+        if ignoreEmbeddedColorSpace,
+           cgImage.colorSpace?.model == .rgb,
+           let stripped = cgImage.copy(colorSpace: deviceRGB) {
+            drawImage = stripped
+            colorSpace = deviceRGB
+        } else {
+            drawImage = cgImage
+            colorSpace = targetColorSpace ?? deviceRGB
+        }
         var rgba = Data(count: w * h * 4)
         let ok = rgba.withUnsafeMutableBytes { ptr -> Bool in
             guard let base = ptr.baseAddress else { return false }
@@ -552,7 +589,7 @@ public enum ImageCodec {
                 bitmapInfo: bitmapInfo
             ) else { return false }
             ctx.interpolationQuality = .none
-            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+            ctx.draw(drawImage, in: CGRect(x: 0, y: 0, width: w, height: h))
             return true
         }
         guard ok else {
