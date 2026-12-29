@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   build-and-test:
@@ -23,6 +24,22 @@ jobs:
             -scheme OpenLoupe \
             -configuration Release \
             -destination 'generic/platform=macOS' \
+            OPENLOUPE_CHANNEL=github \
+            PRODUCT_BUNDLE_IDENTIFIER=org.openloupe.OpenLoupe \
+            CODE_SIGNING_ALLOWED=NO \
+            $ICON_ARG \
+            build
+      - name: Build OpenLoupe iOS Simulator app (unsigned)
+        run: |
+          ICON_ARG=""
+          if ! xcrun --find ictool >/dev/null 2>&1; then
+            ICON_ARG="ASSETCATALOG_COMPILER_APPICON_NAME=AppIcon"
+          fi
+          xcodebuild \
+            -project OpenLoupe.xcodeproj \
+            -scheme OpenLoupe \
+            -configuration Release \
+            -destination 'generic/platform=iOS Simulator' \
             OPENLOUPE_CHANNEL=github \
             PRODUCT_BUNDLE_IDENTIFIER=org.openloupe.OpenLoupe \
             CODE_SIGNING_ALLOWED=NO \
