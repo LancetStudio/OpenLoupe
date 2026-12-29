@@ -1216,10 +1216,12 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
             fallbackOverviewLevel = nil
         }
 
-        // For single-level giant brightfield slides (no coarser pyramid levels), keep a bounded GPU overview
-        // fallback texture (never used in fluorescence additive blending, which would double-add brightness).
+        // Keep a bounded GPU overview fallback texture for brightfield slides whenever there is no
+        // single-tile coarse pyramid level (covers both single-level slides and non-integer coarse ratios
+        // without flashing white; never used in fluorescence additive blending).
         let brightfieldOverviewTex: MTLTexture?
-        if meta.colorMode == .brightfieldRGB && fallbackOverviewLevel == nil {
+        if meta.colorMode == .brightfieldRGB &&
+            (fallbackOverviewLevel == nil || (fallbackOverviewLevel!.tilesX * fallbackOverviewLevel!.tilesY) > 1) {
             brightfieldOverviewTex = ensureBrightfieldOverviewTexture()
         } else {
             brightfieldOverviewTex = nil
@@ -1322,10 +1324,12 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                     guard validW > 0, validH > 0 else { continue }
 
                     let key = TileKey(level: level.index, col: col, row: row, planeGroup: 0)
-                    let resolved = resolveTextureOrAncestor(
+                    let resolvedPieces = resolveTextureOrAncestorPieces(
                         targetKey: key,
                         packIndex: 0,
                         targetLevel: level,
+                        tx: tx,
+                        ty: ty,
                         validW: validW,
                         validH: validH,
                         pixelsPerLevel0: pixelsPerLevel0,
@@ -1334,45 +1338,42 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                         generation: generation
                     )
 
-                    let drawTex: MTLTexture
-                    let uvRect: SIMD4<Float>
-                    let texelScale: Float
-                    if let hit = resolved {
-                        drawTex = hit.0
-                        uvRect = hit.1
-                        texelScale = hit.2
+                    let piecesToDraw: [(Double, Double, Double, Double, MTLTexture, SIMD4<Float>, Float)]
+                    if let hits = resolvedPieces, !hits.isEmpty {
+                        piecesToDraw = hits
                     } else if !emptyKeys.contains(key), let ovTex = brightfieldOverviewTex {
-                        // Single-level giant brightfield fallback: only covers unconfirmed/unloaded/out-of-budget cells,
+                        // Bounded brightfield overview fallback: only covers unconfirmed/unloaded/out-of-budget cells,
                         // never bleeding through confirmed empty tiles.
                         let u0 = Float(min(max(tx / Double(max(1, level.width)), 0.0), 1.0))
                         let v0 = Float(min(max(ty / Double(max(1, level.height)), 0.0), 1.0))
                         let uw = Float(min(max(validW / Double(max(1, level.width)), 0.0), 1.0 - Double(u0)))
                         let vh = Float(min(max(validH / Double(max(1, level.height)), 0.0), 1.0 - Double(v0)))
-                        drawTex = ovTex
-                        uvRect = SIMD4<Float>(u0, v0, uw, vh)
-                        texelScale = Float((Double(level.width) / Double(max(1, ovTex.width))) * renderScale)
+                        let scaleOv = Float((Double(level.width) / Double(max(1, ovTex.width))) * renderScale)
+                        piecesToDraw = [(tx, ty, validW, validH, ovTex, SIMD4<Float>(u0, v0, uw, vh), scaleOv)]
                     } else {
                         continue
                     }
 
-                    let screenRect = tileScreenRect(
-                        tx: tx, ty: ty, validW: validW, validH: validH,
-                        lx0: renderLX0, ly0: renderLY0, scale: renderScale, scaleY: renderScaleY
-                    )
-                    var vu = TileVertexUniforms(tileRect: screenRect, uvRect: uvRect, viewportSize: viewportSizeVec)
-                    let uvBounds = SIMD4<Float>(uvRect.x, uvRect.y, uvRect.x + uvRect.z, uvRect.y + uvRect.w)
-                    var bu = BrightfieldUniforms(
-                        uvBounds: uvBounds,
-                        texelScale: texelScale,
-                        brightness: bf.brightness,
-                        contrast: bf.contrast,
-                        invGamma: bfInvGamma,
-                        saturation: bf.saturation
-                    )
-                    encoder.setVertexBytes(&vu, length: MemoryLayout<TileVertexUniforms>.stride, index: 0)
-                    encoder.setFragmentBytes(&bu, length: MemoryLayout<BrightfieldUniforms>.stride, index: 0)
-                    encoder.setFragmentTexture(drawTex, index: 0)
-                    encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
+                    for (subTX, subTY, subW, subH, drawTex, uvRect, texelScale) in piecesToDraw {
+                        let screenRect = tileScreenRect(
+                            tx: subTX, ty: subTY, validW: subW, validH: subH,
+                            lx0: renderLX0, ly0: renderLY0, scale: renderScale, scaleY: renderScaleY
+                        )
+                        var vu = TileVertexUniforms(tileRect: screenRect, uvRect: uvRect, viewportSize: viewportSizeVec)
+                        let uvBounds = SIMD4<Float>(uvRect.x, uvRect.y, uvRect.x + uvRect.z, uvRect.y + uvRect.w)
+                        var bu = BrightfieldUniforms(
+                            uvBounds: uvBounds,
+                            texelScale: texelScale,
+                            brightness: bf.brightness,
+                            contrast: bf.contrast,
+                            invGamma: bfInvGamma,
+                            saturation: bf.saturation
+                        )
+                        encoder.setVertexBytes(&vu, length: MemoryLayout<TileVertexUniforms>.stride, index: 0)
+                        encoder.setFragmentBytes(&bu, length: MemoryLayout<BrightfieldUniforms>.stride, index: 0)
+                        encoder.setFragmentTexture(drawTex, index: 0)
+                        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
+                    }
                 }
             }
         } else {
@@ -1406,9 +1407,9 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                         activeChannels: activeChannels
                     )
 
-                    let drawsToIssue: [(ChannelDisplaySetting, Int, MTLTexture, SIMD4<Float>, Float)]
+                    let drawsToIssue: [(Double, Double, Double, Double, ChannelDisplaySetting, Int, MTLTexture, SIMD4<Float>, Float)]
                     if let completeTarget = targetDraws {
-                        drawsToIssue = completeTarget
+                        drawsToIssue = completeTarget.map { (tx, ty, validW, validH, $0.0, $0.1, $0.2, $0.3, $0.4) }
                     } else {
                         // Schedule missing admitted target plane groups for this cell.
                         for g in neededGroups {
@@ -1443,7 +1444,11 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                         }
                     }
 
-                    for (setting, subComponent, tex, uvRect, texelScale) in drawsToIssue {
+                    for (subTX, subTY, subW, subH, setting, subComponent, tex, uvRect, texelScale) in drawsToIssue {
+                        let pieceRect = tileScreenRect(
+                            tx: subTX, ty: subTY, validW: subW, validH: subH,
+                            lx0: renderLX0, ly0: renderLY0, scale: renderScale, scaleY: renderScaleY
+                        )
                         let baseColor = SIMD4<Float>(setting.color.x, setting.color.y, setting.color.z, 0)
                         let minLevel = setting.minLevel
                         let invRange = 1.0 / max(setting.maxLevel - setting.minLevel, 1e-5)
@@ -1461,7 +1466,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                             texelScale: texelScale,
                             componentIndex: compIdx
                         )
-                        var vu = TileVertexUniforms(tileRect: screenRect, uvRect: uvRect, viewportSize: viewportSizeVec)
+                        var vu = TileVertexUniforms(tileRect: pieceRect, uvRect: uvRect, viewportSize: viewportSizeVec)
                         encoder.setVertexBytes(&vu, length: MemoryLayout<TileVertexUniforms>.stride, index: 0)
                         encoder.setFragmentBytes(&fu, length: MemoryLayout<FluorescenceUniforms>.stride, index: 0)
                         encoder.setFragmentTexture(tex, index: 0)
@@ -1529,7 +1534,8 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
     }
 
     /// Finds the closest coarser pyramid level where every active channel covering `(col, row)` is
-    /// either resident in GPU memory or confirmed empty, returning consistent same-level draws.
+    /// either resident in GPU memory or confirmed empty, returning clipped sub-pieces even when the
+    /// target cell straddles multiple ancestor tiles on non-integer pyramid scale ratios.
     private func resolveAtomicFluorescenceCellFromAncestor(
         col: Int,
         row: Int,
@@ -1539,7 +1545,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         pixelsPerLevel0: Double,
         meta: SlideMetadata,
         activeChannels: [(SlideChannel, ChannelDisplaySetting)]
-    ) -> [(ChannelDisplaySetting, Int, MTLTexture, SIMD4<Float>, Float)]? {
+    ) -> [(Double, Double, Double, Double, ChannelDisplaySetting, Int, MTLTexture, SIMD4<Float>, Float)]? {
         guard (targetLevel.index + 1) < meta.levels.count else { return nil }
         let tileL0X0 = Double(col * targetLevel.tileWidth) * targetLevel.downsample
         let tileL0Y0 = Double(row * targetLevel.tileHeight) * targetLevel.downsampleY
@@ -1550,42 +1556,65 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
             let ancLevel = meta.levels[ancIdx]
             let ax0 = tileL0X0 / ancLevel.downsample
             let ay0 = tileL0Y0 / ancLevel.downsampleY
-            let aw = tileL0W / ancLevel.downsample
-            let ah = tileL0H / ancLevel.downsampleY
-            let ancCol = Int(floor(ax0 / Double(ancLevel.tileWidth)))
-            let ancRow = Int(floor(ay0 / Double(ancLevel.tileHeight)))
+            let ax1 = (tileL0X0 + tileL0W) / ancLevel.downsample
+            let ay1 = (tileL0Y0 + tileL0H) / ancLevel.downsampleY
+            let ancTW = Double(ancLevel.tileWidth)
+            let ancTH = Double(ancLevel.tileHeight)
+            let ancColMin = max(0, Int(floor(ax0 / ancTW)))
+            let ancColMax = min(ancLevel.tilesX - 1, Int(floor(max(ax0, ax1 - 1e-4) / ancTW)))
+            let ancRowMin = max(0, Int(floor(ay0 / ancTH)))
+            let ancRowMax = min(ancLevel.tilesY - 1, Int(floor(max(ay0, ay1 - 1e-4) / ancTH)))
+            guard ancColMin <= ancColMax, ancRowMin <= ancRowMax,
+                  (ancColMax - ancColMin + 1) * (ancRowMax - ancRowMin + 1) <= 4 else {
+                continue
+            }
             let texelScale = Float(ancLevel.downsample * pixelsPerLevel0)
 
             var complete = true
-            var draws: [(ChannelDisplaySetting, Int, MTLTexture, SIMD4<Float>, Float)] = []
-            draws.reserveCapacity(activeChannels.count)
+            var draws: [(Double, Double, Double, Double, ChannelDisplaySetting, Int, MTLTexture, SIMD4<Float>, Float)] = []
+            draws.reserveCapacity(activeChannels.count * 2)
 
-            for (ch, setting) in activeChannels {
-                let ancKey = TileKey(level: ancIdx, col: ancCol, row: ancRow, planeGroup: ch.planeGroup)
-                if emptyKeys.contains(ancKey) {
-                    continue
-                }
-                let packIndex = ch.componentIndex / 4
-                let ancGPUKey = GPUTextureKey(tile: ancKey, packIndex: packIndex)
-                guard var entry = gpuTextures[ancGPUKey] else {
-                    complete = false
-                    break
-                }
-                textureTick &+= 1
-                entry.stamp = textureTick
-                gpuTextures[ancGPUKey] = entry
+            outer: for ancRow in ancRowMin...ancRowMax {
+                let subAY0 = max(ay0, Double(ancRow) * ancTH)
+                let subAY1 = min(ay1, Double(ancRow + 1) * ancTH)
+                guard subAY1 > subAY0 + 1e-5 else { continue }
+                let subTY = subAY0 * ancLevel.downsampleY / targetLevel.downsampleY
+                let subTH = (subAY1 - subAY0) * ancLevel.downsampleY / targetLevel.downsampleY
+                for ancCol in ancColMin...ancColMax {
+                    let subAX0 = max(ax0, Double(ancCol) * ancTW)
+                    let subAX1 = min(ax1, Double(ancCol + 1) * ancTW)
+                    guard subAX1 > subAX0 + 1e-5 else { continue }
+                    let subTX = subAX0 * ancLevel.downsample / targetLevel.downsample
+                    let subTW = (subAX1 - subAX0) * ancLevel.downsample / targetLevel.downsample
 
-                let texW = Double(max(1, entry.texture.width))
-                let texH = Double(max(1, entry.texture.height))
-                let u0 = Float((ax0 - Double(ancCol * ancLevel.tileWidth)) / texW)
-                let v0 = Float((ay0 - Double(ancRow * ancLevel.tileHeight)) / texH)
-                let uw = Float(aw / texW)
-                let vh = Float(ah / texH)
-                let clampedU0 = min(max(u0, 0), 1)
-                let clampedV0 = min(max(v0, 0), 1)
-                let clampedUW = min(max(uw, 0), 1 - clampedU0)
-                let clampedVH = min(max(vh, 0), 1 - clampedV0)
-                draws.append((setting, ch.componentIndex % 4, entry.texture, SIMD4<Float>(clampedU0, clampedV0, clampedUW, clampedVH), texelScale))
+                    for (ch, setting) in activeChannels {
+                        let ancKey = TileKey(level: ancIdx, col: ancCol, row: ancRow, planeGroup: ch.planeGroup)
+                        if emptyKeys.contains(ancKey) {
+                            continue
+                        }
+                        let packIndex = ch.componentIndex / 4
+                        let ancGPUKey = GPUTextureKey(tile: ancKey, packIndex: packIndex)
+                        guard var entry = gpuTextures[ancGPUKey] else {
+                            complete = false
+                            break outer
+                        }
+                        textureTick &+= 1
+                        entry.stamp = textureTick
+                        gpuTextures[ancGPUKey] = entry
+
+                        let texW = Double(max(1, entry.texture.width))
+                        let texH = Double(max(1, entry.texture.height))
+                        let u0 = Float((subAX0 - Double(ancCol) * ancTW) / texW)
+                        let v0 = Float((subAY0 - Double(ancRow) * ancTH) / texH)
+                        let uw = Float((subAX1 - subAX0) / texW)
+                        let vh = Float((subAY1 - subAY0) / texH)
+                        let clampedU0 = min(max(u0, 0), 1)
+                        let clampedV0 = min(max(v0, 0), 1)
+                        let clampedUW = min(max(uw, 0), 1 - clampedU0)
+                        let clampedVH = min(max(vh, 0), 1 - clampedV0)
+                        draws.append((subTX, subTY, subTW, subTH, setting, ch.componentIndex % 4, entry.texture, SIMD4<Float>(clampedU0, clampedV0, clampedUW, clampedVH), texelScale))
+                    }
+                }
             }
 
             if complete {
@@ -1662,18 +1691,21 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
     }
 
     /// Returns either the exact target GPU texture (clipped to `validW × validH` so edge-tile padding
-    /// is never drawn) or, while streaming asynchronously, the exact cropped UV sub-rect of the closest resident ancestor tile.
-    private func resolveTextureOrAncestor(
+    /// is never drawn) or, while streaming asynchronously, the exact clipped sub-pieces of the closest resident
+    /// ancestor tiles (handling non-integer pyramid ratios without stretching or white gaps).
+    private func resolveTextureOrAncestorPieces(
         targetKey: TileKey,
         packIndex: Int,
         targetLevel: PyramidLevel,
+        tx: Double,
+        ty: Double,
         validW: Double,
         validH: Double,
         pixelsPerLevel0: Double,
         meta: SlideMetadata,
         reader: any SlideReader,
         generation: UInt64
-    ) -> (MTLTexture, SIMD4<Float>, Float)? {
+    ) -> [(Double, Double, Double, Double, MTLTexture, SIMD4<Float>, Float)]? {
         if emptyKeys.contains(targetKey) {
             // Confirmed unscanned/empty tile renders clean slide background (matching snapshot export)
             // rather than retaining coarse ancestor bleed.
@@ -1688,7 +1720,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
             let uSpan = Float(min(1.0, validW / Double(max(1, entry.texture.width))))
             let vSpan = Float(min(1.0, validH / Double(max(1, entry.texture.height))))
             let texelScale = Float(targetLevel.downsample * pixelsPerLevel0)
-            return (entry.texture, SIMD4<Float>(0, 0, uSpan, vSpan), texelScale)
+            return [(tx, ty, validW, validH, entry.texture, SIMD4<Float>(0, 0, uSpan, vSpan), texelScale)]
         }
 
         if protectedTileKeys.contains(targetKey) && !inFlightKeys.contains(targetKey) {
@@ -1701,9 +1733,9 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
             )
         }
 
-        // Look up closest resident coarser pyramid ancestor covering this cell
-        let tileL0X0 = Double(targetKey.col * targetLevel.tileWidth) * targetLevel.downsample
-        let tileL0Y0 = Double(targetKey.row * targetLevel.tileHeight) * targetLevel.downsampleY
+        // Look up closest resident coarser pyramid ancestors covering this cell (up to 2x2 pieces on non-integer scales).
+        let tileL0X0 = tx * targetLevel.downsample
+        let tileL0Y0 = ty * targetLevel.downsampleY
         let tileL0W = validW * targetLevel.downsample
         let tileL0H = validH * targetLevel.downsampleY
 
@@ -1711,31 +1743,62 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
             let ancLevel = meta.levels[ancIdx]
             let ax0 = tileL0X0 / ancLevel.downsample
             let ay0 = tileL0Y0 / ancLevel.downsampleY
-            let aw = tileL0W / ancLevel.downsample
-            let ah = tileL0H / ancLevel.downsampleY
+            let ax1 = (tileL0X0 + tileL0W) / ancLevel.downsample
+            let ay1 = (tileL0Y0 + tileL0H) / ancLevel.downsampleY
+            let ancTW = Double(ancLevel.tileWidth)
+            let ancTH = Double(ancLevel.tileHeight)
+            let ancColMin = max(0, Int(floor(ax0 / ancTW)))
+            let ancColMax = min(ancLevel.tilesX - 1, Int(floor(max(ax0, ax1 - 1e-4) / ancTW)))
+            let ancRowMin = max(0, Int(floor(ay0 / ancTH)))
+            let ancRowMax = min(ancLevel.tilesY - 1, Int(floor(max(ay0, ay1 - 1e-4) / ancTH)))
+            guard ancColMin <= ancColMax, ancRowMin <= ancRowMax,
+                  (ancColMax - ancColMin + 1) * (ancRowMax - ancRowMin + 1) <= 4 else {
+                continue
+            }
 
-            let ancCol = Int(floor(ax0 / Double(ancLevel.tileWidth)))
-            let ancRow = Int(floor(ay0 / Double(ancLevel.tileHeight)))
-            let ancTileKey = TileKey(level: ancIdx, col: ancCol, row: ancRow, planeGroup: targetKey.planeGroup)
-            let ancGPUKey = GPUTextureKey(tile: ancTileKey, packIndex: packIndex)
+            let texelScale = Float(ancLevel.downsample * pixelsPerLevel0)
+            var pieces: [(Double, Double, Double, Double, MTLTexture, SIMD4<Float>, Float)] = []
+            var complete = true
 
-            if var entry = gpuTextures[ancGPUKey] {
-                textureTick &+= 1
-                entry.stamp = textureTick
-                gpuTextures[ancGPUKey] = entry
+            outer: for ancRow in ancRowMin...ancRowMax {
+                let subAY0 = max(ay0, Double(ancRow) * ancTH)
+                let subAY1 = min(ay1, Double(ancRow + 1) * ancTH)
+                guard subAY1 > subAY0 + 1e-5 else { continue }
+                let subTY = subAY0 * ancLevel.downsampleY / targetLevel.downsampleY
+                let subTH = (subAY1 - subAY0) * ancLevel.downsampleY / targetLevel.downsampleY
+                for ancCol in ancColMin...ancColMax {
+                    let subAX0 = max(ax0, Double(ancCol) * ancTW)
+                    let subAX1 = min(ax1, Double(ancCol + 1) * ancTW)
+                    guard subAX1 > subAX0 + 1e-5 else { continue }
+                    let subTX = subAX0 * ancLevel.downsample / targetLevel.downsample
+                    let subTW = (subAX1 - subAX0) * ancLevel.downsample / targetLevel.downsample
 
-                let texW = Double(max(1, entry.texture.width))
-                let texH = Double(max(1, entry.texture.height))
-                let u0 = Float((ax0 - Double(ancCol * ancLevel.tileWidth)) / texW)
-                let v0 = Float((ay0 - Double(ancRow * ancLevel.tileHeight)) / texH)
-                let uw = Float(aw / texW)
-                let vh = Float(ah / texH)
-                let clampedU0 = min(max(u0, 0), 1)
-                let clampedV0 = min(max(v0, 0), 1)
-                let clampedUW = min(max(uw, 0), 1 - clampedU0)
-                let clampedVH = min(max(vh, 0), 1 - clampedV0)
-                let texelScale = Float(ancLevel.downsample * pixelsPerLevel0)
-                return (entry.texture, SIMD4<Float>(clampedU0, clampedV0, clampedUW, clampedVH), texelScale)
+                    let ancTileKey = TileKey(level: ancIdx, col: ancCol, row: ancRow, planeGroup: targetKey.planeGroup)
+                    if emptyKeys.contains(ancTileKey) { continue }
+                    let ancGPUKey = GPUTextureKey(tile: ancTileKey, packIndex: packIndex)
+                    guard var entry = gpuTextures[ancGPUKey] else {
+                        complete = false
+                        break outer
+                    }
+                    textureTick &+= 1
+                    entry.stamp = textureTick
+                    gpuTextures[ancGPUKey] = entry
+
+                    let texW = Double(max(1, entry.texture.width))
+                    let texH = Double(max(1, entry.texture.height))
+                    let u0 = Float((subAX0 - Double(ancCol) * ancTW) / texW)
+                    let v0 = Float((subAY0 - Double(ancRow) * ancTH) / texH)
+                    let uw = Float((subAX1 - subAX0) / texW)
+                    let vh = Float((subAY1 - subAY0) / texH)
+                    let clampedU0 = min(max(u0, 0), 1)
+                    let clampedV0 = min(max(v0, 0), 1)
+                    let clampedUW = min(max(uw, 0), 1 - clampedU0)
+                    let clampedVH = min(max(vh, 0), 1 - clampedV0)
+                    pieces.append((subTX, subTY, subTW, subTH, entry.texture, SIMD4<Float>(clampedU0, clampedV0, clampedUW, clampedVH), texelScale))
+                }
+            }
+            if complete && !pieces.isEmpty {
+                return pieces
             }
         }
         return nil
@@ -1821,8 +1884,6 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                                     }
                                 }
                             }
-                        } else if slot == 3 {
-                            for i in 0..<dstCount { d[i * 4 + 3] = 255 }
                         }
                     }
                 }
@@ -1860,8 +1921,6 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                                     }
                                 }
                             }
-                        } else if slot == 3 {
-                            for i in 0..<dstCount { d[i * 4 + 3] = UInt16.max }
                         }
                     }
                 }

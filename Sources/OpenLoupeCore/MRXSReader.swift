@@ -790,6 +790,7 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                     width: levelW,
                     height: levelH,
                     downsample: dsX,
+                    downsampleY: dsY,
                     tileWidth: z.tileWidth,
                     tileHeight: z.tileHeight,
                     micronsPerPixelX: z.mppX ?? baseZoom.mppX.map { $0 * dsX },
@@ -856,17 +857,30 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         let rawPayload = try dataFilePool.read(fileNumber: record.fileNumber, offset: record.offset, length: record.size)
         let targetW = ini.zoomLevels[level].tileWidth
         let targetH = ini.zoomLevels[level].tileHeight
+        let (targetPixels, pxOverflow) = targetW.multipliedReportingOverflow(by: targetH)
+        guard !pxOverflow, targetPixels > 0, targetPixels <= Self.maxDecodedTilePixels else {
+            throw SlideError.decodingFailure(OpenLoupeLocalization.string("MRXS tile dimensions exceed memory budget."))
+        }
 
         if isFluorescence {
             let decoded = try ImageCodec.decodeToPlanarFluorescence(rawPayload)
+            try Self.validateDecodedTileBudget(decoded)
             switch decoded {
             case .planar8(let w, let h, let planes):
+                let (bytes, bOv) = targetPixels.multipliedReportingOverflow(by: max(1, planes.count))
+                guard !bOv, bytes <= Self.maxDecodedTileBytes else {
+                    throw SlideError.decodingFailure(OpenLoupeLocalization.string("MRXS tile dimensions exceed memory budget."))
+                }
                 if w == targetW && h == targetH {
                     return .planar8(width: w, height: h, planes: planes)
                 }
                 let padded = planes.map { Self.padOrCropGray8($0, srcW: w, srcH: h, dstW: targetW, dstH: targetH, fill: 0) }
                 return .planar8(width: targetW, height: targetH, planes: padded)
             case .planar16(let w, let h, let planes):
+                let (bytes, bOv) = targetPixels.multipliedReportingOverflow(by: max(1, planes.count) * 2)
+                guard !bOv, bytes <= Self.maxDecodedTileBytes else {
+                    throw SlideError.decodingFailure(OpenLoupeLocalization.string("MRXS tile dimensions exceed memory budget."))
+                }
                 if w == targetW && h == targetH {
                     return .planar16(width: w, height: h, planes: planes)
                 }
@@ -877,8 +891,14 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             }
         } else {
             let (w, h, rgba) = try ImageCodec.decodeToRGBA8(rawPayload)
+            let decodedTile = DecodedTile.rgba8(width: w, height: h, data: rgba)
+            try Self.validateDecodedTileBudget(decodedTile)
+            let (bytes, bOv) = targetPixels.multipliedReportingOverflow(by: 4)
+            guard !bOv, bytes <= Self.maxDecodedTileBytes else {
+                throw SlideError.decodingFailure(OpenLoupeLocalization.string("MRXS tile dimensions exceed memory budget."))
+            }
             if w == targetW && h == targetH {
-                return .rgba8(width: w, height: h, data: rgba)
+                return decodedTile
             }
             let bg = metadata.backgroundColor
             let padded = Self.padOrCropRGBA8(
@@ -893,6 +913,24 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         }
     }
 
+    private static func validateDecodedTileBudget(_ tile: DecodedTile) throws {
+        let (px, pxOv) = tile.width.multipliedReportingOverflow(by: tile.height)
+        guard !pxOv, px > 0, px <= Self.maxDecodedTilePixels else {
+            throw SlideError.decodingFailure(OpenLoupeLocalization.string("MRXS tile dimensions exceed memory budget."))
+        }
+        let totalBytes: Int
+        switch tile {
+        case .rgba8(_, _, let d): totalBytes = d.count
+        case .gray8(_, _, let d): totalBytes = d.count
+        case .gray16(_, _, let d): totalBytes = d.count
+        case .planar8(_, _, let ps): totalBytes = ps.reduce(0) { $0 + $1.count }
+        case .planar16(_, _, let ps): totalBytes = ps.reduce(0) { $0 + $1.count }
+        }
+        guard totalBytes <= Self.maxDecodedTileBytes else {
+            throw SlideError.decodingFailure(OpenLoupeLocalization.string("MRXS tile dimensions exceed memory budget."))
+        }
+    }
+
     private func readStitchedVirtualTile(level: Int, col: Int, row: Int, planeGroup: Int) async throws -> DecodedTile? {
         let key = TileKey(level: level, col: col, row: row, planeGroup: planeGroup)
         guard let subtiles = stitchedBuckets[key], !subtiles.isEmpty,
@@ -903,6 +941,11 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         let pyrLevel = metadata.levels[level]
         let vW = pyrLevel.tileWidth
         let vH = pyrLevel.tileHeight
+        let (vPixels, vPxOv) = vW.multipliedReportingOverflow(by: vH)
+        guard !vPxOv, vPixels > 0, vPixels <= Self.maxDecodedTilePixels,
+              vPixels <= Self.maxDecodedTileBytes / 16 else {
+            throw SlideError.decodingFailure(OpenLoupeLocalization.string("MRXS tile dimensions exceed memory budget."))
+        }
         let vOriginX = col * vW
         let vOriginY = row * vH
         let validW = min(vW, max(0, pyrLevel.width - vOriginX))
@@ -922,12 +965,15 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             guard r.fileNumber >= 0, r.fileNumber < pool.count, r.size > 0 else { continue }
             let tile = try await cache.decodeOnce(key: rKey) {
                 let rawPayload = try pool.read(fileNumber: r.fileNumber, offset: r.offset, length: r.size)
+                let decoded: DecodedTile
                 if fluo {
-                    return try ImageCodec.decodeToPlanarFluorescence(rawPayload)
+                    decoded = try ImageCodec.decodeToPlanarFluorescence(rawPayload)
                 } else {
                     let (w, h, rgba) = try ImageCodec.decodeToRGBA8(rawPayload)
-                    return .rgba8(width: w, height: h, data: rgba)
+                    decoded = .rgba8(width: w, height: h, data: rgba)
                 }
+                try Self.validateDecodedTileBudget(decoded)
+                return decoded
             }
             decodedByRecord[rKey] = tile
         }
@@ -1222,7 +1268,9 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             let concat = Int(sec["IMAGE_CONCAT_FACTOR"] ?? "") ?? (lvl == 0 ? 0 : 1)
             let ovX = Double(sec["OVERLAP_X"] ?? "") ?? 0
             let ovY = Double(sec["OVERLAP_Y"] ?? "") ?? 0
+            let (tilePx, tilePxOverflow) = w.multipliedReportingOverflow(by: h)
             guard (1...32_768).contains(w), (1...32_768).contains(h),
+                  !tilePxOverflow, tilePx <= Self.maxDecodedTilePixels,
                   (0...28).contains(concat), ovX.isFinite, ovY.isFinite else {
                 throw SlideError.corruptMetadata(OpenLoupeLocalization.string("Invalid MRXS overlap or geometry configuration."))
             }
@@ -1402,35 +1450,69 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         let zoomCount = ini.zoomLevels.count
         var tileMaps: [TileGroupLevelKey: [Int: TileRecord]] = [:]
 
-        // Helper: read one hierarchical record at `recordIndex` into a dictionary keyed by `imageIndex`
-        func readHierRecord(at recordIndex: Int) -> [Int: TileRecord]? {
+        // Helper: read one hierarchical record at `recordIndex` into a dictionary keyed by `imageIndex`.
+        // Legitimate empty/sparse levels (`listHead == 0` or `firstPage == 0`) return nil / empty map,
+        // while truncated, cyclic, or out-of-bounds page chains throw `SlideError.corruptIndex`.
+        func readHierRecord(at recordIndex: Int, strict: Bool = false) throws -> [Int: TileRecord]? {
             let ptrOffset = hierRoot + recordIndex * 4
-            guard ptrOffset >= 0, ptrOffset + 4 <= data.count else { return nil }
-            guard let listHead = try? Int(slice.readUInt32(at: ptrOffset)),
-                  listHead > 0, listHead + 8 <= data.count else { return nil }
-            guard let firstZero = try? Int(slice.readInt32(at: listHead)),
-                  let firstPage = try? Int(slice.readUInt32(at: listHead + 4)) else { return nil }
-            if firstZero != 0 { return nil }
+            guard ptrOffset >= 0, ptrOffset + 4 <= data.count else {
+                if strict {
+                    throw SlideError.corruptIndex(
+                        OpenLoupeLocalization.string("MRXS Index.dat hierarchy pointer table is truncated.")
+                    )
+                }
+                return nil
+            }
+            let listHead = Int(try slice.readUInt32(at: ptrOffset))
+            if listHead == 0 { return nil }
+            guard listHead > 0, listHead + 8 <= data.count else {
+                if strict {
+                    throw SlideError.corruptIndex(
+                        OpenLoupeLocalization.string("MRXS Index.dat contains an out-of-bounds hierarchy pointer.")
+                    )
+                }
+                return nil
+            }
+            let firstZero = Int(try slice.readInt32(at: listHead))
+            let firstPage = Int(try slice.readUInt32(at: listHead + 4))
+            if firstZero != 0 {
+                if strict {
+                    throw SlideError.corruptIndex(
+                        OpenLoupeLocalization.string("MRXS Index.dat contains a malformed hierarchy list header.")
+                    )
+                }
+                return nil
+            }
 
             var map: [Int: TileRecord] = [:]
             var visitedPages = Set<Int>()
             var pagePtr = firstPage
             var safetyCounter = 0
 
-            while pagePtr != 0 && safetyCounter < 1_000_000 {
+            while pagePtr != 0 {
                 safetyCounter += 1
-                guard visitedPages.insert(pagePtr).inserted else { break }
-                guard pagePtr > 0, pagePtr + 8 <= data.count else { break }
-                guard let count = try? Int(slice.readUInt32(at: pagePtr)),
-                      let nextPage = try? Int(slice.readUInt32(at: pagePtr + 4)) else { break }
-                guard count >= 0, pagePtr + 8 + count * 16 <= data.count else { break }
+                guard safetyCounter <= 1_000_000,
+                      visitedPages.insert(pagePtr).inserted,
+                      pagePtr > 0, pagePtr + 8 <= data.count else {
+                    throw SlideError.corruptIndex(
+                        OpenLoupeLocalization.string("MRXS Index.dat contains a cyclic or truncated tile index page.")
+                    )
+                }
+                let count = Int(try slice.readUInt32(at: pagePtr))
+                let nextPage = Int(try slice.readUInt32(at: pagePtr + 4))
+                let (entryBytes, entryOverflow) = count.multipliedReportingOverflow(by: 16)
+                guard count >= 0, !entryOverflow, pagePtr + 8 + entryBytes <= data.count else {
+                    throw SlideError.corruptIndex(
+                        OpenLoupeLocalization.string("MRXS Index.dat contains a truncated tile record page.")
+                    )
+                }
 
                 var cursor = pagePtr + 8
                 for _ in 0..<count {
-                    guard let imageIdx = try? Int(slice.readInt32(at: cursor)),
-                          let tileOffset = try? UInt64(slice.readUInt32(at: cursor + 4)),
-                          let tileSize = try? Int(slice.readUInt32(at: cursor + 8)),
-                          let fileno = try? Int(slice.readInt32(at: cursor + 12)) else { break }
+                    let imageIdx = Int(try slice.readInt32(at: cursor))
+                    let tileOffset = UInt64(try slice.readUInt32(at: cursor + 4))
+                    let tileSize = Int(try slice.readUInt32(at: cursor + 8))
+                    let fileno = Int(try slice.readInt32(at: cursor + 12))
                     if imageIdx >= 0 && tileSize > 0 && fileno >= 0 && fileno < ini.dataFileNames.count {
                         map[imageIdx] = TileRecord(
                             imageIndex: imageIdx,
@@ -1469,7 +1551,7 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
 
         // Group 0 (FilterLevel_0 or brightfield RGB) always lives at the zoom hierarchy base.
         for lvl in 0..<zoomCount {
-            if let map = readHierRecord(at: zoomBase + lvl) {
+            if let map = try readHierRecord(at: zoomBase + lvl, strict: true) {
                 tileMaps[TileGroupLevelKey(planeGroup: 0, level: lvl)] = map
             }
         }
@@ -1482,7 +1564,7 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             let strideFilterBase = hierBases[fHier] ?? cumulativeFilterBase
 
             func baseHasLevel0Tiles(_ baseSlot: Int) -> Bool {
-                if let map = readHierRecord(at: baseSlot), !map.isEmpty {
+                if let map = try? readHierRecord(at: baseSlot, strict: false), !map.isEmpty {
                     return true
                 }
                 return false
@@ -1490,46 +1572,53 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
 
             func baseHasAnyTiles(_ baseSlot: Int) -> Bool {
                 for lvl in 0..<zoomCount {
-                    if let map = readHierRecord(at: baseSlot + lvl), !map.isEmpty {
+                    if let map = try? readHierRecord(at: baseSlot + lvl, strict: false), !map.isEmpty {
                         return true
                     }
                 }
                 return false
             }
 
-            for groupIdx in 1..<filterLevelNames.count {
-                let flName = filterLevelNames[groupIdx]
-                let flLower = flName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-
-                // Resolve exact HIER_1_VAL_k index (e.g., "FilterLevel_3" -> k = 3)
-                var exactValIdx: Int? = filterLayer?.values.firstIndex(where: {
+            // Pre-compute exact filter slots so sparse filter groups never steal another group's slot.
+            var exactSlotByGroup: [Int: Int] = [0: zoomBase]
+            for g in 1..<filterLevelNames.count {
+                let flLower = filterLevelNames[g].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                var k: Int? = filterLayer?.values.firstIndex(where: {
                     $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == flLower
                 })
-                if exactValIdx == nil, flLower.hasPrefix("filterlevel_"),
+                if k == nil, flLower.hasPrefix("filterlevel_"),
                    let parsed = Int(flLower.dropFirst("filterlevel_".count)), parsed >= 0 {
-                    exactValIdx = parsed
+                    k = parsed
                 }
+                if let k, k <= data.count / 4 / filterStride {
+                    exactSlotByGroup[g] = zoomBase + k * filterStride
+                }
+            }
+            let allExactSlots = Set(exactSlotByGroup.values)
+            var usedGroupBases: Set<Int> = [zoomBase]
 
+            for groupIdx in 1..<filterLevelNames.count {
+                let ownExactSlot = exactSlotByGroup[groupIdx]
+                let groupOffset = (groupIdx - 1) * zoomCount
                 var candidates: [Int] = []
                 func addCandidate(_ slot: Int) {
-                    if slot >= 0 && !candidates.contains(slot) {
-                        candidates.append(slot)
-                    }
+                    guard slot >= 0, !candidates.contains(slot), !usedGroupBases.contains(slot) else { return }
+                    if slot != ownExactSlot && allExactSlots.contains(slot) { return }
+                    candidates.append(slot)
                 }
-                if let k = exactValIdx, k <= data.count / 4 / filterStride {
-                    addCandidate(zoomBase + k * filterStride)
-                }
+                if let ownSlot = ownExactSlot { addCandidate(ownSlot) }
                 addCandidate(zoomBase + groupIdx * filterStride)
-                let groupOffset = (groupIdx - 1) * zoomCount
                 addCandidate(cumulativeFilterBase + groupOffset)
                 addCandidate(strideFilterBase + groupOffset)
 
                 let chosenBase = candidates.first(where: { baseHasLevel0Tiles($0) })
                     ?? candidates.first(where: { baseHasAnyTiles($0) })
+                    ?? ownExactSlot
                     ?? (candidates.first ?? (cumulativeFilterBase + groupOffset))
+                usedGroupBases.insert(chosenBase)
 
                 for lvl in 0..<zoomCount {
-                    if let map = readHierRecord(at: chosenBase + lvl) {
+                    if let map = try readHierRecord(at: chosenBase + lvl, strict: true) {
                         tileMaps[TileGroupLevelKey(planeGroup: groupIdx, level: lvl)] = map
                     }
                 }
@@ -2081,6 +2170,9 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         }
     }
 
+    private static let maxDecodedTilePixels = 64 * 1024 * 1024
+    private static let maxDecodedTileBytes = 256 * 1024 * 1024
+
     private static func buildCaseInsensitiveLookupMap(in directory: URL) -> [String: URL] {
         guard let items = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else {
             return [:]
@@ -2088,6 +2180,10 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         var map: [String: URL] = [:]
         map.reserveCapacity(items.count)
         for item in items {
+            guard isInsideDirectory(item, directory: directory) else { continue }
+            let resolved = item.resolvingSymlinksInPath()
+            let isReg = (try? resolved.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile ?? false
+            guard isReg else { continue }
             map[item.lastPathComponent.lowercased()] = item
         }
         return map
@@ -2115,9 +2211,13 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
 
     private static func findFileCaseInsensitive(named targetName: String, in directory: URL) -> URL? {
         guard isSafeSingleFilename(targetName) else { return nil }
+        func isValidRegularInside(_ url: URL) -> Bool {
+            guard isInsideDirectory(url, directory: directory) else { return false }
+            let resolved = url.resolvingSymlinksInPath()
+            return (try? resolved.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile ?? false
+        }
         let direct = directory.appendingPathComponent(targetName, isDirectory: false)
-        if FileManager.default.fileExists(atPath: direct.path),
-           isInsideDirectory(direct, directory: directory) {
+        if FileManager.default.fileExists(atPath: direct.path), isValidRegularInside(direct) {
             return direct
         }
         let targetLower = targetName.lowercased()
@@ -2125,7 +2225,7 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             return nil
         }
         guard let match = items.first(where: { $0.lastPathComponent.lowercased() == targetLower }),
-              isInsideDirectory(match, directory: directory) else {
+              isValidRegularInside(match) else {
             return nil
         }
         return match

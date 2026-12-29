@@ -5224,6 +5224,244 @@ final class OpenLoupeCoreTests: XCTestCase {
             "/Volumes/SSD/Slides"
         )
     }
+
+    // MARK: - Dual-Model Audit Regressions (OL-02, OL-04, OL-05, OL-06, OL-07, OL-09)
+
+    func testDualModelAuditRegressions_DeflateBudget_MRXSHardening_SaveDestinationGuard() async throws {
+        // OL-02: Deflate bomb exceeding expectedBytes budget fails fast without OOM
+        let zeros = Data(repeating: 0, count: 512 * 1024)
+        let compressed = try (zeros as NSData).compressed(using: .zlib) as Data
+        var zlibWrapped = Data([0x78, 0x9C])
+        zlibWrapped.append(compressed)
+        XCTAssertThrowsError(try ImageCodec.decompressZlib(zlibWrapped, expectedBytes: 1024))
+
+        // OL-04: MRXS Slidedat.ini declaring 32768x32768 single tile is rejected at open time
+        let giantDir = tempDir.appendingPathComponent("MRXS_GiantTile", isDirectory: true)
+        try FileManager.default.createDirectory(at: giantDir, withIntermediateDirectories: true)
+        let giantINI = """
+        [GENERAL]
+        SLIDE_ID = GIANT00000000001
+        SLIDE_VERSION = 01.09
+        SLIDE_TYPE = SLIDE_TYPE_BRIGHTFIELD
+        IMAGENUMBER_X = 1
+        IMAGENUMBER_Y = 1
+        [HIERARCHICAL]
+        INDEXFILE = Index.dat
+        HIER_COUNT = 1
+        HIER_0_NAME = Slide zoom level
+        HIER_0_COUNT = 1
+        HIER_0_VAL_0_SECTION = LAYER_0_LEVEL_0_SECTION
+        NONHIER_COUNT = 0
+        [DATAFILE]
+        FILE_COUNT = 1
+        FILE_0 = Data0000.dat
+        [LAYER_0_LEVEL_0_SECTION]
+        DIGITIZER_WIDTH = 32768
+        DIGITIZER_HEIGHT = 32768
+        IMAGE_CONCAT_FACTOR = 0
+        """
+        try giantINI.data(using: .utf8)!.write(to: giantDir.appendingPathComponent("Slidedat.ini"))
+        try Data().write(to: giantDir.appendingPathComponent("Data0000.dat"))
+        try buildMRXSIndexDat(slideID: "GIANT00000000001", hierRecords: [[]], nonHierRecords: []).write(to: giantDir.appendingPathComponent("Index.dat"))
+        XCTAssertThrowsError(try MRXSReader(url: giantDir))
+
+        // OL-05: Truncated / cyclic MRXS Index.dat page throws corruptIndex instead of silently returning blank tiles
+        let corruptDir = tempDir.appendingPathComponent("MRXS_CorruptIndex", isDirectory: true)
+        try FileManager.default.createDirectory(at: corruptDir, withIntermediateDirectories: true)
+        let smallINI = giantINI
+            .replacingOccurrences(of: "GIANT00000000001", with: "CORRUPT000000001")
+            .replacingOccurrences(of: "32768", with: "64")
+        try smallINI.data(using: .utf8)!.write(to: corruptDir.appendingPathComponent("Slidedat.ini"))
+        try Data(count: 64).write(to: corruptDir.appendingPathComponent("Data0000.dat"))
+        let goodIdx = buildMRXSIndexDat(slideID: "CORRUPT000000001", hierRecords: [[(0, 0, 16, 0)]], nonHierRecords: [])
+        let truncatedIdx = goodIdx.prefix(goodIdx.count - 8)
+        try truncatedIdx.write(to: corruptDir.appendingPathComponent("Index.dat"))
+        XCTAssertThrowsError(try MRXSReader(url: corruptDir))
+
+        // OL-06: Non-stitched MRXS preserves anisotropic downsampleY
+        let anisoDir = tempDir.appendingPathComponent("MRXS_Aniso", isDirectory: true)
+        try FileManager.default.createDirectory(at: anisoDir, withIntermediateDirectories: true)
+        let anisoINI = """
+        [GENERAL]
+        SLIDE_ID = ANISO00000000001
+        SLIDE_VERSION = 01.09
+        SLIDE_TYPE = SLIDE_TYPE_BRIGHTFIELD
+        IMAGENUMBER_X = 2
+        IMAGENUMBER_Y = 2
+        [HIERARCHICAL]
+        INDEXFILE = Index.dat
+        HIER_COUNT = 1
+        HIER_0_NAME = Slide zoom level
+        HIER_0_COUNT = 2
+        HIER_0_VAL_0_SECTION = LAYER_0_LEVEL_0_SECTION
+        HIER_0_VAL_1_SECTION = LAYER_0_LEVEL_1_SECTION
+        NONHIER_COUNT = 0
+        [DATAFILE]
+        FILE_COUNT = 1
+        FILE_0 = Data0000.dat
+        [LAYER_0_LEVEL_0_SECTION]
+        DIGITIZER_WIDTH = 64
+        DIGITIZER_HEIGHT = 128
+        IMAGE_CONCAT_FACTOR = 0
+        [LAYER_0_LEVEL_1_SECTION]
+        DIGITIZER_WIDTH = 64
+        DIGITIZER_HEIGHT = 64
+        IMAGE_CONCAT_FACTOR = 1
+        """
+        try anisoINI.data(using: .utf8)!.write(to: anisoDir.appendingPathComponent("Slidedat.ini"))
+        try Data(count: 64).write(to: anisoDir.appendingPathComponent("Data0000.dat"))
+        try buildMRXSIndexDat(slideID: "ANISO00000000001", hierRecords: [[], []], nonHierRecords: []).write(to: anisoDir.appendingPathComponent("Index.dat"))
+        let anisoReader = try MRXSReader(url: anisoDir)
+        XCTAssertEqual(anisoReader.metadata.levels.count, 2)
+        XCTAssertEqual(anisoReader.metadata.levels[1].downsample, 2.0, accuracy: 1e-6)
+        XCTAssertEqual(anisoReader.metadata.levels[1].downsampleY, 4.0, accuracy: 1e-6)
+
+        // OL-07: Post-confirmation save guard refuses to clobber a file that appeared or changed since confirmation
+        let saveDir = tempDir.appendingPathComponent("SaveGuard", isDirectory: true)
+        try FileManager.default.createDirectory(at: saveDir, withIntermediateDirectories: true)
+        let newDest = saveDir.appendingPathComponent("export_new.png")
+        let snapMissing = SlideCompositor.ExportDestinationSnapshot.capture(for: newDest)
+        XCTAssertFalse(snapMissing.existedAtConfirmation)
+        let intruder = Data("OTHER_APP_FILE".utf8)
+        try intruder.write(to: newDest)
+        XCTAssertThrowsError(try SlideCompositor.writeEncodedImageAtomically(Data("MY_EXPORT".utf8), to: newDest, expectedDestination: snapMissing))
+        XCTAssertEqual(try Data(contentsOf: newDest), intruder)
+
+        let existingDest = saveDir.appendingPathComponent("export_existing.png")
+        try Data("OLD_VERSION".utf8).write(to: existingDest)
+        let snapExisting = SlideCompositor.ExportDestinationSnapshot.capture(for: existingDest)
+        XCTAssertTrue(snapExisting.existedAtConfirmation)
+        try FileManager.default.removeItem(at: existingDest)
+        try Data("REPLACED_BY_OTHER".utf8).write(to: existingDest)
+        XCTAssertThrowsError(try SlideCompositor.writeEncodedImageAtomically(Data("MY_EXPORT".utf8), to: existingDest, expectedDestination: snapExisting))
+        XCTAssertEqual(try Data(contentsOf: existingDest), Data("REPLACED_BY_OTHER".utf8))
+
+        // OL-09: Symlinked Slidedat.ini pointing outside MRXS directory is rejected
+        let escapeDir = tempDir.appendingPathComponent("MRXS_SymlinkEscape", isDirectory: true)
+        try FileManager.default.createDirectory(at: escapeDir, withIntermediateDirectories: true)
+        let outsideINI = tempDir.appendingPathComponent("outside_slidedat.ini")
+        try anisoINI.data(using: .utf8)!.write(to: outsideINI)
+        try FileManager.default.createSymbolicLink(at: escapeDir.appendingPathComponent("Slidedat.ini"), withDestinationURL: outsideINI)
+        try Data(count: 64).write(to: escapeDir.appendingPathComponent("Data0000.dat"))
+        try buildMRXSIndexDat(slideID: "ANISO00000000001", hierRecords: [[], []], nonHierRecords: []).write(to: escapeDir.appendingPathComponent("Index.dat"))
+        XCTAssertThrowsError(try MRXSReader(url: escapeDir))
+
+        // OL-02 R2: PackBits never exceeds expectedBytes even on a single 128-byte repeat run
+        let repeat128 = Data([UInt8(bitPattern: Int8(-127)), 0xAB, UInt8(bitPattern: Int8(-127)), 0xCD])
+        let pbCapped = ImageCodec.decompressPackBits(repeat128, expectedBytes: 5)
+        XCTAssertEqual(pbCapped.count, 5)
+        XCTAssertEqual(pbCapped, Data(repeating: 0xAB, count: 5))
+
+        // OL-05 R2: Truncated Index.dat hierarchy pointer table throws corruptIndex in strict mode
+        let truncPtrDir = tempDir.appendingPathComponent("MRXS_TruncPtrTable", isDirectory: true)
+        try FileManager.default.createDirectory(at: truncPtrDir, withIntermediateDirectories: true)
+        try anisoINI.data(using: .utf8)!.write(to: truncPtrDir.appendingPathComponent("Slidedat.ini"))
+        try Data(count: 64).write(to: truncPtrDir.appendingPathComponent("Data0000.dat"))
+        // Build an Index.dat whose hier_root only contains 1 record pointer instead of 2 zoom levels.
+        let oneRecIdx = buildMRXSIndexDat(slideID: "ANISO00000000001", hierRecords: [[]], nonHierRecords: [])
+        let headerOnlyIdx = oneRecIdx.prefix(oneRecIdx.count - 4)
+        try headerOnlyIdx.write(to: truncPtrDir.appendingPathComponent("Index.dat"))
+        XCTAssertThrowsError(try MRXSReader(url: truncPtrDir))
+
+        // OL-05 R2: Sparse multi-filter MRXS where FilterLevel_3 only has L1 tiles must NOT steal FilterLevel_2's L0 slot
+        let sparseFluoDir = tempDir.appendingPathComponent("MRXS_SparseFilterGroups", isDirectory: true)
+        try FileManager.default.createDirectory(at: sparseFluoDir, withIntermediateDirectories: true)
+        let sparseINI = """
+        [GENERAL]
+        SLIDE_ID = SPARSE0000000001
+        SLIDE_VERSION = 01.09
+        SLIDE_TYPE = SLIDE_TYPE_FLUORESCENCE
+        IMAGENUMBER_X = 1
+        IMAGENUMBER_Y = 1
+        [HIERARCHICAL]
+        INDEXFILE = Index.dat
+        HIER_COUNT = 2
+        HIER_0_NAME = Slide zoom level
+        HIER_0_COUNT = 2
+        HIER_0_VAL_0_SECTION = L0
+        HIER_0_VAL_1_SECTION = L1
+        HIER_1_NAME = Slide filter level
+        HIER_1_COUNT = 4
+        HIER_1_VAL_0 = FilterLevel_0
+        HIER_1_VAL_0_SECTION = FILTER_0
+        HIER_1_VAL_1 = FilterLevel_1
+        HIER_1_VAL_2 = FilterLevel_2
+        HIER_1_VAL_2_SECTION = FILTER_1
+        HIER_1_VAL_3 = FilterLevel_3
+        HIER_1_VAL_3_SECTION = FILTER_2
+        NONHIER_COUNT = 0
+        [DATAFILE]
+        FILE_COUNT = 1
+        FILE_0 = Data0000.dat
+        [L0]
+        DIGITIZER_WIDTH = 16
+        DIGITIZER_HEIGHT = 16
+        IMAGE_CONCAT_FACTOR = 0
+        [L1]
+        DIGITIZER_WIDTH = 16
+        DIGITIZER_HEIGHT = 16
+        IMAGE_CONCAT_FACTOR = 1
+        [FILTER_0]
+        FILTER_NAME = DAPI
+        STORING_CHANNEL_NUMBER = 0
+        DATA_IN_THIS_FILTER_LEVEL = FilterLevel_0
+        [FILTER_1]
+        FILTER_NAME = FITC
+        STORING_CHANNEL_NUMBER = 0
+        DATA_IN_THIS_FILTER_LEVEL = FilterLevel_2
+        [FILTER_2]
+        FILTER_NAME = TRITC
+        STORING_CHANNEL_NUMBER = 0
+        DATA_IN_THIS_FILTER_LEVEL = FilterLevel_3
+        """
+        try sparseINI.data(using: .utf8)!.write(to: sparseFluoDir.appendingPathComponent("Slidedat.ini"))
+        // Write two distinguishable 16x16 PNGs into Data0000.dat
+        func makeSolidPNG(r: UInt8, g: UInt8, b: UInt8) throws -> Data {
+            var px = Data(count: 16 * 16 * 4)
+            for i in 0..<(16 * 16) {
+                px[i * 4] = r; px[i * 4 + 1] = g; px[i * 4 + 2] = b; px[i * 4 + 3] = 255
+            }
+            let cs = CGColorSpaceCreateDeviceRGB()
+            let ctx = CGContext(data: nil, width: 16, height: 16, bitsPerComponent: 8, bytesPerRow: 64, space: cs,
+                                bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.noneSkipLast.rawValue)!
+            _ = px.withUnsafeBytes { memcpy(ctx.data!, $0.baseAddress!, 16 * 16 * 4) }
+            let cg = ctx.makeImage()!
+            let out = NSMutableData()
+            let dst = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil)!
+            CGImageDestinationAddImage(dst, cg, nil)
+            XCTAssertTrue(CGImageDestinationFinalize(dst))
+            return out as Data
+        }
+        let pngA = try makeSolidPNG(r: 200, g: 0, b: 0)
+        let pngB = try makeSolidPNG(r: 0, g: 150, b: 0)
+        let pngC = try makeSolidPNG(r: 0, g: 0, b: 90)
+        var datBlob = Data()
+        let offA = UInt32(datBlob.count); datBlob.append(pngA)
+        let offB = UInt32(datBlob.count); datBlob.append(pngB)
+        let offC = UInt32(datBlob.count); datBlob.append(pngC)
+        try datBlob.write(to: sparseFluoDir.appendingPathComponent("Data0000.dat"))
+        // 4 filter slots * 2 zoom levels = 8 hier records:
+        // slot 0 (FilterLevel_0): L0=pngA, L1=[]
+        // slot 1 (FilterLevel_1): empty
+        // slot 2 (FilterLevel_2): L0=pngB, L1=[]
+        // slot 3 (FilterLevel_3): L0=[], L1=pngC
+        let sparseIdx = buildMRXSIndexDat(
+            slideID: "SPARSE0000000001",
+            hierRecords: [
+                [(0, offA, UInt32(pngA.count), 0)], [],
+                [], [],
+                [(0, offB, UInt32(pngB.count), 0)], [],
+                [], [(0, offC, UInt32(pngC.count), 0)],
+            ],
+            nonHierRecords: []
+        )
+        try sparseIdx.write(to: sparseFluoDir.appendingPathComponent("Index.dat"))
+        let sparseReader = try MRXSReader(url: sparseFluoDir)
+        let g2L0 = try await sparseReader.readTile(level: 0, col: 0, row: 0, planeGroup: 2)
+        XCTAssertNil(g2L0, "OL-05 R2: FilterLevel_3 stole FilterLevel_2's L0 tile!")
+        let g2L1 = try await sparseReader.readTile(level: 1, col: 0, row: 0, planeGroup: 2)
+        XCTAssertNotNil(g2L1, "OL-05 R2: FilterLevel_3 missed its own L1 tile!")
+    }
 }
 
 private final class CountingMockFluorescenceReader: SlideReader, @unchecked Sendable {

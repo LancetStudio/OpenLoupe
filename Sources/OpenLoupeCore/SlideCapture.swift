@@ -1258,6 +1258,65 @@ public enum SlideCaptureGeometry {
         return trimmed
     }
 
+    private struct FileIdentity: Equatable {
+        let dev: dev_t
+        let ino: ino_t
+    }
+
+    private static func fileIdentity(of url: URL) -> FileIdentity? {
+        url.withUnsafeFileSystemRepresentation { cPath in
+            guard let cPath else { return nil }
+            var st = stat()
+            guard Darwin.lstat(cPath, &st) == 0 else { return nil }
+            return FileIdentity(dev: st.st_dev, ino: st.st_ino)
+        }
+    }
+
+    private static func unlinkIfMatchingIdentity(_ url: URL, expected: FileIdentity?) {
+        guard let expected, fileIdentity(of: url) == expected else { return }
+        url.withUnsafeFileSystemRepresentation { cPath in
+            if let cPath { _ = Darwin.unlink(cPath) }
+        }
+    }
+
+    /// Exclusively creates a brand-new file at `destinationURL`, failing if any file already exists at that path.
+    static func writeNewFileExclusively(_ data: Data, to destinationURL: URL) throws {
+        let directoryURL = destinationURL.deletingLastPathComponent()
+        let tempURL = directoryURL.appendingPathComponent(".openloupe-export-\(UUID().uuidString).tmp", isDirectory: false)
+        var tempIdentity: FileIdentity? = nil
+        var tempExists = false
+        defer {
+            if tempExists {
+                unlinkIfMatchingIdentity(tempURL, expected: tempIdentity)
+            }
+        }
+        do {
+            try data.write(to: tempURL, options: [.withoutOverwriting])
+            tempExists = true
+            tempIdentity = fileIdentity(of: tempURL)
+        } catch {
+            tempExists = false
+        }
+
+        let filename = destinationURL.lastPathComponent
+        let outcome: ExclusiveCommitOutcome
+        if tempExists {
+            outcome = commitStagedTempFile(from: tempURL, to: destinationURL, fallbackData: data, filename: filename)
+        } else {
+            outcome = writeDirectlyExclusively(data, to: destinationURL, filename: filename)
+        }
+        switch outcome {
+        case .committed(let movedTemp):
+            if movedTemp { tempExists = false }
+        case .exists:
+            throw SlideError.ioFailure(
+                OpenLoupeLocalization.format("A file named '%@' appeared before export finished. Choose another name or save again to confirm overwriting it.", filename)
+            )
+        case .failure(let error):
+            throw error
+        }
+    }
+
     private static func commitUniqueImageData(
         _ data: Data,
         in directoryURL: URL,
@@ -1272,15 +1331,17 @@ public enum SlideCaptureGeometry {
             throw SafeExportError.conflictsWithSourceSlide
         }
         var tempExists = false
+        var tempIdentity: FileIdentity? = nil
         defer {
             if tempExists {
-                try? fileManager.removeItem(at: tempURL)
+                unlinkIfMatchingIdentity(tempURL, expected: tempIdentity)
             }
         }
 
         do {
             try data.write(to: tempURL, options: [.withoutOverwriting])
             tempExists = true
+            tempIdentity = fileIdentity(of: tempURL)
         } catch {
             // Fallback when the provider forbids hidden sibling temp files: commit directly via open(O_EXCL) fd below.
             tempExists = false
@@ -1358,8 +1419,11 @@ public enum SlideCaptureGeometry {
         if renameErr == EEXIST {
             return .exists
         }
-        // Volumes without RENAME_EXCL (e.g. certain SMB/NFS shares): try POSIX atomic hard link.
-        if renameErr == ENOTSUP || renameErr == EINVAL || renameErr == EXDEV {
+        // Volumes without RENAME_EXCL or single-file Sandbox authorization denying sibling rename:
+        if renameErr == ENOTSUP || renameErr == EINVAL || renameErr == EXDEV || renameErr == EPERM || renameErr == EACCES {
+            if renameErr == EPERM || renameErr == EACCES {
+                return writeDirectlyExclusively(fallbackData, to: destinationURL, filename: filename)
+            }
             let linkResult: Int32 = tempURL.withUnsafeFileSystemRepresentation { srcPath in
                 destinationURL.withUnsafeFileSystemRepresentation { dstPath in
                     guard let srcPath, let dstPath else { return -1 }
@@ -1409,6 +1473,11 @@ public enum SlideCaptureGeometry {
             ))
         }
 
+        var createdStat = stat()
+        var createdIdentity: FileIdentity? = Darwin.fstat(fd, &createdStat) == 0
+            ? FileIdentity(dev: createdStat.st_dev, ino: createdStat.st_ino)
+            : nil
+
         var writeErr: Int32 = 0
         data.withUnsafeBytes { rawBuf in
             guard let base = rawBuf.baseAddress else { return }
@@ -1425,13 +1494,20 @@ public enum SlideCaptureGeometry {
                 }
             }
         }
+        if writeErr == 0 {
+            if Darwin.fsync(fd) != 0 && errno != ENOTSUP && errno != EINVAL {
+                writeErr = errno
+            }
+        }
+        var finalStat = stat()
+        if Darwin.fstat(fd, &finalStat) == 0 {
+            createdIdentity = FileIdentity(dev: finalStat.st_dev, ino: finalStat.st_ino)
+        }
         let closeResult = Darwin.close(fd)
         if writeErr != 0 || closeResult != 0 {
             let code = writeErr != 0 ? writeErr : errno
-            // Safe to unlink only this exact fd's file path if we failed before completing the write.
-            destinationURL.withUnsafeFileSystemRepresentation { cPath in
-                if let cPath { _ = Darwin.unlink(cPath) }
-            }
+            // Unlink only if the destination path still refers to the exact inode created by this fd.
+            unlinkIfMatchingIdentity(destinationURL, expected: createdIdentity)
             let message = String(cString: strerror(code))
             return .failure(SlideError.ioFailure(
                 OpenLoupeLocalization.format("Cannot create export destination '%@'.", "\(filename) (\(message))")

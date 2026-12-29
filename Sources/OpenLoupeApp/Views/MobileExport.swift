@@ -94,6 +94,7 @@ struct MobileExport: View {
     @State private var activeAction: ExportAction?
     @State private var pendingSaveData: Data?
     @State private var choosingFolder = false
+    @State private var isCommittingToFiles = false
     @State private var shareFileURL: URL?
     @State private var errorContent: SlideDocumentController.LocalizedDisplayContent?
     private var errorMessage: String? { errorContent?.resolved() }
@@ -242,9 +243,11 @@ struct MobileExport: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel", role: .cancel) { work?.cancel(); cleanupShareFile(); pendingSaveData = nil; dismiss() }
+                        .disabled(isCommittingToFiles)
                 }
             }
         }
+        .interactiveDismissDisabled(isCommittingToFiles)
         .sheet(isPresented: Binding(
             get: { shareFileURL != nil },
             set: { if !$0 { cleanupShareFile() } }
@@ -284,23 +287,27 @@ struct MobileExport: View {
                 let fileExt = options.format.fileExtension
                 let sourceURL = snapshot.reader.metadata.sourceURL
                 activeAction = .saveToFiles
+                isCommittingToFiles = true
+                controller.isExportCommitting = true
+                let commitTask = Task.detached(priority: .userInitiated) { () throws -> URL in
+                    defer { folderToken.release() }
+                    return try SlideCaptureGeometry.writeSafeExportImageData(
+                        data,
+                        in: folderURL,
+                        preferredStem: chosenStem,
+                        fileExtension: fileExt,
+                        sourceSlideURL: sourceURL
+                    )
+                }
                 work = Task {
                     defer {
                         work = nil
                         activeAction = nil
+                        isCommittingToFiles = false
                         controller.isExportCommitting = false
                     }
                     do {
-                        _ = try await Task.detached(priority: .userInitiated) { () throws -> URL in
-                            defer { folderToken.release() }
-                            return try SlideCaptureGeometry.writeSafeExportImageData(
-                                data,
-                                in: folderURL,
-                                preferredStem: chosenStem,
-                                fileExtension: fileExt,
-                                sourceSlideURL: sourceURL
-                            )
-                        }.value
+                        _ = try await commitTask.value
                         if controller.slideGeneration == snapshot.generation {
                             options.commit(to: controller.capture, unit: fixedUnit, calibrated: target.physicalMicrons != nil)
                         }
@@ -308,7 +315,7 @@ struct MobileExport: View {
                     } catch SlideCaptureGeometry.SafeExportError.conflictsWithSourceSlide {
                         errorContent = .key("Choose a different file name or folder so the currently open slide is not overwritten.")
                     } catch {
-                        if !Task.isCancelled { errorContent = .error(error) }
+                        errorContent = .error(error)
                     }
                 }
             case .failure(let error):
@@ -321,9 +328,11 @@ struct MobileExport: View {
             controller.isExportCommitting = false
         }
         .onDisappear {
-            work?.cancel()
-            pendingSaveData = nil
-            cleanupShareFile()
+            if !isCommittingToFiles {
+                work?.cancel()
+                pendingSaveData = nil
+                cleanupShareFile()
+            }
         }
     }
 

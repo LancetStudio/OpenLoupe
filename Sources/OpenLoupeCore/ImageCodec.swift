@@ -307,9 +307,10 @@ public enum ImageCodec {
         return (w, h, [rPlane, gPlane, bPlane])
     }
 
-    /// Decodes a JPEG, PNG, BMP, or JPEG 2000 fluorescence tile into 3 independent planar channels
-    /// (preserving 16-bit precision for >8-bit PNG tiles as `.planar16`, and 8-bit as `.planar8`).
-    public static func decodeToPlanarFluorescence(_ data: Data) throws -> DecodedTile {
+    /// Decodes a JPEG, PNG, BMP, or JPEG 2000 fluorescence tile into independent planar channels
+    /// (preserving 16-bit precision for >8-bit tiles as `.planar16`, and 8-bit as `.planar8`,
+    /// and extracting all 4 planes when the decoded image carries 4 components).
+    public static func decodeToPlanarFluorescence(_ data: Data, expectedChannels: Int? = nil) throws -> DecodedTile {
         let normalized = patchUnmarkedRawFluorescenceJPEG(data)
         let decodeInput = (normalized.count >= 4 && normalized[normalized.startIndex] == 0xFF && normalized[normalized.startIndex + 1] == 0x4F)
             ? wrapRawJ2KInJP2(normalized, isYCbCr: false)
@@ -324,6 +325,99 @@ public enum ImageCodec {
         let h = cgImage.height
         guard w > 0, h > 0 else {
             throw SlideError.decodingFailure(OpenLoupeLocalization.string("Decoded image tile is empty."))
+        }
+
+        let bpc = cgImage.bitsPerComponent
+        let bpp = cgImage.bitsPerPixel
+        let componentsPerPixel = bpc > 0 ? (bpp / bpc) : 0
+        let hasFourthChannel = componentsPerPixel == 4 &&
+            cgImage.alphaInfo != .none &&
+            cgImage.alphaInfo != .noneSkipLast &&
+            cgImage.alphaInfo != .noneSkipFirst
+        let wantFourChannels = hasFourthChannel && (expectedChannels == nil || expectedChannels! >= 4)
+
+        // Direct raw extraction for 4-channel interleaved 8-bit or 16-bit images so the 4th fluorescence
+        // channel is never dropped or distorted by alpha premultiplication.
+        if wantFourChannels,
+           (bpc == 8 || bpc == 16),
+           !cgImage.bitmapInfo.contains(.floatComponents),
+           let providerData = cgImage.dataProvider?.data {
+            let bpr = cgImage.bytesPerRow
+            let bytesPerComponent = bpc / 8
+            let pixelBytes = 4 * bytesPerComponent
+            let minNeeded = (h - 1) * bpr + w * pixelBytes
+            if bpr >= w * pixelBytes, CFDataGetLength(providerData) >= minNeeded, let base = CFDataGetBytePtr(providerData) {
+                let count = w * h
+                let isFirstAlpha = cgImage.alphaInfo == .first || cgImage.alphaInfo == .premultipliedFirst
+                if bpc == 16 {
+                    let isBigEndian = cgImage.bitmapInfo.contains(.byteOrder16Big)
+                    var c0 = Data(count: count * 2)
+                    var c1 = Data(count: count * 2)
+                    var c2 = Data(count: count * 2)
+                    var c3 = Data(count: count * 2)
+                    c0.withUnsafeMutableBytes { p0 in
+                        c1.withUnsafeMutableBytes { p1 in
+                            c2.withUnsafeMutableBytes { p2 in
+                                c3.withUnsafeMutableBytes { p3 in
+                                    guard let d0 = p0.baseAddress?.assumingMemoryBound(to: UInt16.self),
+                                          let d1 = p1.baseAddress?.assumingMemoryBound(to: UInt16.self),
+                                          let d2 = p2.baseAddress?.assumingMemoryBound(to: UInt16.self),
+                                          let d3 = p3.baseAddress?.assumingMemoryBound(to: UInt16.self) else { return }
+                                    for y in 0..<h {
+                                        let row = base.advanced(by: y * bpr)
+                                        for x in 0..<w {
+                                            let px = row.advanced(by: x * 8)
+                                            @inline(__always) func rd(_ idx: Int) -> UInt16 {
+                                                let o = idx * 2
+                                                return isBigEndian
+                                                    ? (UInt16(px[o]) << 8) | UInt16(px[o + 1])
+                                                    : UInt16(px[o]) | (UInt16(px[o + 1]) << 8)
+                                            }
+                                            let outIdx = y * w + x
+                                            if isFirstAlpha {
+                                                d0[outIdx] = rd(1); d1[outIdx] = rd(2); d2[outIdx] = rd(3); d3[outIdx] = rd(0)
+                                            } else {
+                                                d0[outIdx] = rd(0); d1[outIdx] = rd(1); d2[outIdx] = rd(2); d3[outIdx] = rd(3)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return .planar16(width: w, height: h, planes: [c0, c1, c2, c3])
+                } else {
+                    var c0 = Data(count: count)
+                    var c1 = Data(count: count)
+                    var c2 = Data(count: count)
+                    var c3 = Data(count: count)
+                    c0.withUnsafeMutableBytes { p0 in
+                        c1.withUnsafeMutableBytes { p1 in
+                            c2.withUnsafeMutableBytes { p2 in
+                                c3.withUnsafeMutableBytes { p3 in
+                                    guard let d0 = p0.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                                          let d1 = p1.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                                          let d2 = p2.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                                          let d3 = p3.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                                    for y in 0..<h {
+                                        let row = base.advanced(by: y * bpr)
+                                        for x in 0..<w {
+                                            let px = row.advanced(by: x * 4)
+                                            let outIdx = y * w + x
+                                            if isFirstAlpha {
+                                                d0[outIdx] = px[1]; d1[outIdx] = px[2]; d2[outIdx] = px[3]; d3[outIdx] = px[0]
+                                            } else {
+                                                d0[outIdx] = px[0]; d1[outIdx] = px[1]; d2[outIdx] = px[2]; d3[outIdx] = px[3]
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return .planar8(width: w, height: h, planes: [c0, c1, c2, c3])
+                }
+            }
         }
 
         if cgImage.bitsPerComponent > 8 {
@@ -686,17 +780,42 @@ public enum ImageCodec {
         }
     }
 
+    private static let maxDecompressedBytes = 256 * 1024 * 1024
+
+    private enum InflateError: Error {
+        case budgetExceeded(Int)
+    }
+
     /// Decompresses RFC 1950 zlib (with automatic fallback to raw deflate) using system `zlib`.
     public static func decompressZlib(_ input: Data, expectedBytes: Int? = nil) throws -> Data {
         if input.isEmpty { return Data() }
+        let maxOutputBytes: Int
+        if let expectedBytes, expectedBytes >= 0 {
+            let padded = expectedBytes <= Self.maxDecompressedBytes - 65_536
+                ? expectedBytes + 65_536
+                : Self.maxDecompressedBytes
+            maxOutputBytes = min(Self.maxDecompressedBytes, max(padded, 65_536))
+        } else {
+            maxOutputBytes = Self.maxDecompressedBytes
+        }
         do {
-            return try inflateStream(input, windowBits: 15 + 32, expectedBytes: expectedBytes)
+            return try inflateStream(input, windowBits: 15 + 32, expectedBytes: expectedBytes, maxOutputBytes: maxOutputBytes)
+        } catch InflateError.budgetExceeded {
+            throw SlideError.decodingFailure(
+                OpenLoupeLocalization.string("Decompressed Deflate stream exceeds memory limit.")
+            )
         } catch {
-            return try inflateStream(input, windowBits: -15, expectedBytes: expectedBytes)
+            do {
+                return try inflateStream(input, windowBits: -15, expectedBytes: expectedBytes, maxOutputBytes: maxOutputBytes)
+            } catch InflateError.budgetExceeded {
+                throw SlideError.decodingFailure(
+                    OpenLoupeLocalization.string("Decompressed Deflate stream exceeds memory limit.")
+                )
+            }
         }
     }
 
-    private static func inflateStream(_ input: Data, windowBits: Int32, expectedBytes: Int?) throws -> Data {
+    private static func inflateStream(_ input: Data, windowBits: Int32, expectedBytes: Int?, maxOutputBytes: Int) throws -> Data {
         var stream = z_stream()
         let initStatus = inflateInit2_(&stream, windowBits, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size))
         guard initStatus == Z_OK else {
@@ -706,12 +825,13 @@ public enum ImageCodec {
         }
         defer { inflateEnd(&stream) }
 
-        let initialCap = max(expectedBytes ?? (input.count * 4), 4096)
+        let initialCap = max(min(expectedBytes ?? (input.count * 4), maxOutputBytes), 4096)
         var output = Data()
         output.reserveCapacity(min(initialCap, 64 * 1024 * 1024))
 
         let chunkSize = 65536
         var chunk = [UInt8](repeating: 0, count: chunkSize)
+        var exceededBudget = false
 
         let status: Int32 = input.withUnsafeBytes { rawIn in
             guard let inPtr = rawIn.baseAddress?.assumingMemoryBound(to: Bytef.self) else {
@@ -729,6 +849,10 @@ public enum ImageCodec {
                     return chunkSize - Int(stream.avail_out)
                 }
                 if produced > 0 {
+                    if output.count + produced > maxOutputBytes {
+                        exceededBudget = true
+                        return Z_MEM_ERROR
+                    }
                     output.append(contentsOf: chunk[0..<produced])
                 }
                 if ret == Z_BUF_ERROR && stream.avail_in == 0 {
@@ -738,6 +862,9 @@ public enum ImageCodec {
             return ret
         }
 
+        if exceededBudget {
+            throw InflateError.budgetExceeded(maxOutputBytes)
+        }
         guard status == Z_STREAM_END || (status == Z_OK && !output.isEmpty) else {
             throw SlideError.decodingFailure(
                 OpenLoupeLocalization.format("Unable to decompress Deflate stream (code %lld).", Int64(status))
@@ -795,8 +922,26 @@ public enum ImageCodec {
                 return Int((bitBuffer >> bitCount) & mask)
             }
 
+            if let expectedBytes, expectedBytes > Self.maxDecompressedBytes {
+                throw SlideError.decodingFailure(OpenLoupeLocalization.string("TIFF LZW decompressed size exceeds memory limit."))
+            }
+            let lzwLimit = expectedBytes ?? Self.maxDecompressedBytes
+            var stack = [UInt8]()
+            stack.reserveCapacity(256)
+
             @inline(__always)
-            func emitCode(_ code: Int) {
+            func appendBoundedByte(_ b: UInt8) throws -> Bool {
+                if output.count >= lzwLimit {
+                    if expectedBytes == nil {
+                        throw SlideError.decodingFailure(OpenLoupeLocalization.string("TIFF LZW decompressed size exceeds memory limit."))
+                    }
+                    return false
+                }
+                output.append(b)
+                return output.count < lzwLimit
+            }
+
+            func emitCode(_ code: Int) throws -> Bool {
                 stack.removeAll(keepingCapacity: true)
                 var c = code
                 var guardCount = 0
@@ -805,9 +950,20 @@ public enum ImageCodec {
                     c = prefix[c]
                     guardCount += 1
                 }
+                let remaining = lzwLimit - output.count
+                if stack.count > remaining {
+                    if expectedBytes == nil {
+                        throw SlideError.decodingFailure(OpenLoupeLocalization.string("TIFF LZW decompressed size exceeds memory limit."))
+                    }
+                    for b in stack.reversed().prefix(max(0, remaining)) {
+                        output.append(b)
+                    }
+                    return false
+                }
                 for b in stack.reversed() {
                     output.append(b)
                 }
+                return output.count < lzwLimit
             }
 
             var prevCode = -1
@@ -826,19 +982,19 @@ public enum ImageCodec {
                     guard code < 256 else {
                         throw SlideError.decodingFailure(OpenLoupeLocalization.string("Corrupt TIFF LZW compressed stream."))
                     }
-                    output.append(UInt8(code))
+                    if !(try appendBoundedByte(UInt8(code))) { break }
                     prevCode = code
                     continue
                 }
 
                 let curFirstByte: UInt8
                 if code < nextCode {
-                    emitCode(code)
+                    if !(try emitCode(code)) { break }
                     curFirstByte = firstByte[code]
                 } else if code == nextCode {
                     curFirstByte = firstByte[prevCode]
-                    emitCode(prevCode)
-                    output.append(curFirstByte)
+                    if !(try emitCode(prevCode)) { break }
+                    if !(try appendBoundedByte(curFirstByte)) { break }
                 } else {
                     throw SlideError.decodingFailure(OpenLoupeLocalization.string("Corrupt TIFF LZW compressed stream."))
                 }
@@ -855,10 +1011,6 @@ public enum ImageCodec {
                     else if nextCode == 2047 && codeSize == 11 { codeSize = 12 }
                 }
                 prevCode = code
-
-                if let expectedBytes, output.count >= expectedBytes {
-                    break
-                }
             }
         }
 
@@ -867,6 +1019,8 @@ public enum ImageCodec {
 
     /// TIFF PackBits (Compression = 32773) decompressor.
     public static func decompressPackBits(_ input: Data, expectedBytes: Int? = nil) -> Data {
+        let limit = min(expectedBytes ?? Self.maxDecompressedBytes, Self.maxDecompressedBytes)
+        guard limit > 0 else { return Data() }
         var output = Data()
         if let expectedBytes, expectedBytes > 0 {
             output.reserveCapacity(min(expectedBytes, 64 * 1024 * 1024))
@@ -875,23 +1029,27 @@ public enum ImageCodec {
             guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
             var i = 0
             let n = input.count
-            while i < n {
+            while i < n && output.count < limit {
+                let remaining = limit - output.count
                 let header = Int8(bitPattern: ptr[i])
                 i += 1
                 if header >= 0 {
                     let count = Int(header) + 1
                     let avail = min(count, n - i)
-                    output.append(ptr.advanced(by: i), count: avail)
+                    let toCopy = min(avail, remaining)
+                    if toCopy > 0 {
+                        output.append(ptr.advanced(by: i), count: toCopy)
+                    }
                     i += avail
                 } else if header != -128 {
                     let count = Int(-Int(header)) + 1
                     guard i < n else { break }
                     let val = ptr[i]
                     i += 1
-                    output.append(contentsOf: repeatElement(val, count: count))
-                }
-                if let expectedBytes, output.count >= expectedBytes {
-                    break
+                    let toCopy = min(count, remaining)
+                    if toCopy > 0 {
+                        output.append(contentsOf: repeatElement(val, count: toCopy))
+                    }
                 }
             }
         }

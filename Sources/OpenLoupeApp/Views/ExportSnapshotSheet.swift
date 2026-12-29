@@ -433,6 +433,7 @@ struct ExportSnapshotSheet: View {
 
         let startExport: (NSApplication.ModalResponse) -> Void = { response in
             guard response == .OK, let destURL = panel.url else { return }
+            let destSnapshot = SlideCompositor.ExportDestinationSnapshot.capture(for: destURL)
 
             guard controller.slideGeneration == capturedGen,
                   !controller.isLoading,
@@ -510,7 +511,11 @@ struct ExportSnapshotSheet: View {
 
                     // Phase 3 (uncancellable atomic commit): closing or switching slides cannot corrupt destination file.
                     let commitTask = Task.detached(priority: .userInitiated) {
-                        try SlideCompositor.writeEncodedImageAtomically(encodedData, to: destURL)
+                        try SlideCompositor.writeEncodedImageAtomically(
+                            encodedData,
+                            to: destURL,
+                            expectedDestination: destSnapshot
+                        )
                     }
                     defer {
                         controller.isExportCommitting = false

@@ -156,6 +156,19 @@ private enum StoreKitObservationAdapter {
         )
     }
 
+    private static func appTransactionRevocationDate(_ appTransaction: AppTransaction) -> Date? {
+        #if compiler(>=6.4)
+        if let date = appTransaction.revocationDate { return date }
+        #endif
+        if let json = try? JSONSerialization.jsonObject(with: appTransaction.jsonRepresentation) as? [String: Any],
+           let raw = json["appRevocationDate"], !(raw is NSNull) {
+            if let ms = raw as? Int64 { return Date(timeIntervalSince1970: TimeInterval(ms) / 1000.0) }
+            if let ms = raw as? Double { return Date(timeIntervalSince1970: ms / 1000.0) }
+            if let s = raw as? String, let ms = Int64(s) { return Date(timeIntervalSince1970: TimeInterval(ms) / 1000.0) }
+        }
+        return nil
+    }
+
     static func appTransactionObservation(from appTransaction: AppTransaction) -> AppTransactionObservation? {
         guard appTransaction.bundleID == OpenLoupeStoreConstants.expectedBundleID,
               OpenLoupeStoreConstants.supportedEnvironments.contains(appTransaction.environment.rawValue) else {
@@ -173,7 +186,7 @@ private enum StoreKitObservationAdapter {
             originalAppVersion: appTransaction.originalAppVersion,
             originalPurchaseDate: appTransaction.originalPurchaseDate,
             originalPlatform: platform,
-            revocationDate: appTransaction.revocationDate,
+            revocationDate: appTransactionRevocationDate(appTransaction),
             signedDate: appTransaction.signedDate,
             appTransactionID: appTransaction.appTransactionID
         )
@@ -1165,7 +1178,13 @@ public final class PurchaseManager {
             mergeMatchingTrialAnchors(for: store.scope)
         }
 
+        let wasExpiredObserved = retained.trialExpiredObserved
         retained.observeClock(now: now)
+        if !wasExpiredObserved && retained.trialExpiredObserved,
+           let store = unlockStore, unlockStoreLoadedCleanly {
+            try? store.save(retained, now: now)
+            persistTrialAnchors(for: store.scope)
+        }
         let cachedEntitled = retained.hasPermanentAccess || PurchaseAccessPolicy.state(
             record: retained,
             isAccessResolved: true,

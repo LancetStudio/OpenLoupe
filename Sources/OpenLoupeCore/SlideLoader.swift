@@ -1006,10 +1006,72 @@ public enum SlideCompositor {
         return mutableData as Data
     }
 
+    /// Captures the existence and inode identity of a user-confirmed save destination so asynchronous
+    /// rendering cannot silently overwrite a file that appeared or changed after confirmation.
+    public struct ExportDestinationSnapshot: Sendable, Equatable {
+        public let existedAtConfirmation: Bool
+        public let dev: UInt64
+        public let ino: UInt64
+
+        public static func capture(for url: URL) -> ExportDestinationSnapshot {
+            url.withUnsafeFileSystemRepresentation { cPath in
+                guard let cPath else {
+                    return ExportDestinationSnapshot(existedAtConfirmation: false, dev: 0, ino: 0)
+                }
+                var st = stat()
+                if Darwin.lstat(cPath, &st) == 0 {
+                    return ExportDestinationSnapshot(
+                        existedAtConfirmation: true,
+                        dev: UInt64(bitPattern: Int64(st.st_dev)),
+                        ino: UInt64(st.st_ino)
+                    )
+                }
+                return ExportDestinationSnapshot(existedAtConfirmation: false, dev: 0, ino: 0)
+            }
+        }
+    }
+
     /// Atomically writes pre-encoded PNG or TIFF image bytes to `destinationURL`.
     /// Foundation's `.atomic` uses the system `.itemReplacementDirectory` on macOS App Sandbox,
     /// ensuring an existing destination file is never partially overwritten on error.
     public static func writeEncodedImageAtomically(_ data: Data, to destinationURL: URL) throws {
+        try writeEncodedImageAtomically(data, to: destinationURL, expectedDestination: nil)
+    }
+
+    /// Atomically writes pre-encoded image bytes while guarding against post-confirmation destination changes.
+    public static func writeEncodedImageAtomically(
+        _ data: Data,
+        to destinationURL: URL,
+        expectedDestination: ExportDestinationSnapshot?
+    ) throws {
+        if let expectedDestination {
+            var coordinationError: NSError?
+            var innerError: Error?
+            let coordinator = NSFileCoordinator()
+            coordinator.coordinate(writingItemAt: destinationURL, options: [], error: &coordinationError) { coordinatedURL in
+                do {
+                    if !expectedDestination.existedAtConfirmation {
+                        try SlideCaptureGeometry.writeNewFileExclusively(data, to: coordinatedURL)
+                    } else {
+                        let current = ExportDestinationSnapshot.capture(for: coordinatedURL)
+                        guard current == expectedDestination else {
+                            throw SlideError.ioFailure(
+                                OpenLoupeLocalization.format(
+                                    "The destination file '%@' changed before export finished. Save again to confirm replacing it.",
+                                    coordinatedURL.lastPathComponent
+                                )
+                            )
+                        }
+                        try data.write(to: coordinatedURL, options: [.atomic])
+                    }
+                } catch {
+                    innerError = error
+                }
+            }
+            if let innerError { throw innerError }
+            if let coordinationError { throw coordinationError }
+            return
+        }
         do {
             try data.write(to: destinationURL, options: [.atomic])
         } catch {

@@ -1104,8 +1104,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             if spp == 1 {
                 return try decodeGrayImage(wrapped, ifd: ifd)
             } else if isFluorescence {
-                let (w, h, planes) = try ImageCodec.decodeToPlanarRGB8(wrapped)
-                return .planar8(width: w, height: h, planes: planes)
+                return try ImageCodec.decodeToPlanarFluorescence(wrapped, expectedChannels: spp)
             } else {
                 let hasContainerICC = ImageCodec.hasEmbeddedICCProfile(wrapped)
                 var (w, h, rgba) = try ImageCodec.decodeToRGBA8(
@@ -1551,9 +1550,169 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         let lastStrip = min(stripsPerPlane - 1, (y0 + copyH - 1) / rps)
         guard firstStrip <= lastStrip else { return nil }
 
-        // Decode or slice overlapping strips
-        var stripSlices: [(stripY: Int, stripH: Int, originX: Int, originY: Int, tile: DecodedTile)] = []
-        stripSlices.reserveCapacity(lastStrip - firstStrip + 1)
+        // Stream strips one at a time directly into the cropped virtual tile buffer so peak memory
+        // stays O(virtualTile + singleStrip) and every strip's pixel format / bit depth is strictly validated.
+        enum VirtualAccumulator {
+            case rgba8(Data)
+            case gray8(Data)
+            case gray16(Data)
+            case planar8([Data])
+            case planar16([Data])
+        }
+        var accumulator: VirtualAccumulator? = nil
+
+        func appendStripSlice(originX: Int, originY: Int, stripH: Int, tile: DecodedTile) throws {
+            let sw = tile.width
+            let sh = tile.height
+            guard sw > 0, sh > 0 else {
+                throw SlideError.decodingFailure(OpenLoupeLocalization.string("Decoded TIFF strip is empty."))
+            }
+            let yStart = max(y0, originY)
+            let yEnd = min(y0 + copyH, originY + min(stripH, sh))
+            let localX0 = x0 - originX
+            let wToCopy = min(copyW, max(0, sw - localX0))
+
+            if accumulator == nil {
+                switch tile {
+                case .rgba8:
+                    let bg = metadata.backgroundColor
+                    var outRGBA = Data(count: tw * th * 4)
+                    let bgR = UInt8(clamping: Int((bg.x * 255).rounded()))
+                    let bgG = UInt8(clamping: Int((bg.y * 255).rounded()))
+                    let bgB = UInt8(clamping: Int((bg.z * 255).rounded()))
+                    outRGBA.withUnsafeMutableBytes { ptr in
+                        guard let p = ptr.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                        for i in 0..<(tw * th) {
+                            p[i * 4] = bgR; p[i * 4 + 1] = bgG; p[i * 4 + 2] = bgB; p[i * 4 + 3] = 255
+                        }
+                    }
+                    accumulator = .rgba8(outRGBA)
+                case .gray8:
+                    accumulator = .gray8(Data(repeating: isFluorescence ? 0 : 255, count: tw * th))
+                case .gray16:
+                    accumulator = .gray16(Data(repeating: isFluorescence ? 0 : 255, count: tw * th * 2))
+                case .planar8(_, _, let firstPlanes):
+                    accumulator = .planar8((0..<firstPlanes.count).map { _ in Data(count: tw * th) })
+                case .planar16(_, _, let firstPlanes):
+                    accumulator = .planar16((0..<firstPlanes.count).map { _ in Data(count: tw * th * 2) })
+                }
+            }
+
+            switch (accumulator, tile) {
+            case (.rgba8(var outRGBA), .rgba8(_, _, let sData)):
+                let needed = try Self.checkedProduct([sw, sh, 4], maxValue: Self.maxDecodedBlockBytes)
+                guard sData.count >= needed else {
+                    throw SlideError.decodingFailure(OpenLoupeLocalization.string("TIFF strip buffer is truncated."))
+                }
+                if yStart < yEnd, localX0 >= 0, wToCopy > 0 {
+                    sData.withUnsafeBytes { sRaw in
+                        outRGBA.withUnsafeMutableBytes { dRaw in
+                            guard let s = sRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                                  let d = dRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                            for y in yStart..<yEnd {
+                                let sy = y - originY
+                                let dy = y - y0
+                                memcpy(d.advanced(by: dy * tw * 4), s.advanced(by: (sy * sw + localX0) * 4), wToCopy * 4)
+                            }
+                        }
+                    }
+                }
+                accumulator = .rgba8(outRGBA)
+
+            case (.gray8(var outData), .gray8(_, _, let sData)):
+                let needed = try Self.checkedProduct([sw, sh], maxValue: Self.maxDecodedBlockBytes)
+                guard sData.count >= needed else {
+                    throw SlideError.decodingFailure(OpenLoupeLocalization.string("TIFF strip buffer is truncated."))
+                }
+                if yStart < yEnd, localX0 >= 0, wToCopy > 0 {
+                    sData.withUnsafeBytes { sRaw in
+                        outData.withUnsafeMutableBytes { dRaw in
+                            guard let s = sRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                                  let d = dRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                            for y in yStart..<yEnd {
+                                let sy = y - originY
+                                let dy = y - y0
+                                memcpy(d.advanced(by: dy * tw), s.advanced(by: sy * sw + localX0), wToCopy)
+                            }
+                        }
+                    }
+                }
+                accumulator = .gray8(outData)
+
+            case (.gray16(var outData), .gray16(_, _, let sData)):
+                let needed = try Self.checkedProduct([sw, sh, 2], maxValue: Self.maxDecodedBlockBytes)
+                guard sData.count >= needed else {
+                    throw SlideError.decodingFailure(OpenLoupeLocalization.string("TIFF strip buffer is truncated."))
+                }
+                if yStart < yEnd, localX0 >= 0, wToCopy > 0 {
+                    sData.withUnsafeBytes { sRaw in
+                        outData.withUnsafeMutableBytes { dRaw in
+                            guard let s = sRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                                  let d = dRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                            for y in yStart..<yEnd {
+                                let sy = y - originY
+                                let dy = y - y0
+                                memcpy(d.advanced(by: dy * tw * 2), s.advanced(by: (sy * sw + localX0) * 2), wToCopy * 2)
+                            }
+                        }
+                    }
+                }
+                accumulator = .gray16(outData)
+
+            case (.planar8(var outPlanes), .planar8(_, _, let srcPlanes)):
+                guard srcPlanes.count == outPlanes.count else {
+                    throw SlideError.decodingFailure(OpenLoupeLocalization.string("TIFF strip channel count mismatch."))
+                }
+                let needed = try Self.checkedProduct([sw, sh], maxValue: Self.maxDecodedBlockBytes)
+                for p in srcPlanes where p.count < needed {
+                    throw SlideError.decodingFailure(OpenLoupeLocalization.string("TIFF strip buffer is truncated."))
+                }
+                if yStart < yEnd, localX0 >= 0, wToCopy > 0 {
+                    for c in 0..<outPlanes.count {
+                        srcPlanes[c].withUnsafeBytes { sRaw in
+                            outPlanes[c].withUnsafeMutableBytes { dRaw in
+                                guard let s = sRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                                      let d = dRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                                for y in yStart..<yEnd {
+                                    let sy = y - originY
+                                    let dy = y - y0
+                                    memcpy(d.advanced(by: dy * tw), s.advanced(by: sy * sw + localX0), wToCopy)
+                                }
+                            }
+                        }
+                    }
+                }
+                accumulator = .planar8(outPlanes)
+
+            case (.planar16(var outPlanes), .planar16(_, _, let srcPlanes)):
+                guard srcPlanes.count == outPlanes.count else {
+                    throw SlideError.decodingFailure(OpenLoupeLocalization.string("TIFF strip channel count mismatch."))
+                }
+                let needed = try Self.checkedProduct([sw, sh, 2], maxValue: Self.maxDecodedBlockBytes)
+                for p in srcPlanes where p.count < needed {
+                    throw SlideError.decodingFailure(OpenLoupeLocalization.string("TIFF strip buffer is truncated."))
+                }
+                if yStart < yEnd, localX0 >= 0, wToCopy > 0 {
+                    for c in 0..<outPlanes.count {
+                        srcPlanes[c].withUnsafeBytes { sRaw in
+                            outPlanes[c].withUnsafeMutableBytes { dRaw in
+                                guard let s = sRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                                      let d = dRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                                for y in yStart..<yEnd {
+                                    let sy = y - originY
+                                    let dy = y - y0
+                                    memcpy(d.advanced(by: dy * tw * 2), s.advanced(by: (sy * sw + localX0) * 2), wToCopy * 2)
+                                }
+                            }
+                        }
+                    }
+                }
+                accumulator = .planar16(outPlanes)
+
+            default:
+                throw SlideError.decodingFailure(OpenLoupeLocalization.string("TIFF strip pixel format or bit depth mismatch."))
+            }
+        }
 
         let planeCount = ifd.planarConfiguration == 2 ? spp : 1
         for stripIdx in firstStrip...lastStrip {
@@ -1602,7 +1761,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                     regionH: localY1 - localY0,
                     applyICC: applyICC
                 ) {
-                    stripSlices.append((stripY: stripY + localY0, stripH: localY1 - localY0, originX: x0, originY: stripY + localY0, tile: sliced))
+                    try appendStripSlice(originX: x0, originY: stripY + localY0, stripH: localY1 - localY0, tile: sliced)
                     continue
                 }
                 if isGiantStrip {
@@ -1651,147 +1810,22 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                     return try self.decodeBlock(raw: raw, ifd: ifd, blockWidth: ifd.width, blockHeight: stripH, applyICC: applyICC)
                 }
             }
-            stripSlices.append((stripY: stripY, stripH: stripH, originX: 0, originY: stripY, tile: decoded))
+            try appendStripSlice(originX: 0, originY: stripY, stripH: stripH, tile: decoded)
         }
 
-        guard let firstTile = stripSlices.first?.tile else { return nil }
-
-        // Assemble cropped virtual tile preserving all pixel formats & channels
-        switch firstTile {
-        case .rgba8:
-            let bg = metadata.backgroundColor
-            var outRGBA = Data(count: tw * th * 4)
-            let bgR = UInt8(clamping: Int((bg.x * 255).rounded()))
-            let bgG = UInt8(clamping: Int((bg.y * 255).rounded()))
-            let bgB = UInt8(clamping: Int((bg.z * 255).rounded()))
-            outRGBA.withUnsafeMutableBytes { ptr in
-                guard let p = ptr.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                for i in 0..<(tw * th) {
-                    p[i * 4] = bgR; p[i * 4 + 1] = bgG; p[i * 4 + 2] = bgB; p[i * 4 + 3] = 255
-                }
-            }
-            for item in stripSlices {
-                guard case .rgba8(let sw, let sh, let sData) = item.tile else { continue }
-                let yStart = max(y0, item.originY)
-                let yEnd = min(y0 + copyH, item.originY + min(item.stripH, sh))
-                let localX0 = x0 - item.originX
-                let wToCopy = min(copyW, max(0, sw - localX0))
-                guard yStart < yEnd, localX0 >= 0, wToCopy > 0 else { continue }
-                sData.withUnsafeBytes { sRaw in
-                    outRGBA.withUnsafeMutableBytes { dRaw in
-                        guard let s = sRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                              let d = dRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                        for y in yStart..<yEnd {
-                            let sy = y - item.originY
-                            let dy = y - y0
-                            memcpy(d.advanced(by: dy * tw * 4), s.advanced(by: (sy * sw + localX0) * 4), wToCopy * 4)
-                        }
-                    }
-                }
-            }
+        switch accumulator {
+        case .rgba8(let outRGBA):
             return .rgba8(width: tw, height: th, data: outRGBA)
-
-        case .gray8:
-            var outData = Data(repeating: isFluorescence ? 0 : 255, count: tw * th)
-            for item in stripSlices {
-                guard let plane = item.tile.channelPlane(componentIndex: 0) else { continue }
-                let sw = item.tile.width
-                let sh = item.tile.height
-                let yStart = max(y0, item.originY)
-                let yEnd = min(y0 + copyH, item.originY + min(item.stripH, sh))
-                let localX0 = x0 - item.originX
-                let wToCopy = min(copyW, max(0, sw - localX0))
-                guard yStart < yEnd, localX0 >= 0, wToCopy > 0 else { continue }
-                plane.data.withUnsafeBytes { sRaw in
-                    outData.withUnsafeMutableBytes { dRaw in
-                        guard let s = sRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                              let d = dRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                        for y in yStart..<yEnd {
-                            let sy = y - item.originY
-                            let dy = y - y0
-                            memcpy(d.advanced(by: dy * tw), s.advanced(by: sy * sw + localX0), wToCopy)
-                        }
-                    }
-                }
-            }
+        case .gray8(let outData):
             return .gray8(width: tw, height: th, data: outData)
-
-        case .gray16:
-            var outData = Data(repeating: isFluorescence ? 0 : 255, count: tw * th * 2)
-            for item in stripSlices {
-                guard let plane = item.tile.channelPlane(componentIndex: 0) else { continue }
-                let sw = item.tile.width
-                let sh = item.tile.height
-                let yStart = max(y0, item.originY)
-                let yEnd = min(y0 + copyH, item.originY + min(item.stripH, sh))
-                let localX0 = x0 - item.originX
-                let wToCopy = min(copyW, max(0, sw - localX0))
-                guard yStart < yEnd, localX0 >= 0, wToCopy > 0 else { continue }
-                plane.data.withUnsafeBytes { sRaw in
-                    outData.withUnsafeMutableBytes { dRaw in
-                        guard let s = sRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                              let d = dRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                        for y in yStart..<yEnd {
-                            let sy = y - item.originY
-                            let dy = y - y0
-                            memcpy(d.advanced(by: dy * tw * 2), s.advanced(by: (sy * sw + localX0) * 2), wToCopy * 2)
-                        }
-                    }
-                }
-            }
+        case .gray16(let outData):
             return .gray16(width: tw, height: th, data: outData)
-
-        case .planar8(_, _, let firstPlanes):
-            let planeCount = firstPlanes.count
-            var outPlanes = (0..<planeCount).map { _ in Data(count: tw * th) }
-            for item in stripSlices {
-                guard case .planar8(let sw, let sh, let srcPlanes) = item.tile else { continue }
-                let yStart = max(y0, item.originY)
-                let yEnd = min(y0 + copyH, item.originY + min(item.stripH, sh))
-                let localX0 = x0 - item.originX
-                let wToCopy = min(copyW, max(0, sw - localX0))
-                guard yStart < yEnd, localX0 >= 0, wToCopy > 0 else { continue }
-                for c in 0..<min(planeCount, srcPlanes.count) {
-                    srcPlanes[c].withUnsafeBytes { sRaw in
-                        outPlanes[c].withUnsafeMutableBytes { dRaw in
-                            guard let s = sRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                                  let d = dRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                            for y in yStart..<yEnd {
-                                let sy = y - item.originY
-                                let dy = y - y0
-                                memcpy(d.advanced(by: dy * tw), s.advanced(by: sy * sw + localX0), wToCopy)
-                            }
-                        }
-                    }
-                }
-            }
+        case .planar8(let outPlanes):
             return .planar8(width: tw, height: th, planes: outPlanes)
-
-        case .planar16(_, _, let firstPlanes):
-            let planeCount = firstPlanes.count
-            var outPlanes = (0..<planeCount).map { _ in Data(count: tw * th * 2) }
-            for item in stripSlices {
-                guard case .planar16(let sw, let sh, let srcPlanes) = item.tile else { continue }
-                let yStart = max(y0, item.originY)
-                let yEnd = min(y0 + copyH, item.originY + min(item.stripH, sh))
-                let localX0 = x0 - item.originX
-                let wToCopy = min(copyW, max(0, sw - localX0))
-                guard yStart < yEnd, localX0 >= 0, wToCopy > 0 else { continue }
-                for c in 0..<min(planeCount, srcPlanes.count) {
-                    srcPlanes[c].withUnsafeBytes { sRaw in
-                        outPlanes[c].withUnsafeMutableBytes { dRaw in
-                            guard let s = sRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                                  let d = dRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                            for y in yStart..<yEnd {
-                                let sy = y - item.originY
-                                let dy = y - y0
-                                memcpy(d.advanced(by: dy * tw * 2), s.advanced(by: (sy * sw + localX0) * 2), wToCopy * 2)
-                            }
-                        }
-                    }
-                }
-            }
+        case .planar16(let outPlanes):
             return .planar16(width: tw, height: th, planes: outPlanes)
+        case nil:
+            return nil
         }
     }
 

@@ -1804,6 +1804,7 @@ public final class SlideCaptureController {
         }
         let handleResponse: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             guard let self, response == .OK, let destURL = panel.url else { return }
+            let destSnapshot = SlideCompositor.ExportDestinationSnapshot.capture(for: destURL)
             guard doc.slideGeneration == frozenGen,
                   !doc.isLoading,
                   doc.metadata != nil,
@@ -1875,7 +1876,11 @@ public final class SlideCaptureController {
                     self.isCaptureCommitting = true
                     defer { self.isCaptureCommitting = false }
                     let commitTask = Task.detached(priority: .userInitiated) {
-                        try SlideCompositor.writeEncodedImageAtomically(encoded.data, to: destURL)
+                        try SlideCompositor.writeEncodedImageAtomically(
+                            encoded.data,
+                            to: destURL,
+                            expectedDestination: destSnapshot
+                        )
                     }
                     try await commitTask.value
 
