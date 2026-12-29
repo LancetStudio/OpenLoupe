@@ -4,7 +4,7 @@
 
 OpenLoupe 是适用于 Mac、iPhone 和 iPad 的全景病理与多重免疫荧光切片阅片器，基于 **Swift 6、SwiftUI 与 Metal** 构建。
 
-**MIT 开源 · 纯原生 Swift 与 Metal · 切片在设备上处理**
+**GPLv3 开源 · 纯原生 Swift 与 Metal · 切片在设备上处理**
 
 > **科研与教学用途声明：** OpenLoupe 仅用于医学科研、教学与一般显微图像浏览，**并非医疗器械，不可用于临床病理诊断**。
 
@@ -69,4 +69,6 @@ cp Config/LocalSigning.xcconfig.example Config/LocalSigning.xcconfig
 
 ## 开源协议
 
-本项目基于 **MIT License** 开源，详见 [LICENSE](LICENSE)。
+本项目基于 **GNU General Public License v3.0（`GPL-3.0-only`）** 开源，详见 [LICENSE](LICENSE)。
+
+Copyright © 2026 Lancet Studio。App Store 官方发行版由唯一著作权人 Lancet Studio 另行发行。向本仓库提交 Pull Request 或代码贡献即表示你同意 Lancet Studio 同时在 GPL-3.0-only 与官方 App Store 发行版条款下使用和分发该贡献。

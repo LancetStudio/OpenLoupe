@@ -1512,7 +1512,7 @@ private final class ObserverTokenBox: @unchecked Sendable {
 
 #else
 
-/// Open-source GitHub / MIT channel stub: zero StoreKit linkage, zero paywall, always unlocked.
+/// Open-source GitHub / GPL-3.0 channel stub: zero StoreKit linkage, zero paywall, always unlocked.
 @MainActor
 @Observable
 public final class PurchaseManager {

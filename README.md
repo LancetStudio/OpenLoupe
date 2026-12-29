@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 OpenLoupe is a whole-slide pathology and multiplex fluorescence viewer for Mac, iPhone, and iPad, built with **Swift 6, SwiftUI, and Metal**.
 
-**MIT Licensed · Pure Native Swift & Metal · On-device slide processing**
+**GPLv3 Licensed · Pure Native Swift & Metal · On-device slide processing**
 
 > **Research & Educational Use Only:** OpenLoupe is designed exclusively for scientific research, teaching, and general microscopy image inspection. It is **not** a medical device and must **not** be used for clinical diagnosis.
 
@@ -69,4 +69,6 @@ Every `.mrxs` slide consists of a `.mrxs` index file paired with a same-name com
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
+GNU General Public License v3.0 (`GPL-3.0-only`) — see [LICENSE](LICENSE).
+
+Copyright © 2026 Lancet Studio. Official App Store releases are distributed separately by Lancet Studio as sole copyright holder. By submitting a pull request or contribution, you agree that Lancet Studio may include and distribute your contribution under both GPL-3.0-only and the official App Store release terms.

@@ -81,7 +81,7 @@
 	<key>OpenLoupePublisher</key>
 	<string>$(OPENLOUPE_PUBLISHER)</string>
 	<key>NSHumanReadableCopyright</key>
-	<string>Copyright © 2026 OpenLoupe Contributors. MIT License.</string>
+	<string>Copyright © 2026 Lancet Studio.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>UTImportedTypeDeclarations</key>
