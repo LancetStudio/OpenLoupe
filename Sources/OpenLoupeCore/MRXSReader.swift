@@ -1549,15 +1549,7 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
 
         let zoomBase = hierBases[ini.zoomHierIndex] ?? 0
 
-        // Group 0 (FilterLevel_0 or brightfield RGB) always lives at the zoom hierarchy base.
-        for lvl in 0..<zoomCount {
-            if let map = try readHierRecord(at: zoomBase + lvl, strict: true) {
-                tileMaps[TileGroupLevelKey(planeGroup: 0, level: lvl)] = map
-            }
-        }
-
-        // Additional FilterLevel groups (FilterLevel_1, FilterLevel_3, ...)
-        if filterLevelNames.count > 1, let fHier = ini.filterHierIndex {
+        if !filterLevelNames.isEmpty, let fHier = ini.filterHierIndex {
             let filterLayer = ini.hierLayers.first(where: { $0.index == fHier })
             let filterStride = max(zoomCount, productStrides[fHier] ?? zoomCount)
             let cumulativeFilterBase = cumulativeBases[fHier] ?? (hierBases[fHier] ?? (2 * zoomCount))
@@ -1579,9 +1571,10 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                 return false
             }
 
-            // Pre-compute exact filter slots so sparse filter groups never steal another group's slot.
-            var exactSlotByGroup: [Int: Int] = [0: zoomBase]
-            for g in 1..<filterLevelNames.count {
+            // Pre-compute exact filter slots for ALL logical groups (including group 0 when the first active
+            // filter is sparse, e.g. FilterLevel_2) so sparse groups never read physical slot 0 or steal another slot.
+            var exactSlotByGroup: [Int: Int] = [:]
+            for g in 0..<filterLevelNames.count {
                 let flLower = filterLevelNames[g].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 var k: Int? = filterLayer?.values.firstIndex(where: {
                     $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == flLower
@@ -1595,11 +1588,11 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                 }
             }
             let allExactSlots = Set(exactSlotByGroup.values)
-            var usedGroupBases: Set<Int> = [zoomBase]
+            var usedGroupBases: Set<Int> = []
 
-            for groupIdx in 1..<filterLevelNames.count {
+            for groupIdx in 0..<filterLevelNames.count {
                 let ownExactSlot = exactSlotByGroup[groupIdx]
-                let groupOffset = (groupIdx - 1) * zoomCount
+                let groupOffset = max(0, groupIdx - 1) * zoomCount
                 var candidates: [Int] = []
                 func addCandidate(_ slot: Int) {
                     guard slot >= 0, !candidates.contains(slot), !usedGroupBases.contains(slot) else { return }
@@ -1607,20 +1600,37 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                     candidates.append(slot)
                 }
                 if let ownSlot = ownExactSlot { addCandidate(ownSlot) }
-                addCandidate(zoomBase + groupIdx * filterStride)
-                addCandidate(cumulativeFilterBase + groupOffset)
-                addCandidate(strideFilterBase + groupOffset)
+                if groupIdx == 0 {
+                    // Only fall back to zoomBase (physical slot 0) when group 0 did not resolve to a higher filter slot.
+                    if ownExactSlot == nil || ownExactSlot == zoomBase {
+                        addCandidate(zoomBase)
+                    } else {
+                        if cumulativeFilterBase != zoomBase { addCandidate(cumulativeFilterBase) }
+                        if strideFilterBase != zoomBase { addCandidate(strideFilterBase) }
+                    }
+                } else {
+                    addCandidate(zoomBase + groupIdx * filterStride)
+                    addCandidate(cumulativeFilterBase + groupOffset)
+                    addCandidate(strideFilterBase + groupOffset)
+                }
 
                 let chosenBase = candidates.first(where: { baseHasLevel0Tiles($0) })
                     ?? candidates.first(where: { baseHasAnyTiles($0) })
                     ?? ownExactSlot
-                    ?? (candidates.first ?? (cumulativeFilterBase + groupOffset))
+                    ?? (candidates.first ?? (groupIdx == 0 ? zoomBase : (cumulativeFilterBase + groupOffset)))
                 usedGroupBases.insert(chosenBase)
 
                 for lvl in 0..<zoomCount {
                     if let map = try readHierRecord(at: chosenBase + lvl, strict: true) {
                         tileMaps[TileGroupLevelKey(planeGroup: groupIdx, level: lvl)] = map
                     }
+                }
+            }
+        } else {
+            // Brightfield or single-hierarchy MRXS without a filter layer: group 0 lives at zoomBase.
+            for lvl in 0..<zoomCount {
+                if let map = try readHierRecord(at: zoomBase + lvl, strict: true) {
+                    tileMaps[TileGroupLevelKey(planeGroup: 0, level: lvl)] = map
                 }
             }
         }

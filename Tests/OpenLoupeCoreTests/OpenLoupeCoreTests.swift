@@ -5462,6 +5462,227 @@ final class OpenLoupeCoreTests: XCTestCase {
         let g2L1 = try await sparseReader.readTile(level: 1, col: 0, row: 0, planeGroup: 2)
         XCTAssertNotNil(g2L1, "OL-05 R2: FilterLevel_3 missed its own L1 tile!")
     }
+
+    func testAuditP1Regressions_SparseFirstMRXS_OMETiffOrderAndStride_InPlaceExport_JPEGDims() async throws {
+        // 1. MRXS sparse non-zero first active filter (FilterLevel_2 & FilterLevel_3; slot 0 has decoy 200, slot 2 has 150)
+        func makeSolidPNG(r: UInt8, g: UInt8, b: UInt8, size: Int = 16) throws -> Data {
+            var px = [UInt8](repeating: 255, count: size * size * 4)
+            for i in 0..<(size * size) { px[i * 4] = r; px[i * 4 + 1] = g; px[i * 4 + 2] = b }
+            let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+            let ctx = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: size * 4, space: cs,
+                                bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.noneSkipLast.rawValue)!
+            _ = px.withUnsafeBytes { memcpy(ctx.data!, $0.baseAddress!, size * size * 4) }
+            let cg = ctx.makeImage()!
+            let out = NSMutableData()
+            let dst = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil)!
+            CGImageDestinationAddImage(dst, cg, nil)
+            XCTAssertTrue(CGImageDestinationFinalize(dst))
+            return out as Data
+        }
+        let sparseFirstDir = tempDir.appendingPathComponent("MRXS_SparseFirst", isDirectory: true)
+        try FileManager.default.createDirectory(at: sparseFirstDir, withIntermediateDirectories: true)
+        let sparseFirstIni = """
+        [GENERAL]
+        SLIDE_ID = SPARSEFIRST00001
+        SLIDE_TYPE = SLIDE_TYPE_FLUORESCENCE
+        IMAGENUMBER_X = 1
+        IMAGENUMBER_Y = 1
+        IMAGE_NUMBER_OF_ZOOMLEVELS = 2
+        [HIERARCHICAL]
+        HIER_COUNT = 2
+        HIER_0_NAME = Slide zoom level
+        HIER_0_COUNT = 2
+        HIER_0_VAL_0 = ZoomLevel_0
+        HIER_0_VAL_1 = ZoomLevel_1
+        HIER_0_VAL_0_SECTION = LAYER_0_LEVEL_0_SECTION
+        HIER_0_VAL_1_SECTION = LAYER_0_LEVEL_1_SECTION
+        HIER_1_NAME = Slide filter level
+        HIER_1_COUNT = 4
+        HIER_1_VAL_0 = FilterLevel_0
+        HIER_1_VAL_1 = FilterLevel_1
+        HIER_1_VAL_2 = FilterLevel_2
+        HIER_1_VAL_2_SECTION = FILTER_0
+        HIER_1_VAL_3 = FilterLevel_3
+        HIER_1_VAL_3_SECTION = FILTER_1
+        [LAYER_0_LEVEL_0_SECTION]
+        DIGITIZER_WIDTH = 16
+        DIGITIZER_HEIGHT = 16
+        IMAGE_CONCAT_FACTOR = 0
+        IMAGE_FORMAT = PNG
+        [LAYER_0_LEVEL_1_SECTION]
+        DIGITIZER_WIDTH = 16
+        DIGITIZER_HEIGHT = 16
+        IMAGE_CONCAT_FACTOR = 1
+        IMAGE_FORMAT = PNG
+        [DATAFILE]
+        FILE_COUNT = 1
+        FILE_0 = Data0000.dat
+        [FILTER_0]
+        FILTER_NAME = FITC
+        DATA_IN_THIS_FILTER_LEVEL = FilterLevel_2
+        STORING_CHANNEL_NUMBER = 0
+        [FILTER_1]
+        FILTER_NAME = Cy5
+        DATA_IN_THIS_FILTER_LEVEL = FilterLevel_3
+        STORING_CHANNEL_NUMBER = 0
+        """
+        try sparseFirstIni.write(to: sparseFirstDir.appendingPathComponent("Slidedat.ini"), atomically: true, encoding: .utf8)
+        let decoySlot0 = try makeSolidPNG(r: 200, g: 0, b: 0)
+        let trueSlot2 = try makeSolidPNG(r: 150, g: 0, b: 0)
+        let trueSlot3 = try makeSolidPNG(r: 90, g: 0, b: 0)
+        var datBlob = Data()
+        let off0 = UInt32(datBlob.count); datBlob.append(decoySlot0)
+        let off2 = UInt32(datBlob.count); datBlob.append(trueSlot2)
+        let off3 = UInt32(datBlob.count); datBlob.append(trueSlot3)
+        try datBlob.write(to: sparseFirstDir.appendingPathComponent("Data0000.dat"))
+        let idxWithDecoy = buildMRXSIndexDat(
+            slideID: "SPARSEFIRST00001",
+            hierRecords: [
+                [(0, off0, UInt32(decoySlot0.count), 0)], [],
+                [], [],
+                [(0, off2, UInt32(trueSlot2.count), 0)], [],
+                [(0, off3, UInt32(trueSlot3.count), 0)], []
+            ],
+            nonHierRecords: []
+        )
+        try idxWithDecoy.write(to: sparseFirstDir.appendingPathComponent("Index.dat"))
+        let sfReader = try MRXSReader(url: sparseFirstDir)
+        let fitcTile = try await sfReader.readTile(level: 0, col: 0, row: 0, planeGroup: 0)
+        XCTAssertEqual(fitcTile?.channelPlane(componentIndex: 0)?.data[0], 150,
+                       "First active sparse FilterLevel_2 must read slot 2 (150), not physical slot 0 (200)")
+        let cy5Tile = try await sfReader.readTile(level: 0, col: 0, row: 0, planeGroup: 1)
+        XCTAssertEqual(cy5Tile?.channelPlane(componentIndex: 0)?.data[0], 90)
+
+        // Also verify slot 0 completely empty still loads FilterLevel_2 cleanly
+        let idxEmptySlot0 = buildMRXSIndexDat(
+            slideID: "SPARSEFIRST00001",
+            hierRecords: [
+                [], [],
+                [], [],
+                [(0, off2, UInt32(trueSlot2.count), 0)], [],
+                [(0, off3, UInt32(trueSlot3.count), 0)], []
+            ],
+            nonHierRecords: []
+        )
+        try idxEmptySlot0.write(to: sparseFirstDir.appendingPathComponent("Index.dat"))
+        let sfReaderEmpty0 = try MRXSReader(url: sparseFirstDir)
+        let fitcTile2 = try await sfReaderEmpty0.readTile(level: 0, col: 0, row: 0, planeGroup: 0)
+        XCTAssertEqual(fitcTile2?.channelPlane(componentIndex: 0)?.data[0], 150)
+
+        // 2. Flat OME-TIFF with reordered explicit TiffData must NOT infer unmapped downsampled IFDs that swap channels
+        let reorderedOMEURL = tempDir.appendingPathComponent("ReorderedExplicit.ome.tif")
+        let reorderedOME = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06">
+          <Image ID="Image:0" Name="Swapped">
+            <Pixels ID="Pixels:0" DimensionOrder="XYCZT" Type="uint8" SizeX="16" SizeY="16" SizeC="2" SizeZ="1" SizeT="1">
+              <Channel ID="Channel:0:0" Name="Red" EmissionWavelength="620"/>
+              <Channel ID="Channel:0:1" Name="Green" EmissionWavelength="520"/>
+              <TiffData IFD="1" FirstC="0" FirstZ="0" FirstT="0" PlaneCount="1"/>
+              <TiffData IFD="0" FirstC="1" FirstZ="0" FirstT="0" PlaneCount="1"/>
+            </Pixels>
+          </Image>
+        </OME>
+        """
+        var reorderedBuilder = SimpleClassicTIFFBuilder()
+        reorderedBuilder.addStrippedGray8IFD(width: 16, height: 16, pixels: Data(repeating: 10, count: 256), description: reorderedOME)
+        reorderedBuilder.addStrippedGray8IFD(width: 16, height: 16, pixels: Data(repeating: 220, count: 256), description: nil)
+        reorderedBuilder.addStrippedGray8IFD(width: 8, height: 8, pixels: Data(repeating: 10, count: 64), description: nil)
+        reorderedBuilder.addStrippedGray8IFD(width: 8, height: 8, pixels: Data(repeating: 220, count: 64), description: nil)
+        try reorderedBuilder.finalize().write(to: reorderedOMEURL)
+        let reorderedReader = try OpenLoupeLoader.open(url: reorderedOMEURL)
+        XCTAssertEqual(reorderedReader.metadata.levels.count, 1,
+                       "Explicit TiffData OME-TIFF must not infer flat downsampled levels in raw IFD order")
+        let l0Red = try await reorderedReader.readTile(level: 0, col: 0, row: 0, planeGroup: 0)
+        let l0Green = try await reorderedReader.readTile(level: 0, col: 0, row: 0, planeGroup: 1)
+        XCTAssertEqual(l0Red?.channelPlane(componentIndex: 0)?.data[0], 220)
+        XCTAssertEqual(l0Green?.channelPlane(componentIndex: 0)?.data[0], 10)
+
+        // 3. Incomplete OME-TIFF (XYZCT, SizeZ=2, SizeC=2, only 2 IFDs) must fail instead of turning Z-slices into channels
+        let incompleteZURL = tempDir.appendingPathComponent("IncompleteXYZCT.ome.tif")
+        let incompleteZOME = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06">
+          <Image ID="Image:0" Name="TruncatedZ">
+            <Pixels ID="Pixels:0" DimensionOrder="XYZCT" Type="uint8" SizeX="16" SizeY="16" SizeC="2" SizeZ="2" SizeT="1">
+              <Channel ID="Channel:0:0" Name="Red" EmissionWavelength="620"/>
+              <Channel ID="Channel:0:1" Name="Green" EmissionWavelength="520"/>
+            </Pixels>
+          </Image>
+        </OME>
+        """
+        var incBuilder = SimpleClassicTIFFBuilder()
+        incBuilder.addStrippedGray8IFD(width: 16, height: 16, pixels: Data(repeating: 11, count: 256), description: incompleteZOME)
+        incBuilder.addStrippedGray8IFD(width: 16, height: 16, pixels: Data(repeating: 21, count: 256), description: nil)
+        try incBuilder.finalize().write(to: incompleteZURL)
+        XCTAssertThrowsError(try OpenLoupeLoader.open(url: incompleteZURL),
+                             "Incomplete OME-TIFF missing Z/C planes must be rejected")
+
+        // 4. ExportDestinationSnapshot detects in-place modification (same inode) after save confirmation
+        let exportTarget = tempDir.appendingPathComponent("in_place_guard.png")
+        try Data("ORIGINAL-CONTENT".utf8).write(to: exportTarget)
+        let confirmedSnap = SlideCompositor.ExportDestinationSnapshot.capture(for: exportTarget)
+        let fh = try FileHandle(forWritingTo: exportTarget)
+        try fh.seek(toOffset: 0)
+        try fh.write(contentsOf: Data("MODIFIED-INPLACE".utf8))
+        try fh.close()
+        XCTAssertThrowsError(
+            try SlideCompositor.writeEncodedImageAtomically(
+                Data("EXPORTED-BYTES".utf8),
+                to: exportTarget,
+                expectedDestination: confirmedSnap
+            ),
+            "In-place modification of confirmed destination must block overwrite"
+        )
+        XCTAssertEqual(try Data(contentsOf: exportTarget), Data("MODIFIED-INPLACE".utf8))
+
+        // 5. Tiled JPEG TIFF whose compressed tile decodes to 16x16 instead of declared 32x32 is rejected
+        func makeSolidJPEG(size: Int) throws -> Data {
+            let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+            let ctx = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: size * 4, space: cs,
+                                bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.noneSkipLast.rawValue)!
+            ctx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
+            ctx.fill(CGRect(x: 0, y: 0, width: size, height: size))
+            let cg = ctx.makeImage()!
+            let out = NSMutableData()
+            let dst = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil)!
+            CGImageDestinationAddImage(dst, cg, nil)
+            XCTAssertTrue(CGImageDestinationFinalize(dst))
+            return out as Data
+        }
+        let smallJPEG = try makeSolidJPEG(size: 16)
+        var badTileTIFF = Data([0x49, 0x49, 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00])
+        func u16(_ v: UInt16) { var le = v.littleEndian; withUnsafeBytes(of: &le) { badTileTIFF.append(contentsOf: $0) } }
+        func u32(_ v: UInt32) { var le = v.littleEndian; withUnsafeBytes(of: &le) { badTileTIFF.append(contentsOf: $0) } }
+        let entries: [(UInt16, UInt16, UInt32, UInt32)] = [
+            (256, 4, 1, 32), (257, 4, 1, 32), (258, 3, 3, 0), // bps offset patched below
+            (259, 3, 1, 7), (262, 3, 1, 2), (277, 3, 1, 3),
+            (322, 4, 1, 32), (323, 4, 1, 32),
+            (324, 4, 1, 0), (325, 4, 1, UInt32(smallJPEG.count))
+        ]
+        let ifdEnd = 8 + 2 + entries.count * 12 + 4
+        let bpsOff = UInt32(ifdEnd)
+        let tileOff = bpsOff + 6
+        u16(UInt16(entries.count))
+        for (tag, type, count, val) in entries {
+            u16(tag); u16(type); u32(count)
+            if tag == 258 { u32(bpsOff) }
+            else if tag == 324 { u32(tileOff) }
+            else { u32(val) }
+        }
+        u32(0)
+        u16(8); u16(8); u16(8)
+        badTileTIFF.append(smallJPEG)
+        let badTileURL = tempDir.appendingPathComponent("MismatchedJPEGTile.svs")
+        try badTileTIFF.write(to: badTileURL)
+        let badTileReader = try OpenLoupeLoader.open(url: badTileURL)
+        do {
+            _ = try await badTileReader.readTile(level: 0, col: 0, row: 0, planeGroup: 0)
+            XCTFail("Expected decodingFailure for 16x16 JPEG inside declared 32x32 TIFF tile")
+        } catch {
+            // Expected decodingFailure
+        }
+    }
 }
 
 private final class CountingMockFluorescenceReader: SlideReader, @unchecked Sendable {

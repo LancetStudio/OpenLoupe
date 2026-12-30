@@ -1006,27 +1006,44 @@ public enum SlideCompositor {
         return mutableData as Data
     }
 
-    /// Captures the existence and inode identity of a user-confirmed save destination so asynchronous
-    /// rendering cannot silently overwrite a file that appeared or changed after confirmation.
+    /// Captures the existence, inode identity, size, and modification/status-change timestamps of a
+    /// user-confirmed save destination so asynchronous rendering cannot silently overwrite a file that
+    /// appeared, was replaced, or was modified in place after confirmation.
     public struct ExportDestinationSnapshot: Sendable, Equatable {
         public let existedAtConfirmation: Bool
         public let dev: UInt64
         public let ino: UInt64
+        public let size: Int64
+        public let mtimeSec: Int
+        public let mtimeNsec: Int
+        public let ctimeSec: Int
+        public let ctimeNsec: Int
 
         public static func capture(for url: URL) -> ExportDestinationSnapshot {
             url.withUnsafeFileSystemRepresentation { cPath in
                 guard let cPath else {
-                    return ExportDestinationSnapshot(existedAtConfirmation: false, dev: 0, ino: 0)
+                    return ExportDestinationSnapshot(
+                        existedAtConfirmation: false, dev: 0, ino: 0,
+                        size: 0, mtimeSec: 0, mtimeNsec: 0, ctimeSec: 0, ctimeNsec: 0
+                    )
                 }
                 var st = stat()
                 if Darwin.lstat(cPath, &st) == 0 {
                     return ExportDestinationSnapshot(
                         existedAtConfirmation: true,
                         dev: UInt64(bitPattern: Int64(st.st_dev)),
-                        ino: UInt64(st.st_ino)
+                        ino: UInt64(st.st_ino),
+                        size: Int64(st.st_size),
+                        mtimeSec: st.st_mtimespec.tv_sec,
+                        mtimeNsec: st.st_mtimespec.tv_nsec,
+                        ctimeSec: st.st_ctimespec.tv_sec,
+                        ctimeNsec: st.st_ctimespec.tv_nsec
                     )
                 }
-                return ExportDestinationSnapshot(existedAtConfirmation: false, dev: 0, ino: 0)
+                return ExportDestinationSnapshot(
+                    existedAtConfirmation: false, dev: 0, ino: 0,
+                    size: 0, mtimeSec: 0, mtimeNsec: 0, ctimeSec: 0, ctimeNsec: 0
+                )
             }
         }
     }

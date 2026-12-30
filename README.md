@@ -60,7 +60,7 @@ swift test
 ```bash
 cp Config/LocalSigning.xcconfig.example Config/LocalSigning.xcconfig
 ```
-Edit `Config/LocalSigning.xcconfig` (gitignored) with your own `DEVELOPMENT_TEAM` and `PRODUCT_BUNDLE_IDENTIFIER`, then archive (`Product → Archive`) in Xcode.
+Edit `Config/LocalSigning.xcconfig` (gitignored) with your own `DEVELOPMENT_TEAM` and `PRODUCT_BUNDLE_IDENTIFIER`. To build the App Store channel with StoreKit enabled, also set `OPENLOUPE_CHANNEL = appstore` (the default channel is `github`, which unlocks all features without StoreKit), then archive (`Product → Archive`) in Xcode.
 
 ### Opening `.mrxs` Slides Under App Sandbox
 Every `.mrxs` slide consists of a `.mrxs` index file paired with a same-name companion folder containing `Slidedat.ini`, `Index.dat`, and `Data*.dat`. Under macOS App Sandbox:

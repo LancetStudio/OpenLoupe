@@ -1315,64 +1315,104 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
             encoder.setRenderPipelineState(pipeline)
             encoder.setFragmentSamplerState(sampler, index: 0)
 
-            for row in minRow...maxRow {
-                for col in minCol...maxCol {
-                    let tx = Double(col * level.tileWidth)
-                    let ty = Double(row * level.tileHeight)
-                    let validW = min(Double(level.tileWidth), Double(level.width) - tx)
-                    let validH = min(Double(level.tileHeight), Double(level.height) - ty)
-                    guard validW > 0, validH > 0 else { continue }
+            let boundedSingleLevel = admissionPlan.isPrimaryViewportConstrained
+                && fallbackOverviewLevel == nil
+                && level.index == meta.levels.count - 1
+            if boundedSingleLevel, let ovTex = brightfieldOverviewTex {
+                // Giant single-level viewport: draw the overview once instead of issuing O(viewport cells) draw calls.
+                let slideRect = tileScreenRect(
+                    tx: 0, ty: 0,
+                    validW: Double(level.width), validH: Double(level.height),
+                    lx0: renderLX0, ly0: renderLY0,
+                    scale: renderScale, scaleY: renderScaleY
+                )
+                let scaleOv = Float((Double(level.width) / Double(max(1, ovTex.width))) * renderScale)
+                var vu = TileVertexUniforms(tileRect: slideRect, uvRect: SIMD4<Float>(0, 0, 1, 1), viewportSize: viewportSizeVec)
+                var bu = BrightfieldUniforms(
+                    uvBounds: SIMD4<Float>(0, 0, 1, 1),
+                    texelScale: scaleOv,
+                    brightness: bf.brightness,
+                    contrast: bf.contrast,
+                    invGamma: bfInvGamma,
+                    saturation: bf.saturation
+                )
+                encoder.setVertexBytes(&vu, length: MemoryLayout<TileVertexUniforms>.stride, index: 0)
+                encoder.setFragmentBytes(&bu, length: MemoryLayout<BrightfieldUniforms>.stride, index: 0)
+                encoder.setFragmentTexture(ovTex, index: 0)
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
+            }
 
-                    let key = TileKey(level: level.index, col: col, row: row, planeGroup: 0)
-                    let resolvedPieces = resolveTextureOrAncestorPieces(
-                        targetKey: key,
-                        packIndex: 0,
-                        targetLevel: level,
-                        tx: tx,
-                        ty: ty,
-                        validW: validW,
-                        validH: validH,
-                        pixelsPerLevel0: pixelsPerLevel0,
-                        meta: meta,
-                        reader: reader,
-                        generation: generation
+            let drawBrightfieldCell: (Int, Int) -> Void = { row, col in
+                let tx = Double(col * level.tileWidth)
+                let ty = Double(row * level.tileHeight)
+                let validW = min(Double(level.tileWidth), Double(level.width) - tx)
+                let validH = min(Double(level.tileHeight), Double(level.height) - ty)
+                guard validW > 0, validH > 0 else { return }
+
+                let key = TileKey(level: level.index, col: col, row: row, planeGroup: 0)
+                let resolvedPieces = self.resolveTextureOrAncestorPieces(
+                    targetKey: key,
+                    packIndex: 0,
+                    targetLevel: level,
+                    tx: tx,
+                    ty: ty,
+                    validW: validW,
+                    validH: validH,
+                    pixelsPerLevel0: pixelsPerLevel0,
+                    meta: meta,
+                    reader: reader,
+                    generation: generation
+                )
+
+                let piecesToDraw: [(Double, Double, Double, Double, MTLTexture, SIMD4<Float>, Float)]
+                if let hits = resolvedPieces, !hits.isEmpty {
+                    piecesToDraw = hits
+                } else if !boundedSingleLevel, !self.emptyKeys.contains(key), let ovTex = brightfieldOverviewTex {
+                    // Bounded brightfield overview fallback: only covers unconfirmed/unloaded/out-of-budget cells,
+                    // never bleeding through confirmed empty tiles.
+                    let u0 = Float(min(max(tx / Double(max(1, level.width)), 0.0), 1.0))
+                    let v0 = Float(min(max(ty / Double(max(1, level.height)), 0.0), 1.0))
+                    let uw = Float(min(max(validW / Double(max(1, level.width)), 0.0), 1.0 - Double(u0)))
+                    let vh = Float(min(max(validH / Double(max(1, level.height)), 0.0), 1.0 - Double(v0)))
+                    let scaleOv = Float((Double(level.width) / Double(max(1, ovTex.width))) * renderScale)
+                    piecesToDraw = [(tx, ty, validW, validH, ovTex, SIMD4<Float>(u0, v0, uw, vh), scaleOv)]
+                } else {
+                    return
+                }
+
+                for (subTX, subTY, subW, subH, drawTex, uvRect, texelScale) in piecesToDraw {
+                    let screenRect = self.tileScreenRect(
+                        tx: subTX, ty: subTY, validW: subW, validH: subH,
+                        lx0: renderLX0, ly0: renderLY0, scale: renderScale, scaleY: renderScaleY
                     )
+                    var vu = TileVertexUniforms(tileRect: screenRect, uvRect: uvRect, viewportSize: viewportSizeVec)
+                    let uvBounds = SIMD4<Float>(uvRect.x, uvRect.y, uvRect.x + uvRect.z, uvRect.y + uvRect.w)
+                    var bu = BrightfieldUniforms(
+                        uvBounds: uvBounds,
+                        texelScale: texelScale,
+                        brightness: bf.brightness,
+                        contrast: bf.contrast,
+                        invGamma: bfInvGamma,
+                        saturation: bf.saturation
+                    )
+                    encoder.setVertexBytes(&vu, length: MemoryLayout<TileVertexUniforms>.stride, index: 0)
+                    encoder.setFragmentBytes(&bu, length: MemoryLayout<BrightfieldUniforms>.stride, index: 0)
+                    encoder.setFragmentTexture(drawTex, index: 0)
+                    encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
+                }
+            }
 
-                    let piecesToDraw: [(Double, Double, Double, Double, MTLTexture, SIMD4<Float>, Float)]
-                    if let hits = resolvedPieces, !hits.isEmpty {
-                        piecesToDraw = hits
-                    } else if !emptyKeys.contains(key), let ovTex = brightfieldOverviewTex {
-                        // Bounded brightfield overview fallback: only covers unconfirmed/unloaded/out-of-budget cells,
-                        // never bleeding through confirmed empty tiles.
-                        let u0 = Float(min(max(tx / Double(max(1, level.width)), 0.0), 1.0))
-                        let v0 = Float(min(max(ty / Double(max(1, level.height)), 0.0), 1.0))
-                        let uw = Float(min(max(validW / Double(max(1, level.width)), 0.0), 1.0 - Double(u0)))
-                        let vh = Float(min(max(validH / Double(max(1, level.height)), 0.0), 1.0 - Double(v0)))
-                        let scaleOv = Float((Double(level.width) / Double(max(1, ovTex.width))) * renderScale)
-                        piecesToDraw = [(tx, ty, validW, validH, ovTex, SIMD4<Float>(u0, v0, uw, vh), scaleOv)]
-                    } else {
-                        continue
-                    }
-
-                    for (subTX, subTY, subW, subH, drawTex, uvRect, texelScale) in piecesToDraw {
-                        let screenRect = tileScreenRect(
-                            tx: subTX, ty: subTY, validW: subW, validH: subH,
-                            lx0: renderLX0, ly0: renderLY0, scale: renderScale, scaleY: renderScaleY
-                        )
-                        var vu = TileVertexUniforms(tileRect: screenRect, uvRect: uvRect, viewportSize: viewportSizeVec)
-                        let uvBounds = SIMD4<Float>(uvRect.x, uvRect.y, uvRect.x + uvRect.z, uvRect.y + uvRect.w)
-                        var bu = BrightfieldUniforms(
-                            uvBounds: uvBounds,
-                            texelScale: texelScale,
-                            brightness: bf.brightness,
-                            contrast: bf.contrast,
-                            invGamma: bfInvGamma,
-                            saturation: bf.saturation
-                        )
-                        encoder.setVertexBytes(&vu, length: MemoryLayout<TileVertexUniforms>.stride, index: 0)
-                        encoder.setFragmentBytes(&bu, length: MemoryLayout<BrightfieldUniforms>.stride, index: 0)
-                        encoder.setFragmentTexture(drawTex, index: 0)
-                        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
+            if boundedSingleLevel {
+                let cells = admissionPlan.admittedCells
+                    .filter { $0.level == level.index }
+                    .sorted { ($0.row, $0.col) < ($1.row, $1.col) }
+                for cell in cells {
+                    drawBrightfieldCell(cell.row, cell.col)
+                }
+            } else {
+                for row in minRow...maxRow {
+                    for col in minCol...maxCol {
+                        drawBrightfieldCell(row, col)
                     }
                 }
             }
@@ -1381,11 +1421,30 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
             encoder.setRenderPipelineState(pipeline)
             encoder.setFragmentSamplerState(sampler, index: 0)
 
+            let boundedSingleLevel = admissionPlan.isPrimaryViewportConstrained
+                && fallbackOverviewLevel == nil
+                && level.index == meta.levels.count - 1
+            let fluoCells: [(Int, Int)]
+            if boundedSingleLevel {
+                fluoCells = admissionPlan.admittedCells
+                    .filter { $0.level == level.index }
+                    .sorted { ($0.row, $0.col) < ($1.row, $1.col) }
+                    .map { ($0.row, $0.col) }
+            } else {
+                var all: [(Int, Int)] = []
+                all.reserveCapacity((maxRow - minRow + 1) * (maxCol - minCol + 1))
+                for row in minRow...maxRow {
+                    for col in minCol...maxCol {
+                        all.append((row, col))
+                    }
+                }
+                fluoCells = all
+            }
+
             // Draw fluorescence cells atomically across all active channels at a consistent pyramid level so
             // partially arrived channel subsets never cause transient false colors, and out-of-budget single-level
             // edge cells cleanly stay dark rather than double-adding a composite overview.
-            for row in minRow...maxRow {
-                for col in minCol...maxCol {
+            for (row, col) in fluoCells {
                     let tx = Double(col * level.tileWidth)
                     let ty = Double(row * level.tileHeight)
                     let validW = min(Double(level.tileWidth), Double(level.width) - tx)
@@ -1472,7 +1531,6 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                         encoder.setFragmentTexture(tex, index: 0)
                         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
                     }
-                }
             }
         }
     }
@@ -1817,7 +1875,12 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
 
     // MARK: - Async Tile Streaming & GPU Texture Upload
 
-    private nonisolated static func preparePacks(from tile: DecodedTile, validW: Int, validH: Int) -> [PreparedPack] {
+    private nonisolated static func preparePacks(
+        from tile: DecodedTile,
+        validW: Int,
+        validH: Int,
+        singleComponentR: Bool = false
+    ) -> [PreparedPack] {
         let srcW = tile.width
         let srcH = tile.height
         let dstW = min(srcW, max(1, validW))
@@ -1855,6 +1918,10 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
             let cropped = cropInterleaved(data, bytesPerPixel: 2)
             return [PreparedPack(packIndex: 0, width: dstW, height: dstH, format: .r16, bytesPerRow: dstW * 2, data: cropped)]
         case .planar8(_, _, let planes):
+            if singleComponentR, let first = planes.first {
+                let cropped = cropInterleaved(first, bytesPerPixel: 1)
+                return [PreparedPack(packIndex: 0, width: dstW, height: dstH, format: .r8, bytesPerRow: dstW, data: cropped)]
+            }
             let packCount = max(1, (planes.count + 3) / 4)
             let dstCount = dstW * dstH
             var results: [PreparedPack] = []
@@ -1891,6 +1958,10 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
             }
             return results
         case .planar16(_, _, let planes):
+            if singleComponentR, let first = planes.first {
+                let cropped = cropInterleaved(first, bytesPerPixel: 2)
+                return [PreparedPack(packIndex: 0, width: dstW, height: dstH, format: .r16, bytesPerRow: dstW * 2, data: cropped)]
+            }
             let packCount = max(1, (planes.count + 3) / 4)
             let dstCount = dstW * dstH
             var results: [PreparedPack] = []
@@ -1936,12 +2007,13 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         key: TileKey,
         validW: Int,
         validH: Int,
-        applyEmbeddedICCProfile: Bool
+        applyEmbeddedICCProfile: Bool,
+        singleComponentR: Bool
     ) async -> TileLoadOutcome {
         if Task.isCancelled { return .cancelled }
         if let cached = await cache.tile(for: key) {
             if Task.isCancelled { return .cancelled }
-            let packs = preparePacks(from: cached, validW: validW, validH: validH)
+            let packs = preparePacks(from: cached, validW: validW, validH: validH, singleComponentR: singleComponentR)
             return packs.isEmpty ? .empty : .hit(packs)
         }
         do {
@@ -1957,7 +2029,7 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
             if let loaded {
                 await cache.insert(loaded, for: key)
                 if Task.isCancelled { return .cancelled }
-                let packs = preparePacks(from: loaded, validW: validW, validH: validH)
+                let packs = preparePacks(from: loaded, validW: validW, validH: validH, singleComponentR: singleComponentR)
                 return packs.isEmpty ? .empty : .hit(packs)
             } else {
                 return .empty
@@ -1980,6 +2052,11 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
         let cache = controller.tileCache
         let applyICC = controller.brightfieldSettings.applyEmbeddedICCProfile
         let bfTileGen = controller.brightfieldTileGeneration
+        let groupChannels = reader.metadata.channels.filter { $0.planeGroup == key.planeGroup }
+        let maxComp = groupChannels.map(\.componentIndex).max() ?? 0
+        let singleComponentR = (reader.metadata.colorMode == .fluorescenceMultiChannel)
+            && groupChannels.count <= 1
+            && maxComp == 0
         let taskID = UUID()
 
         let task = Task { [weak self] in
@@ -1989,7 +2066,8 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                 key: key,
                 validW: validW,
                 validH: validH,
-                applyEmbeddedICCProfile: applyICC
+                applyEmbeddedICCProfile: applyICC,
+                singleComponentR: singleComponentR
             )
 
             await MainActor.run { [weak self] in

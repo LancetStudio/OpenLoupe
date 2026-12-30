@@ -673,10 +673,10 @@ public final class SlideDocumentController {
         }
         openIntentSerial &+= 1
         let currentIntent = openIntentSerial
+        if requestID == nil {
+            releasePendingSecurityScopedTokens()
+        }
         if let acquiredToken {
-            if requestID == nil {
-                releasePendingSecurityScopedTokens()
-            }
             pendingSecurityScopedTokens.append((
                 requestID: requestID,
                 intentID: currentIntent,

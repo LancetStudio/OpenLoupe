@@ -1,8 +1,8 @@
 // Shared build settings for OpenLoupe (public GPL-3.0 repository defaults).
 // Override signing locally by creating Config/LocalSigning.xcconfig (gitignored).
 
-MARKETING_VERSION = 1.1.4
-CURRENT_PROJECT_VERSION = 28
+MARKETING_VERSION = 1.1.5
+CURRENT_PROJECT_VERSION = 29
 OPENLOUPE_PUBLISHER = Lancet Studio
 PRODUCT_BUNDLE_IDENTIFIER = org.openloupe.OpenLoupe
 DEVELOPMENT_TEAM =

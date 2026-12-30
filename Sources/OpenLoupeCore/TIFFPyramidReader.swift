@@ -515,7 +515,12 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                     }
                 }
                 let rawStride = ome.channelStride
-                let effectiveStride = (baseIFDs.count >= (channelCount - 1) * rawStride + 1) ? rawStride : 1
+                if !ome.hasExplicitTiffData && rawStride > 1 && baseIFDs.count < (channelCount - 1) * rawStride + 1 {
+                    throw SlideError.corruptMetadata(
+                        OpenLoupeLocalization.string("OME-TIFF does not contain enough image planes for its declared Z/T/C dimensions.")
+                    )
+                }
+                let effectiveStride = rawStride
 
                 var selectedBaseIFDs: [TIFFIFD] = []
                 selectedBaseIFDs.reserveCapacity(channelCount)
@@ -571,9 +576,10 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                         }
                         levelMaps.append(map)
                     }
-                } else if ome.imageCount <= 1 {
-                    // Classic single-Image flat OME-TIFF pyramid: group smaller IFDs matching base aspect ratio.
-                    // Never infer cross-IFD pyramids when multiple <Image> elements exist (prevents cross-sample leakage).
+                } else if ome.imageCount <= 1 && !ome.hasExplicitTiffData {
+                    // Classic single-Image flat OME-TIFF pyramid without explicit TiffData:
+                    // group smaller IFDs matching base aspect ratio. Never infer flat pyramids when explicit
+                    // TiffData maps L0 channels (could reorder/swap channels on zoom-out) or multiple <Image> exist.
                     let smaller = topIFDs.filter { ifd in
                         guard ifd.displayWidth > 0, ifd.displayHeight > 0, (ifd.displayWidth < baseW || ifd.displayHeight < baseH) else { return false }
                         let aspect = Double(ifd.displayWidth) / Double(ifd.displayHeight)
@@ -581,13 +587,12 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                     }
                     let grouped = Dictionary(grouping: smaller) { "\($0.displayWidth)x\($0.displayHeight)" }
                     let sortedGroups = grouped.values
-                        .filter { $0.count >= channelCount }
+                        .filter { $0.count >= (channelCount - 1) * rawStride + 1 }
                         .sorted { ($0.first?.displayWidth ?? 0) > ($1.first?.displayWidth ?? 0) }
                     for group in sortedGroups {
-                        let grpStride = (group.count >= (channelCount - 1) * rawStride + 1) ? rawStride : 1
                         var map: [Int: TIFFIFD] = [:]
                         for c in 0..<channelCount {
-                            map[c] = group[min(group.count - 1, c * grpStride)]
+                            map[c] = group[c * rawStride]
                         }
                         levelMaps.append(map)
                     }
@@ -1070,6 +1075,24 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         let spp = max(1, ifd.samplesPerPixel)
         let bps = ifd.bitsPerSample
 
+        func validateDecodedDimensions(_ tile: DecodedTile) throws -> DecodedTile {
+            let validDims: Bool
+            if ifd.isTiled {
+                validDims = (tile.width == blockWidth && tile.height == blockHeight)
+            } else {
+                validDims = (tile.width == blockWidth && tile.height >= blockHeight && tile.height <= max(blockHeight, ifd.rowsPerStrip))
+            }
+            guard validDims else {
+                throw SlideError.decodingFailure(
+                    OpenLoupeLocalization.format(
+                        "Decoded TIFF block dimensions (%lld×%lld) do not match declared dimensions (%lld×%lld).",
+                        Int64(tile.width), Int64(tile.height), Int64(blockWidth), Int64(blockHeight)
+                    )
+                )
+            }
+            return tile
+        }
+
         // Compressed image container codecs (JPEG, JPEG 2000)
         if comp == 7 || comp == 6 {
             let merged = ImageCodec.mergeTIFFJPEGTables(
@@ -1079,10 +1102,10 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 samplesPerPixel: spp
             )
             if spp == 1 {
-                return try decodeGrayImage(merged, ifd: ifd)
+                return try validateDecodedDimensions(try decodeGrayImage(merged, ifd: ifd))
             } else if isFluorescence {
                 let (w, h, planes) = try ImageCodec.decodeToPlanarRGB8(merged)
-                return .planar8(width: w, height: h, planes: planes)
+                return try validateDecodedDimensions(.planar8(width: w, height: h, planes: planes))
             } else {
                 let hasContainerICC = ImageCodec.hasEmbeddedICCProfile(merged)
                 var (w, h, rgba) = try ImageCodec.decodeToRGBA8(
@@ -1094,7 +1117,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 if !hasContainerICC {
                     applyBrightfieldICCIfNeeded(&rgba, width: w, height: h, ifd: ifd, applyICC: applyICC)
                 }
-                return .rgba8(width: w, height: h, data: rgba)
+                return try validateDecodedDimensions(.rgba8(width: w, height: h, data: rgba))
             }
         }
 
@@ -1102,9 +1125,9 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             let isJ2KYCbCr = (comp == 33003) || (ifd.photometric == 6)
             let wrapped = ImageCodec.wrapRawJ2KInJP2(raw, isYCbCr: isJ2KYCbCr)
             if spp == 1 {
-                return try decodeGrayImage(wrapped, ifd: ifd)
+                return try validateDecodedDimensions(try decodeGrayImage(wrapped, ifd: ifd))
             } else if isFluorescence {
-                return try ImageCodec.decodeToPlanarFluorescence(wrapped, expectedChannels: spp)
+                return try validateDecodedDimensions(try ImageCodec.decodeToPlanarFluorescence(wrapped, expectedChannels: spp))
             } else {
                 let hasContainerICC = ImageCodec.hasEmbeddedICCProfile(wrapped)
                 var (w, h, rgba) = try ImageCodec.decodeToRGBA8(
@@ -1116,7 +1139,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 if !hasContainerICC {
                     applyBrightfieldICCIfNeeded(&rgba, width: w, height: h, ifd: ifd, applyICC: applyICC)
                 }
-                return .rgba8(width: w, height: h, data: rgba)
+                return try validateDecodedDimensions(.rgba8(width: w, height: h, data: rgba))
             }
         }
 

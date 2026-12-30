@@ -60,7 +60,7 @@ swift test
 ```bash
 cp Config/LocalSigning.xcconfig.example Config/LocalSigning.xcconfig
 ```
-在 `Config/LocalSigning.xcconfig`（已加入 `.gitignore`，不会提交到公开仓库）中填写自己的 `DEVELOPMENT_TEAM` 与 `PRODUCT_BUNDLE_IDENTIFIER`，再于 Xcode 执行 `Product → Archive`。
+在 `Config/LocalSigning.xcconfig`（已加入 `.gitignore`，不会提交到公开仓库）中填写自己的 `DEVELOPMENT_TEAM` 与 `PRODUCT_BUNDLE_IDENTIFIER`；如需构建包含 StoreKit 的 App Store 渠道包，请同时设置 `OPENLOUPE_CHANNEL = appstore`（默认渠道为 `github` 免费开源版，不含 StoreKit），再于 Xcode 执行 `Product → Archive`。
 
 ### 在 macOS 沙盒下打开 `.mrxs` 切片
 每张 `.mrxs` 切片由一个 `.mrxs` 索引文件和同名的配套数据文件夹（含 `Slidedat.ini`、`Index.dat`、`Data*.dat`）组成，二者须放在同一目录下。在沙盒模式下：
