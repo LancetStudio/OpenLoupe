@@ -575,7 +575,7 @@ private struct ChannelControlCard: View {
                 .shadow(color: swiftUIColor.opacity(0.35), radius: 2, y: 0.5)
         }
         .buttonStyle(InteractiveIconButtonStyle(minWidth: 26, minHeight: 26))
-        .accessibilityLabel(AppLanguageStore.shared.format("Change Pseudocolor for %@", setting.name))
+        .accessibilityLabel(AppLanguageStore.shared.format("Change Pseudocolor for %@", displayChannelName))
         .accessibilityValue(currentPresetColorName)
         .help("Change Pseudocolor")
         .popover(isPresented: $showColorPopover, arrowEdge: .leading) {
@@ -769,7 +769,7 @@ private struct ChannelControlCard: View {
             .help("Show Only This Channel")
 
             Toggle(
-                AppLanguageStore.shared.format("Show Channel %@", setting.name),
+                AppLanguageStore.shared.format("Show Channel %@", displayChannelName),
                 isOn: Binding(
                     get: { setting.isVisible },
                     set: { _ in onToggle() }
@@ -809,7 +809,7 @@ private struct ChannelControlCard: View {
                 VStack(spacing: 6) {
                     sliderRow(
                         label: "Min",
-                        accessibilityName: AppLanguageStore.shared.format("%@ Minimum Level", setting.name),
+                        accessibilityName: AppLanguageStore.shared.format("%@ Minimum Level", displayChannelName),
                         value: Binding(
                             get: { Double(setting.minLevel) },
                             set: { v in
@@ -830,7 +830,7 @@ private struct ChannelControlCard: View {
 
                     sliderRow(
                         label: "Max",
-                        accessibilityName: AppLanguageStore.shared.format("%@ Maximum Level", setting.name),
+                        accessibilityName: AppLanguageStore.shared.format("%@ Maximum Level", displayChannelName),
                         value: Binding(
                             get: { Double(setting.maxLevel) },
                             set: { v in
@@ -851,7 +851,7 @@ private struct ChannelControlCard: View {
 
                     sliderRow(
                         label: "γ",
-                        accessibilityName: AppLanguageStore.shared.format("%@ Gamma", setting.name),
+                        accessibilityName: AppLanguageStore.shared.format("%@ Gamma", displayChannelName),
                         value: Binding(
                             get: { Double(setting.gamma) },
                             set: { v in

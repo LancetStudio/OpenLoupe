@@ -278,7 +278,7 @@ struct MobileExport: View {
             case .success(let urls):
                 guard let folderURL = urls.first, let data = pendingSaveData, isCurrent else {
                     pendingSaveData = nil
-                    controller.isExportCommitting = false
+                    if !isCurrent { dismiss() }
                     return
                 }
                 pendingSaveData = nil
@@ -320,12 +320,10 @@ struct MobileExport: View {
                 }
             case .failure(let error):
                 pendingSaveData = nil
-                controller.isExportCommitting = false
                 if (error as? CocoaError)?.code != .userCancelled { errorContent = .error(error) }
             }
         } onCancellation: {
             pendingSaveData = nil
-            controller.isExportCommitting = false
         }
         .onDisappear {
             if !isCommittingToFiles {
@@ -341,7 +339,6 @@ struct MobileExport: View {
             try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
             shareFileURL = nil
         }
-        controller.isExportCommitting = false
     }
 
     private var isCurrent: Bool {
@@ -368,7 +365,6 @@ struct MobileExport: View {
                 switch action {
                 case .saveToFiles:
                     pendingSaveData = data
-                    controller.isExportCommitting = true
                     choosingFolder = true
                 case .share:
                     let ext = format.fileExtension
@@ -379,7 +375,10 @@ struct MobileExport: View {
                     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
                     let tempURL = dir.appendingPathComponent(filename, isDirectory: false)
                     try data.write(to: tempURL, options: [.atomic])
-                    controller.isExportCommitting = true
+                    guard !Task.isCancelled, isCurrent else {
+                        try? FileManager.default.removeItem(at: dir)
+                        return
+                    }
                     shareFileURL = tempURL
                 }
             } catch {

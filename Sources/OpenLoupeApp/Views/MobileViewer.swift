@@ -132,7 +132,12 @@ struct MobileViewer: View {
                 Button("Current View", systemImage: "rectangle") { capture.closeOverlay() }
                 Button("Region Capture", systemImage: "crop") { activate(.freeRegion) }
                 Menu("Fixed Size", systemImage: "viewfinder") {
-                    Button("Custom Size…", systemImage: "ruler") { editingSize = true }
+                    Button("Custom Size…", systemImage: "ruler") {
+                        guard capture.requireCaptureAccess(onUnlocked: {
+                            editingSize = true
+                        }) else { return }
+                        editingSize = true
+                    }
                     ForEach(SlideCaptureGeometry.pixelPresets.indices, id: \.self) { index in
                         let size = SlideCaptureGeometry.pixelPresets[index]
                         Button("\(size.width) × \(size.height) px") {

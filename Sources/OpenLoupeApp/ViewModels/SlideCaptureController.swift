@@ -671,7 +671,7 @@ public final class SlideCaptureController {
         activeClipboardFileTask = nil
     }
 
-    private func requireCaptureAccess(onUnlocked: (@MainActor () -> Void)? = nil) -> Bool {
+    func requireCaptureAccess(onUnlocked: (@MainActor () -> Void)? = nil) -> Bool {
         #if OPENLOUPE_APPSTORE
         guard let doc = document else { return false }
         let capturedGen = doc.slideGeneration

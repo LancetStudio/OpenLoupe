@@ -1098,6 +1098,10 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
             lastSyncedBrightfieldTileGeneration = controller.brightfieldTileGeneration
             lastSyncedRetryTick = controller.tileDecodeRetryTick
             clearGPUCache()
+        } else if controller.tileDecodeRetryTick != lastSyncedRetryTick {
+            lastSyncedRetryTick = controller.tileDecodeRetryTick
+            failedTileAttempts.removeAll()
+            permanentlyFailedKeys.removeAll()
         }
 
         descriptor.colorAttachments[0].clearColor = workspaceSurroundClearColor(for: controller.metadata?.colorMode)

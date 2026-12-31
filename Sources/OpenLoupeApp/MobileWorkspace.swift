@@ -155,7 +155,7 @@ private struct MobileWorkspace: View {
         ), onDismiss: {
             purchase.mainWindowOfferDidDismiss(for: controller.windowID)
             if !purchase.hasFullAccess {
-                controller.releaseUnboundPendingAccessTokensIfNeeded()
+                controller.releasePendingAccessTokensIfNeeded()
             }
         }) {
             PurchaseOfferView()

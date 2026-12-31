@@ -567,12 +567,15 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 levelMaps.append(lvl0)
 
                 // SubIFD pyramid levels (Bio-Formats / modern OME-TIFF)
-                let maxSubLevels = (0..<channelCount).map { selectedBaseIFDs[$0].subIFDs.count }.min() ?? 0
+                let sortedSubIFDs = selectedBaseIFDs.map { ifd in
+                    ifd.subIFDs.sorted { ($0.displayWidth, $0.displayHeight) > ($1.displayWidth, $1.displayHeight) }
+                }
+                let maxSubLevels = sortedSubIFDs.map(\.count).min() ?? 0
                 if maxSubLevels > 0 {
                     for s in 0..<maxSubLevels {
                         var map: [Int: TIFFIFD] = [:]
                         for c in 0..<channelCount {
-                            map[c] = selectedBaseIFDs[c].subIFDs[s]
+                            map[c] = sortedSubIFDs[c][s]
                         }
                         levelMaps.append(map)
                     }
@@ -710,11 +713,14 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                     ))
                 }
                 levelMaps.append(lvl0)
-                let maxSub = sameSizeGray.map(\.subIFDs.count).min() ?? 0
+                let sortedSubIFDs = sameSizeGray.map { ifd in
+                    ifd.subIFDs.sorted { ($0.displayWidth, $0.displayHeight) > ($1.displayWidth, $1.displayHeight) }
+                }
+                let maxSub = sortedSubIFDs.map(\.count).min() ?? 0
                 for s in 0..<maxSub {
                     var map: [Int: TIFFIFD] = [:]
-                    for (c, ifd) in sameSizeGray.enumerated() {
-                        map[c] = ifd.subIFDs[s]
+                    for c in 0..<sortedSubIFDs.count {
+                        map[c] = sortedSubIFDs[c][s]
                     }
                     levelMaps.append(map)
                 }
@@ -779,17 +785,26 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 if ifd.photometric == 5 && ifd.usesByteStreamCodec && ifd.samplesPerPixel != 4 {
                     throw SlideError.unsupportedFormat(OpenLoupeLocalization.string("Expected four CMYK samples per pixel."))
                 }
-                guard ifd.usesByteStreamCodec else { continue }
-                if ifd.photometric == 6, let sampling = ifd.chromaSampling,
-                   sampling.x != 1 || sampling.y != 1 {
-                    guard ifd.planarConfiguration == 1, ifd.samplesPerPixel == 3, ifd.predictor == 1 else {
-                        throw SlideError.unsupportedFormat(OpenLoupeLocalization.string("Unsupported subsampled TIFF YCbCr layout."))
+                if ifd.usesByteStreamCodec {
+                    if ifd.photometric == 6, let sampling = ifd.chromaSampling,
+                       sampling.x != 1 || sampling.y != 1 {
+                        guard ifd.planarConfiguration == 1, ifd.samplesPerPixel == 3, ifd.predictor == 1 else {
+                            throw SlideError.unsupportedFormat(OpenLoupeLocalization.string("Unsupported subsampled TIFF YCbCr layout."))
+                        }
                     }
-                }
-                guard ifd.hasUniformUnsignedSamples, ifd.bitsPerSample == 8 || ifd.bitsPerSample == 16 else {
-                    throw SlideError.unsupportedFormat(OpenLoupeLocalization.string(
-                        "TIFF pixel data must use unsigned 8-bit or 16-bit samples."
-                    ))
+                    guard ifd.hasUniformUnsignedSamples, ifd.bitsPerSample == 8 || ifd.bitsPerSample == 16 else {
+                        throw SlideError.unsupportedFormat(OpenLoupeLocalization.string(
+                            "TIFF pixel data must use unsigned 8-bit or 16-bit samples."
+                        ))
+                    }
+                } else if ifd.planarConfiguration == 2 {
+                    // Compressed multi-plane TIFFs decode each plane independently into a shared
+                    // unsigned 8-bit or 16-bit buffer, so sample format and bit depth must be uniform.
+                    guard ifd.hasUniformUnsignedSamples, ifd.bitsPerSample == 8 || ifd.bitsPerSample == 16 else {
+                        throw SlideError.unsupportedFormat(OpenLoupeLocalization.string(
+                            "TIFF pixel data must use unsigned 8-bit or 16-bit samples."
+                        ))
+                    }
                 }
             }
             let ds = max(1.0, Double(baseW) / Double(max(1, refIFD.displayWidth)))
@@ -991,10 +1006,17 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             if ifd.planarConfiguration == 2 && ifd.samplesPerPixel > 1 {
                 let spp = ifd.samplesPerPixel
                 let tilesPerPlane = try Self.checkedProduct([tilesX, tilesY], maxValue: 100_000_000)
+                let bytesPerSample = ifd.bitsPerSample > 8 ? 2 : 1
+                let (planeByteLen, _) = try Self.checkedAggregatePlanarBytes(
+                    planeCount: spp,
+                    blockWidth: ifd.tileWidth,
+                    blockHeight: ifd.tileHeight,
+                    bytesPerSample: bytesPerSample,
+                    enforceBrightfieldRGBA: !isFluorescence
+                )
                 var planes: [Data] = []
                 planes.reserveCapacity(spp)
                 var hasAnyData = false
-                let planeByteLen = try Self.checkedProduct([ifd.tileWidth, ifd.tileHeight, ifd.bitsPerSample > 8 ? 2 : 1], maxValue: Self.maxDecodedBlockBytes)
                 for c in 0..<spp {
                     let tileIndex = c * tilesPerPlane + baseIndex
                     guard tileIndex < ifd.tileOffsets.count, tileIndex < ifd.tileByteCounts.count else {
@@ -1232,11 +1254,14 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
     /// Decodes a single sample plane (used for `PlanarConfiguration == 2` tiled or stripped TIFFs)
     /// into normalized 8-bit or little-endian 16-bit grayscale intensity bytes.
     private func decodeSinglePlaneBlock(raw: Data, ifd: TIFFIFD, blockWidth: Int, blockHeight: Int) throws -> Data {
+        guard ifd.hasUniformUnsignedSamples, ifd.bitsPerSample == 8 || ifd.bitsPerSample == 16 else {
+            throw SlideError.unsupportedFormat(OpenLoupeLocalization.string(
+                "TIFF pixel data must use unsigned 8-bit or 16-bit samples."
+            ))
+        }
         let comp = ifd.compression
         let bps = ifd.bitsPerSample
         let is16 = bps > 8
-        let pixelCount = blockWidth * blockHeight
-        let targetBytes = pixelCount * (is16 ? 2 : 1)
 
         if comp == 7 || comp == 6 {
             let merged = ImageCodec.mergeTIFFJPEGTables(
@@ -1246,17 +1271,18 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 samplesPerPixel: 1
             )
             let gray = try decodeGrayImage(merged, ifd: ifd)
-            return normalizePlaneBuffer(gray, targetBytes: targetBytes)
+            return try validateAndExtractSinglePlaneBuffer(gray, ifd: ifd, blockWidth: blockWidth, blockHeight: blockHeight)
         }
 
         if comp == 33003 || comp == 33005 || comp == 34712 {
             let wrapped = ImageCodec.wrapRawJ2KInJP2(raw, isYCbCr: false)
             let gray = try decodeGrayImage(wrapped, ifd: ifd)
-            return normalizePlaneBuffer(gray, targetBytes: targetBytes)
+            return try validateAndExtractSinglePlaneBuffer(gray, ifd: ifd, blockWidth: blockWidth, blockHeight: blockHeight)
         }
 
         let bytesPerSample = max(1, (bps + 7) / 8)
-        let expectedBytes = pixelCount * bytesPerSample
+        let expectedBytes = try Self.checkedProduct([blockWidth, blockHeight, bytesPerSample], maxValue: Self.maxDecodedBlockBytes)
+        let pixelCount = blockWidth * blockHeight
         var decoded: Data
         switch comp {
         case 1:
@@ -1334,22 +1360,53 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         }
     }
 
-    private func normalizePlaneBuffer(_ tile: DecodedTile, targetBytes: Int) -> Data {
+    private func validateAndExtractSinglePlaneBuffer(
+        _ tile: DecodedTile,
+        ifd: TIFFIFD,
+        blockWidth: Int,
+        blockHeight: Int
+    ) throws -> Data {
+        let validDims: Bool
+        if ifd.isTiled {
+            validDims = (tile.width == blockWidth && tile.height == blockHeight)
+        } else {
+            validDims = (tile.width == blockWidth && tile.height >= blockHeight && tile.height <= max(blockHeight, ifd.rowsPerStrip))
+        }
+        guard validDims else {
+            throw SlideError.decodingFailure(
+                OpenLoupeLocalization.format(
+                    "Decoded TIFF block dimensions (%lld×%lld) do not match declared dimensions (%lld×%lld).",
+                    Int64(tile.width), Int64(tile.height), Int64(blockWidth), Int64(blockHeight)
+                )
+            )
+        }
         guard let plane = tile.channelPlane(componentIndex: 0) else {
-            return Data(count: targetBytes)
+            throw SlideError.decodingFailure(OpenLoupeLocalization.string("Decoded image tile is empty."))
+        }
+        guard plane.bitDepth == ifd.bitsPerSample else {
+            throw SlideError.decodingFailure(
+                OpenLoupeLocalization.format(
+                    "Decoded TIFF block bit depth (%lld-bit) does not match declared bit depth (%lld-bit).",
+                    Int64(plane.bitDepth), Int64(ifd.bitsPerSample)
+                )
+            )
+        }
+        let bytesPerSample = ifd.bitsPerSample == 16 ? 2 : 1
+        let targetBytes = try Self.checkedProduct([blockWidth, blockHeight, bytesPerSample], maxValue: Self.maxDecodedBlockBytes)
+        let decodedBytes = try Self.checkedProduct([tile.width, tile.height, bytesPerSample], maxValue: Self.maxDecodedBlockBytes)
+        guard plane.data.count >= decodedBytes, plane.data.count >= targetBytes else {
+            throw SlideError.decodingFailure(
+                OpenLoupeLocalization.format(
+                    "Truncated TIFF pixel block (%lld of %lld bytes).",
+                    Int64(plane.data.count),
+                    Int64(targetBytes)
+                )
+            )
         }
         if plane.data.count == targetBytes {
             return plane.data
         }
-        var out = Data(count: targetBytes)
-        let copyLen = min(targetBytes, plane.data.count)
-        plane.data.withUnsafeBytes { sRaw in
-            out.withUnsafeMutableBytes { dRaw in
-                guard let s = sRaw.baseAddress, let d = dRaw.baseAddress else { return }
-                memcpy(d, s, copyLen)
-            }
-        }
-        return out
+        return Data(plane.data.prefix(targetBytes))
     }
 
     private func combinePlanarSamplePlanes(_ planes: [Data], width: Int, height: Int, ifd: TIFFIFD, applyICC: Bool) -> DecodedTile {
@@ -1755,10 +1812,11 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             let stripH = min(rps, ifd.height - stripY)
             let isJPEG = (ifd.compression == 6 || ifd.compression == 7)
             let bytesPerSample = max(1, (ifd.bitsPerSample + 7) / 8)
-            let estBytes = Int64(ifd.width) * Int64(stripH) * Int64(max(4, spp * bytesPerSample))
+            let (stripPixels, stripPxOverflow) = ifd.width.multipliedReportingOverflow(by: stripH)
+            let (estBytes, estOverflow) = stripPixels.multipliedReportingOverflow(by: max(4, spp * bytesPerSample))
             // Long, shallow scanlines can fit comfortably in memory. Only image
             // decoders need a dimension limit in addition to the byte budget.
-            let isGiantStrip = estBytes > 96 * 1024 * 1024 ||
+            let isGiantStrip = stripPxOverflow || estOverflow || estBytes > 96 * 1024 * 1024 ||
                 (!ifd.usesByteStreamCodec && (ifd.width > 16384 || stripH > 16384))
             let hasExplicitNDPIStarts = (stripIdx == 0 && ifd.mcuStarts.count > 1)
 
@@ -1803,9 +1861,16 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             let key = StripKey(ifdOffset: ifd.offset, stripIndex: stripIdx, applyICC: applyICC)
             let decoded = try await stripCache.decodeOnce(key: key) { [self] in
                 if ifd.planarConfiguration == 2 && spp > 1 {
+                    let bytesPerSample = ifd.bitsPerSample > 8 ? 2 : 1
+                    let (planeByteLen, _) = try Self.checkedAggregatePlanarBytes(
+                        planeCount: spp,
+                        blockWidth: ifd.width,
+                        blockHeight: stripH,
+                        bytesPerSample: bytesPerSample,
+                        enforceBrightfieldRGBA: !self.isFluorescence
+                    )
                     var planes: [Data] = []
                     planes.reserveCapacity(spp)
-                    let planeByteLen = try Self.checkedProduct([ifd.width, stripH, ifd.bitsPerSample > 8 ? 2 : 1], maxValue: Self.maxDecodedBlockBytes)
                     for c in 0..<spp {
                         let idx = c * stripsPerPlane + stripIdx
                         guard idx < ifd.stripOffsets.count, idx < ifd.stripByteCounts.count else {
@@ -2479,6 +2544,39 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         return value
     }
 
+    private static func checkedAggregatePlanarBytes(
+        planeCount: Int,
+        blockWidth: Int,
+        blockHeight: Int,
+        bytesPerSample: Int,
+        enforceBrightfieldRGBA: Bool = false
+    ) throws -> (planeBytes: Int, totalBytes: Int) {
+        guard planeCount > 0, blockWidth > 0, blockHeight > 0, bytesPerSample > 0 else {
+            throw SlideError.decodingFailure(
+                OpenLoupeLocalization.string("Multi-plane TIFF block exceeds memory limit.")
+            )
+        }
+        let (pixels, pxOverflow) = blockWidth.multipliedReportingOverflow(by: blockHeight)
+        let (planeBytes, planeOverflow) = pixels.multipliedReportingOverflow(by: bytesPerSample)
+        let (totalBytes, totalOverflow) = planeBytes.multipliedReportingOverflow(by: planeCount)
+        guard !pxOverflow, !planeOverflow, !totalOverflow,
+              planeBytes <= Self.maxDecodedBlockBytes,
+              totalBytes <= Self.maxDecodedBlockBytes else {
+            throw SlideError.decodingFailure(
+                OpenLoupeLocalization.string("Multi-plane TIFF block exceeds memory limit.")
+            )
+        }
+        if enforceBrightfieldRGBA {
+            let (rgbaBytes, rgbaOverflow) = pixels.multipliedReportingOverflow(by: 4)
+            guard !rgbaOverflow, rgbaBytes <= Self.maxDecodedBlockBytes else {
+                throw SlideError.decodingFailure(
+                    OpenLoupeLocalization.string("Multi-plane TIFF block exceeds memory limit.")
+                )
+            }
+        }
+        return (planeBytes, totalBytes)
+    }
+
     private static func checkedProduct(_ factors: [Int], maxValue: Int) throws -> Int {
         var acc = 1
         for factor in factors {
@@ -2726,6 +2824,8 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
                 if let v = depths.first {
                     bitsPerSample = try checkedDimension(v, label: "BitsPerSample", maxValue: 64)
                     if !depths.allSatisfy({ $0 == v }) { hasUniformUnsignedSamples = false }
+                } else {
+                    hasUniformUnsignedSamples = false
                 }
             case 259:
                 if let v = try readUIntArray().first { compression = UInt16(clamping: v) }
@@ -2783,7 +2883,8 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             case 330:
                 subIFDOffsets = try readUIntArray()
             case 339: // SampleFormat defaults to unsigned integers when absent.
-                if try readUIntArray().contains(where: { $0 != 1 }) { hasUniformUnsignedSamples = false }
+                let formats = try readUIntArray()
+                if formats.isEmpty || formats.contains(where: { $0 != 1 }) { hasUniformUnsignedSamples = false }
             case 347:
                 if totalBytes <= 1024 * 1024 {
                     jpegTables = try loadRawValueData()

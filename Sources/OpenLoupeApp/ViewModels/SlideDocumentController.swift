@@ -411,13 +411,31 @@ public final class SlideDocumentController {
     }
 
     public func handleAccessRevoked() {
+        let keepOfferPendingTokens = PurchaseManager.shared.isShowingMainWindowOffer(for: windowID)
+            && !isLoading
+            && pendingAccessOpenTask == nil
         pendingAccessOpenTask?.cancel()
         pendingAccessOpenTask = nil
+        #if os(iOS)
+        if let pendingFolder = folderRequest {
+            folderRequest = nil
+            if activeOpenRequestID == pendingFolder.id {
+                activeOpenRequestID &+= 1
+            }
+            releasePendingSecurityScopedTokens(forRequestID: pendingFolder.id)
+        }
+        #endif
         if isLoading {
             activeOpenRequestID &+= 1
             openTask?.cancel()
             openTask = nil
             isLoading = false
+        }
+        if !keepOfferPendingTokens {
+            if pendingSecurityScopedTokens.contains(where: { $0.requestID == activeOpenRequestID }) {
+                activeOpenRequestID &+= 1
+            }
+            releasePendingSecurityScopedTokens()
         }
         capture.handleAccessRevoked()
         if !isExportCommitting {
@@ -635,8 +653,35 @@ public final class SlideDocumentController {
         pendingSecurityScopedTokens = remaining
     }
 
-    public func releaseUnboundPendingAccessTokensIfNeeded() {
-        releaseUnboundSecurityScopedTokens()
+    public func releasePendingAccessTokensIfNeeded() {
+        #if os(iOS)
+        if let pendingFolder = folderRequest {
+            folderRequest = nil
+            if activeOpenRequestID == pendingFolder.id {
+                activeOpenRequestID &+= 1
+            }
+        }
+        #endif
+        if pendingSecurityScopedTokens.contains(where: { $0.requestID == activeOpenRequestID }) {
+            activeOpenRequestID &+= 1
+        }
+        releasePendingSecurityScopedTokens()
+    }
+
+    private func retagPendingSecurityScopedTokens(forRequestID requestID: UInt64?, toIntentID intentID: UInt64) {
+        for i in pendingSecurityScopedTokens.indices where pendingSecurityScopedTokens[i].requestID == requestID {
+            pendingSecurityScopedTokens[i].intentID = intentID
+        }
+    }
+
+    private func releasePendingTokensForAbortedOpen(requestID: UInt64?, intentID: UInt64) {
+        if let requestID {
+            if activeOpenRequestID == requestID {
+                activeOpenRequestID &+= 1
+            }
+            releasePendingSecurityScopedTokens(forRequestID: requestID)
+        }
+        releaseUnboundSecurityScopedTokens(forIntentID: intentID)
     }
 
     private func bindUnboundPendingTokens(toRequestID requestID: UInt64) {
@@ -661,7 +706,8 @@ public final class SlideDocumentController {
         at url: URL,
         companionDirectoryURL: URL? = nil,
         requestID: UInt64? = nil,
-        acquiredToken: SecurityScopedToken? = nil
+        acquiredToken: SecurityScopedToken? = nil,
+        preservingPendingTokens: Bool = false
     ) {
         guard !isWindowClosing else {
             acquiredToken?.release()
@@ -673,8 +719,11 @@ public final class SlideDocumentController {
         }
         openIntentSerial &+= 1
         let currentIntent = openIntentSerial
-        if requestID == nil {
+        if requestID == nil && !preservingPendingTokens {
             releasePendingSecurityScopedTokens()
+        }
+        if preservingPendingTokens {
+            retagPendingSecurityScopedTokens(forRequestID: requestID, toIntentID: currentIntent)
         }
         if let acquiredToken {
             pendingSecurityScopedTokens.append((
@@ -700,7 +749,7 @@ public final class SlideDocumentController {
             pendingAccessOpenTask = Task { @MainActor [weak self] in
                 await purchase.ensureAccessResolved()
                 guard let self, !Task.isCancelled, !self.isWindowClosing, intentID == self.openIntentSerial else {
-                    self?.releaseUnboundSecurityScopedTokens(forIntentID: intentID)
+                    self?.releasePendingTokensForAbortedOpen(requestID: pendingRequestID, intentID: intentID)
                     return
                 }
                 self.pendingAccessOpenTask = nil
@@ -713,10 +762,25 @@ public final class SlideDocumentController {
                     onUnlocked: { [weak self] in
                         guard let self, intentID == self.openIntentSerial else { return }
                         self.showAccessEndedBanner = false
-                        self.openSlide(at: pendingURL, companionDirectoryURL: pendingCompanion)
+                        self.openSlide(
+                            at: pendingURL,
+                            companionDirectoryURL: pendingCompanion,
+                            requestID: pendingRequestID,
+                            preservingPendingTokens: true
+                        )
                     }
-                ) else { return }
-                self.openSlide(at: pendingURL, companionDirectoryURL: pendingCompanion, requestID: pendingRequestID)
+                ) else {
+                    if !purchase.isShowingMainWindowOffer(for: self.windowID) {
+                        self.releasePendingTokensForAbortedOpen(requestID: pendingRequestID, intentID: intentID)
+                    }
+                    return
+                }
+                self.openSlide(
+                    at: pendingURL,
+                    companionDirectoryURL: pendingCompanion,
+                    requestID: pendingRequestID,
+                    preservingPendingTokens: true
+                )
             }
             return
         }
@@ -725,9 +789,17 @@ public final class SlideDocumentController {
             onUnlocked: { [weak self] in
                 guard let self, intentID == self.openIntentSerial else { return }
                 self.showAccessEndedBanner = false
-                self.openSlide(at: url, companionDirectoryURL: companionDirectoryURL)
+                self.openSlide(
+                    at: url,
+                    companionDirectoryURL: companionDirectoryURL,
+                    requestID: requestID,
+                    preservingPendingTokens: true
+                )
             }
         ) else {
+            if !purchase.isShowingMainWindowOffer(for: windowID) {
+                releasePendingTokensForAbortedOpen(requestID: requestID, intentID: intentID)
+            }
             return
         }
         #endif
@@ -775,10 +847,24 @@ public final class SlideDocumentController {
                     PurchaseManager.shared.presentOffer(
                         in: .mainWindowOwner(self.windowID),
                         onUnlocked: {
-                            weakController?.showAccessEndedBanner = false
-                            weakController?.openSlide(at: targetURL, companionDirectoryURL: companionURL)
+                            guard let weakController,
+                                  effectiveRequestID == weakController.activeOpenRequestID,
+                                  currentIntent == weakController.openIntentSerial else { return }
+                            weakController.showAccessEndedBanner = false
+                            weakController.openSlide(
+                                at: targetURL,
+                                companionDirectoryURL: companionURL,
+                                requestID: effectiveRequestID,
+                                preservingPendingTokens: true
+                            )
                         }
                     )
+                    if !PurchaseManager.shared.isShowingMainWindowOffer(for: self.windowID) {
+                        if self.activeOpenRequestID == effectiveRequestID {
+                            self.activeOpenRequestID &+= 1
+                        }
+                        self.releasePendingSecurityScopedTokens(forRequestID: effectiveRequestID)
+                    }
                     return
                 }
                 #endif

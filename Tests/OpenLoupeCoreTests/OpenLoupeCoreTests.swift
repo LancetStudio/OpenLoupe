@@ -4849,6 +4849,54 @@ final class OpenLoupeCoreTests: XCTestCase {
             OpenLoupeLocalization.string("Output size is too small to include a calibrated scale bar.", bundle: bundle, language: .zhHans),
             "输出尺寸过小，未添加校准比例尺。"
         )
+
+        // Verify EVERY OpenLoupeLocalization.string / .format key in OpenLoupeCore exists in both en and zh-Hans
+        let coreDir = repoRoot.appendingPathComponent("Sources/OpenLoupeCore", isDirectory: true)
+        let callRegex = try NSRegularExpression(
+            pattern: #"OpenLoupeLocalization\.(?:string|format)\(\s*"((?:\\.|[^"\\])*)""#
+        )
+        let specRegex = try NSRegularExpression(
+            pattern: #"%%|%(?:\d+\$)?[-+#0 ]*(?:\d+)?(?:\.\d+)?(?:ll|l|h|hh|z|t|j)?[@dDuUxXoOfeEgGcCsSp]"#
+        )
+        func normalizedSpecifiers(in template: String) -> [String] {
+            let ns = template as NSString
+            let matches = specRegex.matches(in: template, range: NSRange(location: 0, length: ns.length))
+            return matches.compactMap { m -> String? in
+                let raw = ns.substring(with: m.range)
+                if raw == "%%" { return nil }
+                if let dollar = raw.firstIndex(of: "$") {
+                    return "%" + raw[raw.index(after: dollar)...]
+                }
+                return raw
+            }.sorted()
+        }
+        var coreKeys = Set<String>()
+        if let enumerator = FileManager.default.enumerator(at: coreDir, includingPropertiesForKeys: nil) {
+            for case let fileURL as URL in enumerator where fileURL.pathExtension == "swift" {
+                let source = try String(contentsOf: fileURL, encoding: .utf8)
+                let ns = source as NSString
+                for match in callRegex.matches(in: source, range: NSRange(location: 0, length: ns.length)) {
+                    let rawKey = ns.substring(with: match.range(at: 1))
+                    let unescaped = rawKey
+                        .replacingOccurrences(of: #"\""#, with: "\"")
+                        .replacingOccurrences(of: #"\n"#, with: "\n")
+                        .replacingOccurrences(of: #"\\"#, with: "\\")
+                    coreKeys.insert(unescaped)
+                }
+            }
+        }
+        XCTAssertGreaterThan(coreKeys.count, 50)
+        for key in coreKeys.sorted() {
+            XCTAssertNotNil(enDict[key], "Missing EN Localizable.strings key for OpenLoupeCore string: \(key)")
+            XCTAssertNotNil(zhDict[key], "Missing ZH Localizable.strings key for OpenLoupeCore string: \(key)")
+            if let enVal = enDict[key], let zhVal = zhDict[key] {
+                XCTAssertEqual(
+                    normalizedSpecifiers(in: enVal),
+                    normalizedSpecifiers(in: zhVal),
+                    "Format specifier mismatch between EN and ZH for key: \(key)"
+                )
+            }
+        }
     }
 
     func testSafeExportFileProtectionAndSlidedatIniParentDirectoryGuard() throws {
@@ -5681,6 +5729,838 @@ final class OpenLoupeCoreTests: XCTestCase {
             XCTFail("Expected decodingFailure for 16x16 JPEG inside declared 32x32 TIFF tile")
         } catch {
             // Expected decodingFailure
+        }
+    }
+
+    func testAuditP1P2Regressions_SubIFDSorting_PlanarJPEGValidation_SparseMRXS_ImplicitOverlap() async throws {
+        // MARK: Helper writers
+        func appendU16(_ d: inout Data, _ v: UInt16) {
+            var le = v.littleEndian; withUnsafeBytes(of: &le) { d.append(contentsOf: $0) }
+        }
+        func appendU32(_ d: inout Data, _ v: UInt32) {
+            var le = v.littleEndian; withUnsafeBytes(of: &le) { d.append(contentsOf: $0) }
+        }
+        func patchU32(_ d: inout Data, at pos: Int, value: UInt32) {
+            var le = value.littleEndian; withUnsafeBytes(of: &le) { d.replaceSubrange(pos..<(pos + 4), with: $0) }
+        }
+        func readU32(_ d: Data, at pos: Int) -> UInt32 {
+            UInt32(d[pos])
+                | (UInt32(d[pos + 1]) << 8)
+                | (UInt32(d[pos + 2]) << 16)
+                | (UInt32(d[pos + 3]) << 24)
+        }
+        func makeGrayJPEG(size: Int, value: UInt8) throws -> Data {
+            let cs = CGColorSpaceCreateDeviceGray()
+            let ctx = CGContext(
+                data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: size,
+                space: cs, bitmapInfo: CGImageAlphaInfo.none.rawValue
+            )!
+            memset(ctx.data!, Int32(value), size * size)
+            let cg = ctx.makeImage()!
+            let out = NSMutableData()
+            let dst = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil)!
+            CGImageDestinationAddImage(dst, cg, [kCGImageDestinationLossyCompressionQuality: 1.0] as CFDictionary)
+            XCTAssertTrue(CGImageDestinationFinalize(dst))
+            return out as Data
+        }
+        func makeSolidPNG(r: UInt8, g: UInt8, b: UInt8, size: Int = 16) throws -> Data {
+            var px = [UInt8](repeating: 255, count: size * size * 4)
+            for i in 0..<(size * size) { px[i * 4] = r; px[i * 4 + 1] = g; px[i * 4 + 2] = b }
+            let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+            let ctx = CGContext(
+                data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: size * 4,
+                space: cs, bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.noneSkipLast.rawValue
+            )!
+            _ = px.withUnsafeBytes { memcpy(ctx.data!, $0.baseAddress!, size * size * 4) }
+            let cg = ctx.makeImage()!
+            let out = NSMutableData()
+            let dst = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil)!
+            CGImageDestinationAddImage(dst, cg, nil)
+            XCTAssertTrue(CGImageDestinationFinalize(dst))
+            return out as Data
+        }
+        func buildMultiChannelSubIFDTIFF(
+            channels: [(baseWidth: Int, baseVal: UInt8, subIFDs: [(width: Int, val: UInt8)], description: String?)]
+        ) -> Data {
+            var out = Data([0x49, 0x49, 42, 0])
+            let firstIFDPtrPos = out.count
+            appendU32(&out, 0)
+
+            func writeGrayIFD(
+                width: Int,
+                val: UInt8,
+                description: String?,
+                subIFDOffsets: [UInt32]
+            ) -> (offset: UInt32, nextPtrPos: Int) {
+                let pixels = Data(repeating: val, count: width * width)
+                let stripOff = UInt32(out.count)
+                out.append(pixels)
+
+                var descOffLen: (UInt32, UInt32)?
+                if let description {
+                    var bytes = Data(description.utf8)
+                    bytes.append(0)
+                    let off = UInt32(out.count)
+                    out.append(bytes)
+                    descOffLen = (off, UInt32(bytes.count))
+                }
+
+                var subArrVal: UInt32 = 0
+                if subIFDOffsets.count == 1 {
+                    subArrVal = subIFDOffsets[0]
+                } else if subIFDOffsets.count > 1 {
+                    subArrVal = UInt32(out.count)
+                    for off in subIFDOffsets { appendU32(&out, off) }
+                }
+
+                var entries: [(UInt16, UInt16, UInt32, UInt32)] = [
+                    (256, 4, 1, UInt32(width)),
+                    (257, 4, 1, UInt32(width)),
+                    (258, 3, 1, 8),
+                    (259, 3, 1, 1),
+                    (262, 3, 1, 1),
+                    (273, 4, 1, stripOff),
+                    (277, 3, 1, 1),
+                    (278, 4, 1, UInt32(width)),
+                    (279, 4, 1, UInt32(pixels.count))
+                ]
+                if let (dOff, dLen) = descOffLen {
+                    entries.append((270, 2, dLen, dOff))
+                }
+                if !subIFDOffsets.isEmpty {
+                    entries.append((330, 4, UInt32(subIFDOffsets.count), subArrVal))
+                }
+                entries.sort { $0.0 < $1.0 }
+
+                let ifdStart = UInt32(out.count)
+                appendU16(&out, UInt16(entries.count))
+                for (tag, type, count, valOrOff) in entries {
+                    appendU16(&out, tag); appendU16(&out, type); appendU32(&out, count); appendU32(&out, valOrOff)
+                }
+                let nextPos = out.count
+                appendU32(&out, 0)
+                return (ifdStart, nextPos)
+            }
+
+            var prevNextPos = firstIFDPtrPos
+            for ch in channels {
+                var subOffsets: [UInt32] = []
+                for sub in ch.subIFDs {
+                    let (subOff, _) = writeGrayIFD(width: sub.width, val: sub.val, description: nil, subIFDOffsets: [])
+                    subOffsets.append(subOff)
+                }
+                let (baseOff, nextPos) = writeGrayIFD(
+                    width: ch.baseWidth, val: ch.baseVal, description: ch.description, subIFDOffsets: subOffsets
+                )
+                patchU32(&out, at: prevNextPos, value: baseOff)
+                prevNextPos = nextPos
+            }
+            return out
+        }
+
+        // 1. P1-2: Multi-channel OME-TIFF & multi-page grayscale TIFF SubIFDs in coarsest-to-finest / mismatched order
+        do {
+            let omeXML = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06">
+              <Image ID="Image:0" Name="UnsortedSubIFDs">
+                <Pixels ID="Pixels:0" DimensionOrder="XYCZT" Type="uint8" SizeX="32" SizeY="32" SizeC="2" SizeZ="1" SizeT="1">
+                  <Channel ID="Channel:0:0" Name="DAPI" EmissionWavelength="460"/>
+                  <Channel ID="Channel:0:1" Name="GFP" EmissionWavelength="520"/>
+                </Pixels>
+              </Image>
+            </OME>
+            """
+            let omeURL = tempDir.appendingPathComponent("UnsortedSubIFDs.ome.tif")
+            try buildMultiChannelSubIFDTIFF(channels: [
+                (baseWidth: 32, baseVal: 200, subIFDs: [(8, 55), (16, 110)], description: omeXML),
+                (baseWidth: 32, baseVal: 210, subIFDs: [(16, 220), (8, 77)], description: nil)
+            ]).write(to: omeURL)
+            let omeReader = try OpenLoupeLoader.open(url: omeURL)
+            XCTAssertEqual(omeReader.metadata.format, .omeTiff)
+            XCTAssertEqual(omeReader.metadata.levels.map(\.width), [32, 16, 8])
+            XCTAssertEqual(omeReader.metadata.levels.map(\.height), [32, 16, 8])
+            let o1c0 = try await omeReader.readTile(level: 1, col: 0, row: 0, planeGroup: 0)
+            let o1c1 = try await omeReader.readTile(level: 1, col: 0, row: 0, planeGroup: 1)
+            let o2c0 = try await omeReader.readTile(level: 2, col: 0, row: 0, planeGroup: 0)
+            let o2c1 = try await omeReader.readTile(level: 2, col: 0, row: 0, planeGroup: 1)
+            XCTAssertEqual(o1c0?.channelPlane(componentIndex: 0)?.data[0], 110)
+            XCTAssertEqual(o1c1?.channelPlane(componentIndex: 0)?.data[0], 220)
+            XCTAssertEqual(o2c0?.channelPlane(componentIndex: 0)?.data[0], 55)
+            XCTAssertEqual(o2c1?.channelPlane(componentIndex: 0)?.data[0], 77)
+
+            let grayURL = tempDir.appendingPathComponent("UnsortedGraySubIFDs.tif")
+            try buildMultiChannelSubIFDTIFF(channels: [
+                (baseWidth: 32, baseVal: 180, subIFDs: [(8, 44), (16, 99)], description: nil),
+                (baseWidth: 32, baseVal: 190, subIFDs: [(16, 150), (8, 66)], description: nil)
+            ]).write(to: grayURL)
+            let grayReader = try OpenLoupeLoader.open(url: grayURL)
+            XCTAssertEqual(grayReader.metadata.colorMode, .fluorescenceMultiChannel)
+            XCTAssertEqual(grayReader.metadata.levels.map(\.width), [32, 16, 8])
+            let g1c0 = try await grayReader.readTile(level: 1, col: 0, row: 0, planeGroup: 0)
+            let g1c1 = try await grayReader.readTile(level: 1, col: 0, row: 0, planeGroup: 1)
+            let g2c0 = try await grayReader.readTile(level: 2, col: 0, row: 0, planeGroup: 0)
+            let g2c1 = try await grayReader.readTile(level: 2, col: 0, row: 0, planeGroup: 1)
+            XCTAssertEqual(g1c0?.channelPlane(componentIndex: 0)?.data[0], 99)
+            XCTAssertEqual(g1c1?.channelPlane(componentIndex: 0)?.data[0], 150)
+            XCTAssertEqual(g2c0?.channelPlane(componentIndex: 0)?.data[0], 44)
+            XCTAssertEqual(g2c1?.channelPlane(componentIndex: 0)?.data[0], 66)
+        }
+
+        // 2. P1-3: PlanarConfiguration == 2 tiled JPEG dimension & bit-depth mismatch rejection
+        do {
+            func buildPlanar2TiledJPEGTIFF(
+                size: Int,
+                samplesPerPixel: UInt16,
+                bitsPerSample: UInt16,
+                photometric: UInt16,
+                planeJPEGs: [Data]
+            ) -> Data {
+                var out = Data([0x49, 0x49, 42, 0])
+                let firstIFDPtr = out.count
+                appendU32(&out, 0)
+
+                var offsets: [UInt32] = []
+                for jpeg in planeJPEGs {
+                    offsets.append(UInt32(out.count))
+                    out.append(jpeg)
+                }
+
+                var bpsData = Data()
+                for _ in 0..<samplesPerPixel { appendU16(&bpsData, bitsPerSample) }
+                let bpsField: Data
+                if bpsData.count <= 4 {
+                    var padded = bpsData
+                    while padded.count < 4 { padded.append(0) }
+                    bpsField = padded
+                } else {
+                    let off = UInt32(out.count)
+                    out.append(bpsData)
+                    var b = Data(); appendU32(&b, off)
+                    bpsField = b
+                }
+
+                let offsStart = UInt32(out.count)
+                for o in offsets { appendU32(&out, o) }
+                let countsStart = UInt32(out.count)
+                for j in planeJPEGs { appendU32(&out, UInt32(j.count)) }
+
+                func u32Field(_ v: UInt32) -> Data { var d = Data(); appendU32(&d, v); return d }
+                let entries: [(UInt16, UInt16, UInt32, Data)] = [
+                    (256, 4, 1, u32Field(UInt32(size))),
+                    (257, 4, 1, u32Field(UInt32(size))),
+                    (258, 3, UInt32(samplesPerPixel), bpsField),
+                    (259, 3, 1, u32Field(7)), // JPEG
+                    (262, 3, 1, u32Field(UInt32(photometric))),
+                    (277, 3, 1, u32Field(UInt32(samplesPerPixel))),
+                    (284, 3, 1, u32Field(2)), // PlanarConfiguration = 2
+                    (322, 4, 1, u32Field(UInt32(size))),
+                    (323, 4, 1, u32Field(UInt32(size))),
+                    (324, 4, UInt32(planeJPEGs.count), u32Field(offsStart)),
+                    (325, 4, UInt32(planeJPEGs.count), u32Field(countsStart))
+                ]
+                let ifdStart = UInt32(out.count)
+                patchU32(&out, at: firstIFDPtr, value: ifdStart)
+                appendU16(&out, UInt16(entries.count))
+                for (tag, type, count, field) in entries {
+                    appendU16(&out, tag); appendU16(&out, type); appendU32(&out, count); out.append(field)
+                }
+                appendU32(&out, 0)
+                return out
+            }
+
+            let jpg16R = try makeGrayJPEG(size: 16, value: 200)
+            let jpg16G = try makeGrayJPEG(size: 16, value: 100)
+            let jpg16B = try makeGrayJPEG(size: 16, value: 50)
+
+            // 2a. Dimension mismatch: declared 32x32 tile carrying 16x16 JPEG planes
+            let badDimURL = tempDir.appendingPathComponent("Planar2BadDims.tif")
+            try buildPlanar2TiledJPEGTIFF(
+                size: 32, samplesPerPixel: 3, bitsPerSample: 8, photometric: 2,
+                planeJPEGs: [jpg16R, jpg16G, jpg16B]
+            ).write(to: badDimURL)
+            let badDimReader = try TIFFPyramidReader(url: badDimURL)
+            do {
+                _ = try await badDimReader.readTile(level: 0, col: 0, row: 0, planeGroup: 0)
+                XCTFail("Expected SlideError.decodingFailure for PlanarConfiguration=2 JPEG dimension mismatch")
+            } catch SlideError.decodingFailure {
+                // Expected
+            }
+
+            // 2b. Bit-depth mismatch: declared 16-bit samples carrying 8-bit JPEG planes
+            let badDepthURL = tempDir.appendingPathComponent("Planar2BadBitDepth.tif")
+            try buildPlanar2TiledJPEGTIFF(
+                size: 16, samplesPerPixel: 2, bitsPerSample: 16, photometric: 1,
+                planeJPEGs: [jpg16R, jpg16G]
+            ).write(to: badDepthURL)
+            let badDepthReader = try TIFFPyramidReader(url: badDepthURL)
+            do {
+                _ = try await badDepthReader.readTile(level: 0, col: 0, row: 0, planeGroup: 0)
+                XCTFail("Expected SlideError.decodingFailure for PlanarConfiguration=2 8-bit JPEG in 16-bit TIFF")
+            } catch SlideError.decodingFailure {
+                // Expected
+            }
+
+            // 2c. Valid matching PlanarConfiguration=2 8-bit tiled JPEG succeeds
+            let goodPlanarURL = tempDir.appendingPathComponent("Planar2Valid.tif")
+            try buildPlanar2TiledJPEGTIFF(
+                size: 16, samplesPerPixel: 3, bitsPerSample: 8, photometric: 2,
+                planeJPEGs: [jpg16R, jpg16G, jpg16B]
+            ).write(to: goodPlanarURL)
+            let goodReader = try TIFFPyramidReader(url: goodPlanarURL)
+            let tile = try await goodReader.readTile(level: 0, col: 0, row: 0, planeGroup: 0)
+            guard case .rgba8(let w, let h, let rgba) = tile else {
+                return XCTFail("Expected .rgba8 tile for valid PlanarConfiguration=2 RGB JPEG")
+            }
+            XCTAssertEqual(w, 16)
+            XCTAssertEqual(h, 16)
+            XCTAssertEqual(Double(rgba[0]), 200.0, accuracy: 10.0)
+            XCTAssertEqual(Double(rgba[1]), 100.0, accuracy: 10.0)
+            XCTAssertEqual(Double(rgba[2]), 50.0, accuracy: 10.0)
+        }
+
+        // 3. P1-4: Sparse MRXS ownExactSlot Level 1+ preservation & corruptIndex propagation
+        do {
+            let dir = tempDir.appendingPathComponent("MRXS_SparseOwnSlotP14", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let slideID = "SPARSEP140000001"
+            let ini = """
+            [GENERAL]
+            SLIDE_ID = \(slideID)
+            SLIDE_VERSION = 01.09
+            SLIDE_TYPE = SLIDE_TYPE_FLUORESCENCE
+            IMAGENUMBER_X = 1
+            IMAGENUMBER_Y = 1
+            [HIERARCHICAL]
+            INDEXFILE = Index.dat
+            HIER_COUNT = 2
+            HIER_0_NAME = Slide zoom level
+            HIER_0_COUNT = 2
+            HIER_0_VAL_0_SECTION = L0
+            HIER_0_VAL_1_SECTION = L1
+            HIER_1_NAME = Slide filter level
+            HIER_1_COUNT = 4
+            HIER_1_VAL_0 = FilterLevel_0
+            HIER_1_VAL_0_SECTION = FILTER_0
+            HIER_1_VAL_1 = FilterLevel_1
+            HIER_1_VAL_2 = FilterLevel_2
+            HIER_1_VAL_2_SECTION = FILTER_1
+            HIER_1_VAL_3 = FilterLevel_3
+            NONHIER_COUNT = 0
+            [DATAFILE]
+            FILE_COUNT = 1
+            FILE_0 = Data0000.dat
+            [L0]
+            DIGITIZER_WIDTH = 16
+            DIGITIZER_HEIGHT = 16
+            IMAGE_CONCAT_FACTOR = 0
+            IMAGE_FORMAT = PNG
+            [L1]
+            DIGITIZER_WIDTH = 16
+            DIGITIZER_HEIGHT = 16
+            IMAGE_CONCAT_FACTOR = 1
+            IMAGE_FORMAT = PNG
+            [FILTER_0]
+            FILTER_NAME = DAPI
+            STORING_CHANNEL_NUMBER = 0
+            DATA_IN_THIS_FILTER_LEVEL = FilterLevel_0
+            [FILTER_1]
+            FILTER_NAME = FITC
+            STORING_CHANNEL_NUMBER = 0
+            DATA_IN_THIS_FILTER_LEVEL = FilterLevel_2
+            """
+            try ini.write(to: dir.appendingPathComponent("Slidedat.ini"), atomically: true, encoding: .utf8)
+
+            let pngA = try makeSolidPNG(r: 200, g: 0, b: 0)
+            let pngDecoy = try makeSolidPNG(r: 240, g: 0, b: 0)
+            let pngB = try makeSolidPNG(r: 120, g: 0, b: 0)
+            var blob = Data()
+            let offA = UInt32(blob.count); blob.append(pngA)
+            let offDecoy = UInt32(blob.count); blob.append(pngDecoy)
+            let offB = UInt32(blob.count); blob.append(pngB)
+            try blob.write(to: dir.appendingPathComponent("Data0000.dat"))
+
+            // 3a. FilterLevel_2 has empty L0 + valid L1, while unlisted FilterLevel_1 (slot 2) has a decoy L0 tile.
+            let l1OnlyIdx = buildMRXSIndexDat(
+                slideID: slideID,
+                hierRecords: [
+                    [(0, offA, UInt32(pngA.count), 0)], [],         // slot 0..1: FilterLevel_0
+                    [(0, offDecoy, UInt32(pngDecoy.count), 0)], [], // slot 2..3: unlisted FilterLevel_1 (decoy L0!)
+                    [], [(0, offB, UInt32(pngB.count), 0)],         // slot 4..5: FilterLevel_2 (empty L0, valid L1!)
+                    [], []                                          // slot 6..7: FilterLevel_3
+                ],
+                nonHierRecords: []
+            )
+            try l1OnlyIdx.write(to: dir.appendingPathComponent("Index.dat"))
+            let reader = try MRXSReader(url: dir)
+            let fl2L0 = try await reader.readTile(level: 0, col: 0, row: 0, planeGroup: 1)
+            XCTAssertNil(fl2L0, "FilterLevel_2 must not steal unlisted FilterLevel_1's decoy L0 tile")
+            let fl2L1 = try await reader.readTile(level: 1, col: 0, row: 0, planeGroup: 1)
+            XCTAssertEqual(fl2L1?.channelPlane(componentIndex: 0)?.data[0], 120,
+                           "FilterLevel_2 must preserve its own L1 tile")
+
+            // 3b. Cyclic page on FilterLevel_2's L1 record (with empty L0 & valid unlisted FilterLevel_1 decoy) throws corruptIndex.
+            let hierRootPos = 5 + slideID.utf8.count
+            let hierRoot = Int(readU32(l1OnlyIdx, at: hierRootPos))
+            var corruptL1Idx = l1OnlyIdx
+            let l1ListHead = Int(readU32(corruptL1Idx, at: hierRoot + 5 * 4))
+            let l1FirstPage = readU32(corruptL1Idx, at: l1ListHead + 4)
+            patchU32(&corruptL1Idx, at: Int(l1FirstPage) + 4, value: l1FirstPage) // self-cycle
+            try corruptL1Idx.write(to: dir.appendingPathComponent("Index.dat"))
+            XCTAssertThrowsError(try MRXSReader(url: dir)) { error in
+                guard case SlideError.corruptIndex = error else {
+                    return XCTFail("Expected SlideError.corruptIndex for cyclic ownExactSlot L1, got \(error)")
+                }
+            }
+
+            // 3c. Out-of-bounds hierarchy pointer on FilterLevel_2's L0 record (with valid unlisted decoy) throws corruptIndex.
+            var oobL0Idx = l1OnlyIdx
+            patchU32(&oobL0Idx, at: hierRoot + 4 * 4, value: 0x7FFF_FFFF)
+            try oobL0Idx.write(to: dir.appendingPathComponent("Index.dat"))
+            XCTAssertThrowsError(try MRXSReader(url: dir)) { error in
+                guard case SlideError.corruptIndex = error else {
+                    return XCTFail("Expected SlideError.corruptIndex for OOB ownExactSlot pointer, got \(error)")
+                }
+            }
+        }
+
+        // 4. P2-2: MRXS implicit grid non-positive advance (overlap >= tileStride) rejection
+        do {
+            let dir = tempDir.appendingPathComponent("MRXS_ImplicitOverlapP22", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let slideID = "OVERLAPP22000001"
+            let tilePNG = try makeSolidPNG(r: 180, g: 160, b: 140)
+            try tilePNG.write(to: dir.appendingPathComponent("Data0000.dat"))
+            let idx = buildMRXSIndexDat(
+                slideID: slideID,
+                hierRecords: [[(0, 0, UInt32(tilePNG.count), 0)]],
+                nonHierRecords: []
+            )
+            try idx.write(to: dir.appendingPathComponent("Index.dat"))
+
+            func writeOverlapINI(ovX: Double, ovY: Double) throws {
+                let ini = """
+                [GENERAL]
+                SLIDE_ID = \(slideID)
+                SLIDE_VERSION = 01.09
+                SLIDE_TYPE = SLIDE_TYPE_BRIGHTFIELD
+                IMAGENUMBER_X = 2
+                IMAGENUMBER_Y = 2
+                CameraImageDivisionsPerSide = 1
+                [HIERARCHICAL]
+                INDEXFILE = Index.dat
+                HIER_COUNT = 1
+                HIER_0_NAME = Slide zoom level
+                HIER_0_COUNT = 1
+                HIER_0_VAL_0_SECTION = L0
+                NONHIER_COUNT = 0
+                [DATAFILE]
+                FILE_COUNT = 1
+                FILE_0 = Data0000.dat
+                [L0]
+                DIGITIZER_WIDTH = 16
+                DIGITIZER_HEIGHT = 16
+                IMAGE_CONCAT_FACTOR = 0
+                OVERLAP_X = \(ovX)
+                OVERLAP_Y = \(ovY)
+                IMAGE_FORMAT = PNG
+                """
+                try ini.write(to: dir.appendingPathComponent("Slidedat.ini"), atomically: true, encoding: .utf8)
+            }
+
+            for (ovX, ovY) in [(16.0, 0.0), (24.0, 0.0), (0.0, 16.0)] {
+                try writeOverlapINI(ovX: ovX, ovY: ovY)
+                XCTAssertThrowsError(try MRXSReader(url: dir), "Expected corruptMetadata for overlap (\(ovX), \(ovY)) >= stride 16") { error in
+                    guard case SlideError.corruptMetadata = error else {
+                        return XCTFail("Expected SlideError.corruptMetadata, got \(error)")
+                    }
+                }
+            }
+
+            try writeOverlapINI(ovX: 4.0, ovY: 4.0)
+            let validReader = try MRXSReader(url: dir)
+            XCTAssertGreaterThan(validReader.metadata.baseWidth, 0)
+        }
+    }
+
+    func testCodexUltraAuditRegressions_SparseMRXSEmptyAndZeroNonHier_PlanarBudget_PlanarMixedBPS() async throws {
+        func appendU16(_ d: inout Data, _ v: UInt16) {
+            var le = v.littleEndian; withUnsafeBytes(of: &le) { d.append(contentsOf: $0) }
+        }
+        func appendU32(_ d: inout Data, _ v: UInt32) {
+            var le = v.littleEndian; withUnsafeBytes(of: &le) { d.append(contentsOf: $0) }
+        }
+        func patchU32(_ d: inout Data, at pos: Int, value: UInt32) {
+            var le = value.littleEndian; withUnsafeBytes(of: &le) { d.replaceSubrange(pos..<(pos + 4), with: $0) }
+        }
+        func readU32(_ d: Data, at pos: Int) -> UInt32 {
+            UInt32(d[pos])
+                | (UInt32(d[pos + 1]) << 8)
+                | (UInt32(d[pos + 2]) << 16)
+                | (UInt32(d[pos + 3]) << 24)
+        }
+        func makeSolidPNG(r: UInt8, g: UInt8, b: UInt8, size: Int = 16) throws -> Data {
+            var px = [UInt8](repeating: 255, count: size * size * 4)
+            for i in 0..<(size * size) { px[i * 4] = r; px[i * 4 + 1] = g; px[i * 4 + 2] = b }
+            let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+            let ctx = CGContext(
+                data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: size * 4,
+                space: cs, bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.noneSkipLast.rawValue
+            )!
+            _ = px.withUnsafeBytes { memcpy(ctx.data!, $0.baseAddress!, size * size * 4) }
+            let cg = ctx.makeImage()!
+            let out = NSMutableData()
+            let dst = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil)!
+            CGImageDestinationAddImage(dst, cg, nil)
+            XCTAssertTrue(CGImageDestinationFinalize(dst))
+            return out as Data
+        }
+        func makeGrayJPEG(size: Int, value: UInt8) throws -> Data {
+            let cs = CGColorSpaceCreateDeviceGray()
+            let ctx = CGContext(
+                data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: size,
+                space: cs, bitmapInfo: CGImageAlphaInfo.none.rawValue
+            )!
+            memset(ctx.data!, Int32(value), size * size)
+            let cg = ctx.makeImage()!
+            let out = NSMutableData()
+            let dst = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil)!
+            CGImageDestinationAddImage(dst, cg, [kCGImageDestinationLossyCompressionQuality: 1.0] as CFDictionary)
+            XCTAssertTrue(CGImageDestinationFinalize(dst))
+            return out as Data
+        }
+        func buildPlanar2TIFF(
+            width: Int,
+            height: Int,
+            isTiled: Bool,
+            blockWidth: Int,
+            blockHeight: Int,
+            compression: UInt16,
+            photometric: UInt16,
+            bitsPerSample: [UInt16],
+            sampleFormat: [UInt16]? = nil,
+            planePayloads: [Data]
+        ) -> Data {
+            var out = Data([0x49, 0x49, 42, 0])
+            let firstIFDPtr = out.count
+            appendU32(&out, 0)
+
+            var offsets: [UInt32] = []
+            for payload in planePayloads {
+                offsets.append(UInt32(out.count))
+                out.append(payload)
+            }
+
+            func u32Field(_ v: UInt32) -> Data {
+                var d = Data(); appendU32(&d, v); return d
+            }
+            func u16ArrayField(_ values: [UInt16]) -> Data {
+                var raw = Data()
+                for v in values { appendU16(&raw, v) }
+                if raw.count <= 4 {
+                    while raw.count < 4 { raw.append(0) }
+                    return raw
+                }
+                let off = UInt32(out.count)
+                out.append(raw)
+                return u32Field(off)
+            }
+            func u32ArrayField(_ values: [UInt32]) -> Data {
+                if values.count == 1 {
+                    return u32Field(values[0])
+                }
+                let off = UInt32(out.count)
+                for v in values { appendU32(&out, v) }
+                return u32Field(off)
+            }
+
+            let spp = UInt32(planePayloads.count)
+            let bpsField = u16ArrayField(bitsPerSample)
+            let sfField = sampleFormat.map(u16ArrayField)
+            let offsField = u32ArrayField(offsets)
+            let countsField = u32ArrayField(planePayloads.map { UInt32($0.count) })
+
+            var entries: [(UInt16, UInt16, UInt32, Data)] = [
+                (256, 4, 1, u32Field(UInt32(width))),
+                (257, 4, 1, u32Field(UInt32(height))),
+                (258, 3, UInt32(bitsPerSample.count), bpsField),
+                (259, 3, 1, u32Field(UInt32(compression))),
+                (262, 3, 1, u32Field(UInt32(photometric))),
+                (277, 3, 1, u32Field(spp)),
+                (284, 3, 1, u32Field(2)) // PlanarConfiguration = 2
+            ]
+            if isTiled {
+                entries.append((322, 4, 1, u32Field(UInt32(blockWidth))))
+                entries.append((323, 4, 1, u32Field(UInt32(blockHeight))))
+                entries.append((324, 4, UInt32(offsets.count), offsField))
+                entries.append((325, 4, UInt32(planePayloads.count), countsField))
+            } else {
+                entries.append((273, 4, UInt32(offsets.count), offsField))
+                entries.append((278, 4, 1, u32Field(UInt32(blockHeight))))
+                entries.append((279, 4, UInt32(planePayloads.count), countsField))
+            }
+            if let sampleFormat, let sfField {
+                entries.append((339, 3, UInt32(sampleFormat.count), sfField))
+            }
+            entries.sort { $0.0 < $1.0 }
+
+            let ifdStart = UInt32(out.count)
+            patchU32(&out, at: firstIFDPtr, value: ifdStart)
+            appendU16(&out, UInt16(entries.count))
+            for (tag, type, count, field) in entries {
+                appendU16(&out, tag); appendU16(&out, type); appendU32(&out, count); out.append(field)
+            }
+            appendU32(&out, 0)
+            return out
+        }
+
+        // 1. Codex #3 (P1): Empty sparse FilterLevel_2 must NOT cross-bleed unlisted FilterLevel_1 decoy,
+        //    and nonHierRoot == 0 must preserve strict index validation (never masking corrupt/cyclic pointers).
+        do {
+            let dir = tempDir.appendingPathComponent("MRXS_Codex3_SparseAndZeroNonHier", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let slideID = "CODEX3MRXS000001"
+            let ini = """
+            [GENERAL]
+            SLIDE_ID = \(slideID)
+            SLIDE_VERSION = 01.09
+            SLIDE_TYPE = SLIDE_TYPE_FLUORESCENCE
+            IMAGENUMBER_X = 1
+            IMAGENUMBER_Y = 1
+            [HIERARCHICAL]
+            INDEXFILE = Index.dat
+            HIER_COUNT = 2
+            HIER_0_NAME = Slide zoom level
+            HIER_0_COUNT = 2
+            HIER_0_VAL_0_SECTION = L0
+            HIER_0_VAL_1_SECTION = L1
+            HIER_1_NAME = Slide filter level
+            HIER_1_COUNT = 4
+            HIER_1_VAL_0 = FilterLevel_0
+            HIER_1_VAL_0_SECTION = FILTER_0
+            HIER_1_VAL_1 = FilterLevel_1
+            HIER_1_VAL_2 = FilterLevel_2
+            HIER_1_VAL_2_SECTION = FILTER_1
+            HIER_1_VAL_3 = FilterLevel_3
+            NONHIER_COUNT = 0
+            [DATAFILE]
+            FILE_COUNT = 1
+            FILE_0 = Data0000.dat
+            [L0]
+            DIGITIZER_WIDTH = 16
+            DIGITIZER_HEIGHT = 16
+            IMAGE_CONCAT_FACTOR = 0
+            IMAGE_FORMAT = PNG
+            [L1]
+            DIGITIZER_WIDTH = 16
+            DIGITIZER_HEIGHT = 16
+            IMAGE_CONCAT_FACTOR = 1
+            IMAGE_FORMAT = PNG
+            [FILTER_0]
+            FILTER_NAME = DAPI
+            STORING_CHANNEL_NUMBER = 0
+            DATA_IN_THIS_FILTER_LEVEL = FilterLevel_0
+            [FILTER_1]
+            FILTER_NAME = FITC
+            STORING_CHANNEL_NUMBER = 0
+            DATA_IN_THIS_FILTER_LEVEL = FilterLevel_2
+            """
+            try ini.write(to: dir.appendingPathComponent("Slidedat.ini"), atomically: true, encoding: .utf8)
+
+            let pngA = try makeSolidPNG(r: 200, g: 0, b: 0)
+            let pngDecoy = try makeSolidPNG(r: 240, g: 0, b: 0)
+            let pngB = try makeSolidPNG(r: 120, g: 0, b: 0)
+            var blob = Data()
+            let offA = UInt32(blob.count); blob.append(pngA)
+            let offDecoy = UInt32(blob.count); blob.append(pngDecoy)
+            let offB = UInt32(blob.count); blob.append(pngB)
+            try blob.write(to: dir.appendingPathComponent("Data0000.dat"))
+
+            let emptyFl2Idx = buildMRXSIndexDat(
+                slideID: slideID,
+                hierRecords: [
+                    [(0, offA, UInt32(pngA.count), 0)], [],         // slot 0..1: FilterLevel_0
+                    [(0, offDecoy, UInt32(pngDecoy.count), 0)], [], // slot 2..3: unlisted FilterLevel_1 decoy
+                    [], [],                                         // slot 4..5: FilterLevel_2 completely empty!
+                    [], []                                          // slot 6..7: FilterLevel_3
+                ],
+                nonHierRecords: []
+            )
+            let hierRootPos = 5 + slideID.utf8.count
+            let nonHierRootPos = hierRootPos + 4
+            let hierRoot = Int(readU32(emptyFl2Idx, at: hierRootPos))
+
+            // 1a. Complete Cartesian table with nonHierRoot > hierRoot: empty FilterLevel_2 must stay empty.
+            try emptyFl2Idx.write(to: dir.appendingPathComponent("Index.dat"))
+            let readerStandard = try MRXSReader(url: dir)
+            let fl0L0 = try await readerStandard.readTile(level: 0, col: 0, row: 0, planeGroup: 0)
+            XCTAssertEqual(fl0L0?.channelPlane(componentIndex: 0)?.data[0], 200)
+            let fl2L0 = try await readerStandard.readTile(level: 0, col: 0, row: 0, planeGroup: 1)
+            let fl2L1 = try await readerStandard.readTile(level: 1, col: 0, row: 0, planeGroup: 1)
+            XCTAssertNil(fl2L0, "Empty FilterLevel_2 must NOT cross-bleed unlisted FilterLevel_1 decoy L0 tile")
+            XCTAssertNil(fl2L1, "Empty FilterLevel_2 must remain empty at L1")
+
+            // 1b. Same sparse slide with nonHierRoot == 0: empty FilterLevel_2 still must stay empty.
+            var zeroNonHierEmptyIdx = emptyFl2Idx
+            patchU32(&zeroNonHierEmptyIdx, at: nonHierRootPos, value: 0)
+            try zeroNonHierEmptyIdx.write(to: dir.appendingPathComponent("Index.dat"))
+            let readerZeroNH = try MRXSReader(url: dir)
+            let fl2L0ZeroNH = try await readerZeroNH.readTile(level: 0, col: 0, row: 0, planeGroup: 1)
+            let fl2L1ZeroNH = try await readerZeroNH.readTile(level: 1, col: 0, row: 0, planeGroup: 1)
+            XCTAssertNil(fl2L0ZeroNH, "Empty FilterLevel_2 must NOT cross-bleed unlisted FilterLevel_1 when nonHierRoot == 0")
+            XCTAssertNil(fl2L1ZeroNH, "Empty FilterLevel_2 must remain empty at L1 when nonHierRoot == 0")
+
+            // 1c. nonHierRoot == 0 + out-of-bounds pointer on FilterLevel_2 L0 must throw corruptIndex.
+            var zeroNonHierOOBIdx = zeroNonHierEmptyIdx
+            patchU32(&zeroNonHierOOBIdx, at: hierRoot + 4 * 4, value: 0x7FFF_FFFF)
+            try zeroNonHierOOBIdx.write(to: dir.appendingPathComponent("Index.dat"))
+            XCTAssertThrowsError(try MRXSReader(url: dir)) { error in
+                guard case SlideError.corruptIndex = error else {
+                    return XCTFail("Expected SlideError.corruptIndex for OOB ownExactSlot with nonHierRoot == 0, got \(error)")
+                }
+            }
+
+            // 1d. nonHierRoot == 0 + malformed hierarchy list header (firstZero != 0) on FilterLevel_2 L0 throws corruptIndex.
+            var zeroNonHierBadHeaderIdx = zeroNonHierEmptyIdx
+            let fl2HeadPtr = Int(readU32(zeroNonHierBadHeaderIdx, at: hierRoot + 4 * 4))
+            patchU32(&zeroNonHierBadHeaderIdx, at: fl2HeadPtr, value: 1)
+            try zeroNonHierBadHeaderIdx.write(to: dir.appendingPathComponent("Index.dat"))
+            XCTAssertThrowsError(try MRXSReader(url: dir)) { error in
+                guard case SlideError.corruptIndex = error else {
+                    return XCTFail("Expected SlideError.corruptIndex for malformed list header with nonHierRoot == 0, got \(error)")
+                }
+            }
+
+            // 1e. nonHierRoot == 0 + cyclic page on FilterLevel_2 L1 throws corruptIndex.
+            var zeroNonHierCyclicIdx = buildMRXSIndexDat(
+                slideID: slideID,
+                hierRecords: [
+                    [(0, offA, UInt32(pngA.count), 0)], [],
+                    [(0, offDecoy, UInt32(pngDecoy.count), 0)], [],
+                    [], [(0, offB, UInt32(pngB.count), 0)],
+                    [], []
+                ],
+                nonHierRecords: []
+            )
+            patchU32(&zeroNonHierCyclicIdx, at: nonHierRootPos, value: 0)
+            let l1Head = Int(readU32(zeroNonHierCyclicIdx, at: hierRoot + 5 * 4))
+            let l1Page = readU32(zeroNonHierCyclicIdx, at: l1Head + 4)
+            patchU32(&zeroNonHierCyclicIdx, at: Int(l1Page) + 4, value: l1Page)
+            try zeroNonHierCyclicIdx.write(to: dir.appendingPathComponent("Index.dat"))
+            XCTAssertThrowsError(try MRXSReader(url: dir)) { error in
+                guard case SlideError.corruptIndex = error else {
+                    return XCTFail("Expected SlideError.corruptIndex for cyclic L1 page with nonHierRoot == 0, got \(error)")
+                }
+            }
+        }
+
+        // 2. Codex #4 (P1): Multi-plane TIFF whose per-plane size is <256 MiB but aggregate across all planes >256 MiB
+        //    must be rejected cleanly with SlideError.decodingFailure before allocating plane buffers.
+        do {
+            let dummyPlane = Data(repeating: 0xAA, count: 16)
+
+            // 2a. Tiled PlanarConfiguration=2: 8192x8192x16-bit = 128 MiB/plane (<256 MiB), 4 planes = 512 MiB (>256 MiB).
+            let tiledBudgetURL = tempDir.appendingPathComponent("Planar2TiledAggregateBudgetExceeded.tif")
+            try buildPlanar2TIFF(
+                width: 8192, height: 8192, isTiled: true, blockWidth: 8192, blockHeight: 8192,
+                compression: 1, photometric: 1,
+                bitsPerSample: [16, 16, 16, 16],
+                planePayloads: [dummyPlane, dummyPlane, dummyPlane, dummyPlane]
+            ).write(to: tiledBudgetURL)
+            let tiledBudgetReader = try TIFFPyramidReader(url: tiledBudgetURL)
+            do {
+                _ = try await tiledBudgetReader.readTile(level: 0, col: 0, row: 0, planeGroup: 0)
+                XCTFail("Expected SlideError.decodingFailure when tiled multi-plane aggregate exceeds 256 MiB")
+            } catch SlideError.decodingFailure {
+                // Expected
+            }
+
+            // 2b. Tiled PlanarConfiguration=2 RGB: 16384x8192x8-bit = 128 MiB/plane (<256 MiB), 3 planes = 384 MiB (>256 MiB).
+            let tiledRGBBudgetURL = tempDir.appendingPathComponent("Planar2TiledRGBAggregateBudgetExceeded.tif")
+            try buildPlanar2TIFF(
+                width: 16384, height: 8192, isTiled: true, blockWidth: 16384, blockHeight: 8192,
+                compression: 1, photometric: 2,
+                bitsPerSample: [8, 8, 8],
+                planePayloads: [dummyPlane, dummyPlane, dummyPlane]
+            ).write(to: tiledRGBBudgetURL)
+            let tiledRGBBudgetReader = try TIFFPyramidReader(url: tiledRGBBudgetURL)
+            do {
+                _ = try await tiledRGBBudgetReader.readTile(level: 0, col: 0, row: 0, planeGroup: 0)
+                XCTFail("Expected SlideError.decodingFailure when tiled RGB multi-plane aggregate exceeds 256 MiB")
+            } catch SlideError.decodingFailure {
+                // Expected
+            }
+
+            // 2c. Stripped PlanarConfiguration=2: 8192x8192x16-bit = 128 MiB/plane, 4 planes = 512 MiB (>256 MiB).
+            let strippedBudgetURL = tempDir.appendingPathComponent("Planar2StrippedAggregateBudgetExceeded.tif")
+            try buildPlanar2TIFF(
+                width: 8192, height: 8192, isTiled: false, blockWidth: 8192, blockHeight: 8192,
+                compression: 1, photometric: 1,
+                bitsPerSample: [16, 16, 16, 16],
+                planePayloads: [dummyPlane, dummyPlane, dummyPlane, dummyPlane]
+            ).write(to: strippedBudgetURL)
+            let strippedBudgetReader = try TIFFPyramidReader(url: strippedBudgetURL)
+            do {
+                _ = try await strippedBudgetReader.readTile(level: 0, col: 0, row: 0, planeGroup: 0)
+                XCTFail("Expected SlideError.decodingFailure when stripped multi-plane aggregate exceeds memory budget")
+            } catch SlideError.decodingFailure {
+                // Expected
+            }
+        }
+
+        // 3. Codex #5 (P2): Compressed PlanarConfiguration == 2 TIFFs (JPEG / JP2) must enforce uniform
+        //    supported unsigned sample format and per-plane BitsPerSample uniformity (e.g. rejecting [8, 16, 8]).
+        do {
+            let jpgR = try makeGrayJPEG(size: 16, value: 200)
+            let jpgG = try makeGrayJPEG(size: 16, value: 100)
+            let jpgB = try makeGrayJPEG(size: 16, value: 50)
+
+            // 3a. Compressed JPEG PlanarConfiguration=2 with mixed [8, 16, 8] BitsPerSample -> unsupportedFormat
+            let mixedJPEGURL = tempDir.appendingPathComponent("Planar2JPEGMixedBPS.tif")
+            try buildPlanar2TIFF(
+                width: 16, height: 16, isTiled: true, blockWidth: 16, blockHeight: 16,
+                compression: 7, photometric: 2,
+                bitsPerSample: [8, 16, 8],
+                planePayloads: [jpgR, jpgG, jpgB]
+            ).write(to: mixedJPEGURL)
+            XCTAssertThrowsError(try TIFFPyramidReader(url: mixedJPEGURL)) { error in
+                guard case SlideError.unsupportedFormat = error else {
+                    return XCTFail("Expected SlideError.unsupportedFormat for compressed planar JPEG with [8, 16, 8], got \(error)")
+                }
+            }
+
+            // 3b. Compressed JPEG PlanarConfiguration=2 with signed/float SampleFormat -> unsupportedFormat
+            for (label, sf) in [("Signed", UInt16(2)), ("Float", UInt16(3))] {
+                let badSFURL = tempDir.appendingPathComponent("Planar2JPEG\(label)SF.tif")
+                try buildPlanar2TIFF(
+                    width: 16, height: 16, isTiled: true, blockWidth: 16, blockHeight: 16,
+                    compression: 7, photometric: 2,
+                    bitsPerSample: [8, 8, 8],
+                    sampleFormat: [sf, sf, sf],
+                    planePayloads: [jpgR, jpgG, jpgB]
+                ).write(to: badSFURL)
+                XCTAssertThrowsError(try TIFFPyramidReader(url: badSFURL)) { error in
+                    guard case SlideError.unsupportedFormat = error else {
+                        return XCTFail("Expected SlideError.unsupportedFormat for \(label) compressed planar JPEG, got \(error)")
+                    }
+                }
+            }
+
+            // 3c. Compressed JP2 PlanarConfiguration=2 with mixed [8, 16, 8] or unsupported [12, 12, 12] -> unsupportedFormat
+            for (label, bps) in [("MixedBPS", [UInt16(8), 16, 8]), ("12Bit", [UInt16(12), 12, 12])] {
+                let badJP2URL = tempDir.appendingPathComponent("Planar2JP2\(label).tif")
+                try buildPlanar2TIFF(
+                    width: 16, height: 16, isTiled: true, blockWidth: 16, blockHeight: 16,
+                    compression: 34712, photometric: 2,
+                    bitsPerSample: bps,
+                    planePayloads: [jpgR, jpgG, jpgB]
+                ).write(to: badJP2URL)
+                XCTAssertThrowsError(try TIFFPyramidReader(url: badJP2URL)) { error in
+                    guard case SlideError.unsupportedFormat = error else {
+                        return XCTFail("Expected SlideError.unsupportedFormat for compressed planar JP2 \(label), got \(error)")
+                    }
+                }
+            }
         }
     }
 }

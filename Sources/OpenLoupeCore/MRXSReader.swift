@@ -598,7 +598,8 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                 camCols = ceilCamCols
                 camRows = ceilCamRows
                 guard let dx = Int32(exactly: (Double(baseZoom.tileWidth * div) - ini.overlapX * Double(baseStep)).rounded()),
-                      let dy = Int32(exactly: (Double(baseZoom.tileHeight * div) - ini.overlapY * Double(baseStep)).rounded()) else {
+                      let dy = Int32(exactly: (Double(baseZoom.tileHeight * div) - ini.overlapY * Double(baseStep)).rounded()),
+                      dx > 0, dy > 0 else {
                     throw SlideError.corruptMetadata(OpenLoupeLocalization.string("Invalid MRXS overlap or geometry configuration."))
                 }
                 advanceX = Int64(dx)
@@ -1555,16 +1556,53 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             let cumulativeFilterBase = cumulativeBases[fHier] ?? (hierBases[fHier] ?? (2 * zoomCount))
             let strideFilterBase = hierBases[fHier] ?? cumulativeFilterBase
 
-            func baseHasLevel0Tiles(_ baseSlot: Int) -> Bool {
+            let hierTableRecordCount: Int
+            if nonHierRoot >= hierRoot && nonHierRoot <= data.count {
+                hierTableRecordCount = (nonHierRoot - hierRoot) / 4
+            } else {
+                // When nonHierRoot == 0 (no non-hierarchical section) or does not follow hierRoot,
+                // bound the hierarchy pointer table by data.count and the earliest valid listHead
+                // located after hierRoot so strict index validation remains active.
+                var tableEnd = data.count
+                var idx = 0
+                while hierRoot + (idx + 1) * 4 <= tableEnd {
+                    let ptrOffset = hierRoot + idx * 4
+                    let candidateHead = Int(try slice.readUInt32(at: ptrOffset))
+                    if candidateHead >= hierRoot + (idx + 1) * 4 && candidateHead + 8 <= tableEnd {
+                        let firstZero = Int(try slice.readInt32(at: candidateHead))
+                        let firstPage = Int(try slice.readUInt32(at: candidateHead + 4))
+                        if firstZero == 0 && (firstPage == 0 || (firstPage > 0 && firstPage + 8 <= data.count)) {
+                            tableEnd = candidateHead
+                        }
+                    }
+                    idx += 1
+                }
+                hierTableRecordCount = max(0, (tableEnd - hierRoot) / 4)
+            }
+
+            func baseHasLevel0Tiles(_ baseSlot: Int, propagateCorruption: Bool = false) throws -> Bool {
+                if propagateCorruption {
+                    let strict = baseSlot >= 0 && baseSlot < hierTableRecordCount
+                    if let map = try readHierRecord(at: baseSlot, strict: strict), !map.isEmpty {
+                        return true
+                    }
+                    return false
+                }
                 if let map = try? readHierRecord(at: baseSlot, strict: false), !map.isEmpty {
                     return true
                 }
                 return false
             }
 
-            func baseHasAnyTiles(_ baseSlot: Int) -> Bool {
+            func baseHasAnyTiles(_ baseSlot: Int, propagateCorruption: Bool = false) throws -> Bool {
                 for lvl in 0..<zoomCount {
-                    if let map = try? readHierRecord(at: baseSlot + lvl, strict: false), !map.isEmpty {
+                    let slot = baseSlot + lvl
+                    if propagateCorruption {
+                        let strict = slot >= 0 && slot < hierTableRecordCount
+                        if let map = try readHierRecord(at: slot, strict: strict), !map.isEmpty {
+                            return true
+                        }
+                    } else if let map = try? readHierRecord(at: slot, strict: false), !map.isEmpty {
                         return true
                     }
                 }
@@ -1614,10 +1652,39 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                     addCandidate(strideFilterBase + groupOffset)
                 }
 
-                let chosenBase = candidates.first(where: { baseHasLevel0Tiles($0) })
-                    ?? candidates.first(where: { baseHasAnyTiles($0) })
-                    ?? ownExactSlot
-                    ?? (candidates.first ?? (groupIdx == 0 ? zoomBase : (cumulativeFilterBase + groupOffset)))
+                let fallbackCandidates = candidates.filter { $0 != ownExactSlot }
+                let chosenBase: Int
+                if let ownSlot = ownExactSlot {
+                    let ownSlotFitsInTable = ownSlot >= 0 && ownSlot + zoomCount <= hierTableRecordCount
+                    if try baseHasLevel0Tiles(ownSlot, propagateCorruption: true) {
+                        chosenBase = ownSlot
+                    } else if let overlappingFallback = fallbackCandidates.first(where: {
+                        // In legacy non-Cartesian cumulative tables with a smaller intermediate layer,
+                        // cumulativeFilterBase can lie strictly inside (ownSlot ..< ownSlot + zoomCount);
+                        // avoid mistaking that fallback's L0 record for ownSlot's L1+ record.
+                        $0 > ownSlot && $0 < ownSlot + zoomCount && ((try? baseHasLevel0Tiles($0)) == true)
+                    }) {
+                        chosenBase = overlappingFallback
+                    } else if try baseHasAnyTiles(ownSlot, propagateCorruption: true) {
+                        // Prefer ownExactSlot if it has tiles at ANY zoom level (e.g. empty L0, valid L1+)
+                        // before falling back to unrelated unlisted slots.
+                        chosenBase = ownSlot
+                    } else if !ownSlotFitsInTable {
+                        // Only fall back to legacy cumulative/stride candidates when the hierarchy pointer
+                        // table cannot accommodate ownExactSlot (genuine legacy non-Cartesian layout).
+                        chosenBase = fallbackCandidates.first(where: { (try? baseHasLevel0Tiles($0)) == true })
+                            ?? fallbackCandidates.first(where: { (try? baseHasAnyTiles($0)) == true })
+                            ?? ownSlot
+                    } else {
+                        // Complete Cartesian hierarchy accommodates ownExactSlot: keep ownExactSlot empty
+                        // instead of stealing an unlisted intermediate filter slot (e.g. FilterLevel_1).
+                        chosenBase = ownSlot
+                    }
+                } else {
+                    chosenBase = candidates.first(where: { (try? baseHasLevel0Tiles($0)) == true })
+                        ?? candidates.first(where: { (try? baseHasAnyTiles($0)) == true })
+                        ?? (candidates.first ?? (groupIdx == 0 ? zoomBase : (cumulativeFilterBase + groupOffset)))
+                }
                 usedGroupBases.insert(chosenBase)
 
                 for lvl in 0..<zoomCount {

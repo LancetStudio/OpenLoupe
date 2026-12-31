@@ -163,6 +163,7 @@ private struct SlideWindowRootView: View {
             .environment(\.locale, languageStore.effectiveLocale)
             .focusedSceneValue(\.slideController, controller)
             .onOpenURL { url in
+                guard url.isFileURL else { return }
                 controller.openSlide(at: url)
             }
             .onAppear {
@@ -183,7 +184,7 @@ private struct SlideWindowRootView: View {
             .sheet(isPresented: purchaseOfferPresentedBinding, onDismiss: {
                 purchase.mainWindowOfferDidDismiss(for: controller.windowID)
                 if !purchase.hasFullAccess {
-                    controller.releaseUnboundPendingAccessTokensIfNeeded()
+                    controller.releasePendingAccessTokensIfNeeded()
                 }
             }) {
                 PurchaseOfferView()
