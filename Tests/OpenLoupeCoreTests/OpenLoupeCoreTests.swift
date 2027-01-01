@@ -6563,6 +6563,677 @@ final class OpenLoupeCoreTests: XCTestCase {
             }
         }
     }
+
+    // MARK: - 24. P1/P2 Hardening Regressions (Pre-Allocation Budgets, Stitched Empty-L0 MRXS, Legacy Non-Cartesian MRXS, >8-bit Grayscale Restart JPEG)
+
+    func testP1_1_OversizedCompressedHeaderAndMRXSPayloadRejectedBeforeAllocation() throws {
+        func jpegSeg(_ marker: UInt8, _ body: [UInt8]) -> Data {
+            let len = UInt16(body.count + 2)
+            var out = Data([0xFF, marker, UInt8((len >> 8) & 0xFF), UInt8(len & 0xFF)])
+            out.append(contentsOf: body)
+            return out
+        }
+        func makeHeaderOnlyJPEG(width: UInt16, height: UInt16, precision: UInt8, sofMarker: UInt8) -> Data {
+            var d = Data([0xFF, 0xD8])
+            if precision == 8 {
+                d.append(jpegSeg(0xDB, [0x00] + [UInt8](repeating: 1, count: 64)))
+            } else {
+                var qBody: [UInt8] = [0x10]
+                for _ in 0..<64 { qBody.append(contentsOf: [0x00, 0x01]) }
+                d.append(jpegSeg(0xDB, qBody))
+            }
+            d.append(jpegSeg(sofMarker, [
+                precision,
+                UInt8((height >> 8) & 0xFF), UInt8(height & 0xFF),
+                UInt8((width >> 8) & 0xFF), UInt8(width & 0xFF),
+                1, 1, 0x11, 0
+            ]))
+            d.append(jpegSeg(0xC4, [0x00, 1] + [UInt8](repeating: 0, count: 15) + [0]))
+            d.append(jpegSeg(0xC4, [0x10, 1] + [UInt8](repeating: 0, count: 15) + [0]))
+            d.append(jpegSeg(0xDA, [1, 1, 0x00, 0, 63, 0]))
+            d.append(contentsOf: [0x00, 0xFF, 0xD9])
+            return d
+        }
+
+        // 1a. 10000x10000 8-bit JPEG (100M pixels > 64M budget, 400 MB RGBA8 > 256 MiB) rejected before allocation
+        let huge8BitJPEG = makeHeaderOnlyJPEG(width: 10_000, height: 10_000, precision: 8, sofMarker: 0xC0)
+        XCTAssertNil(ImageCodec.decodeCGImage(huge8BitJPEG))
+        XCTAssertThrowsError(try ImageCodec.decodeToRGBA8(huge8BitJPEG)) { error in
+            guard case SlideError.decodingFailure = error else {
+                return XCTFail("Expected SlideError.decodingFailure for 10000x10000 RGBA8 JPEG, got \(error)")
+            }
+        }
+        XCTAssertThrowsError(try ImageCodec.decodeToGrayscale(huge8BitJPEG)) { error in
+            guard case SlideError.decodingFailure = error else {
+                return XCTFail("Expected SlideError.decodingFailure for 10000x10000 grayscale JPEG, got \(error)")
+            }
+        }
+        XCTAssertThrowsError(try ImageCodec.decodeToPlanarFluorescence(huge8BitJPEG)) { error in
+            guard case SlideError.decodingFailure = error else {
+                return XCTFail("Expected SlideError.decodingFailure for 10000x10000 fluorescence JPEG, got \(error)")
+            }
+        }
+
+        // 1b. Direct extractRGBA8(from:) call on an unguarded lazy 10000x10000 CGImage rejected before allocation
+        let rawSource = try XCTUnwrap(CGImageSourceCreateWithData(huge8BitJPEG as CFData, nil))
+        let lazyHugeCG = try XCTUnwrap(CGImageSourceCreateImageAtIndex(rawSource, 0, [kCGImageSourceShouldCache: false] as CFDictionary))
+        XCTAssertEqual(lazyHugeCG.width, 10_000)
+        XCTAssertEqual(lazyHugeCG.height, 10_000)
+        XCTAssertThrowsError(try ImageCodec.extractRGBA8(from: lazyHugeCG)) { error in
+            guard case SlideError.decodingFailure = error else {
+                return XCTFail("Expected SlideError.decodingFailure in extractRGBA8 for 10000x10000 CGImage, got \(error)")
+            }
+        }
+
+        // 1c. 8192x8192 12-bit SOF1 JPEG (64M pixels, 16-bit fluorescence requires 512 MiB > 256 MiB) rejected before allocation
+        let huge12BitJPEG = makeHeaderOnlyJPEG(width: 8192, height: 8192, precision: 12, sofMarker: 0xC1)
+        XCTAssertThrowsError(try ImageCodec.decodeToPlanarFluorescence(huge12BitJPEG)) { error in
+            guard case SlideError.decodingFailure = error else {
+                return XCTFail("Expected SlideError.decodingFailure for 8192x8192 12-bit fluorescence JPEG, got \(error)")
+            }
+        }
+
+        // 1d. Oversized MRXS Index.dat tile record (> 256 MiB) rejected before attempting DataFilePool.read
+        let mrxsDir = tempDir.appendingPathComponent("MRXS_OversizedTileRecord", isDirectory: true)
+        try FileManager.default.createDirectory(at: mrxsDir, withIntermediateDirectories: true)
+        let slideID = "OVERSIZEP1100001"
+        let ini = """
+        [GENERAL]
+        SLIDE_ID = \(slideID)
+        SLIDE_VERSION = 01.09
+        SLIDE_TYPE = SLIDE_TYPE_BRIGHTFIELD
+        IMAGENUMBER_X = 1
+        IMAGENUMBER_Y = 1
+        [HIERARCHICAL]
+        INDEXFILE = Index.dat
+        HIER_COUNT = 1
+        HIER_0_NAME = Slide zoom level
+        HIER_0_COUNT = 1
+        HIER_0_VAL_0_SECTION = L0
+        NONHIER_COUNT = 0
+        [DATAFILE]
+        FILE_COUNT = 1
+        FILE_0 = Data0000.dat
+        [L0]
+        DIGITIZER_WIDTH = 16
+        DIGITIZER_HEIGHT = 16
+        IMAGE_CONCAT_FACTOR = 0
+        IMAGE_FORMAT = PNG
+        """
+        try ini.write(to: mrxsDir.appendingPathComponent("Slidedat.ini"), atomically: true, encoding: .utf8)
+        try Data(count: 64).write(to: mrxsDir.appendingPathComponent("Data0000.dat"))
+        let oversizedRecordSize: UInt32 = 300 * 1024 * 1024
+        let badIdx = buildMRXSIndexDat(
+            slideID: slideID,
+            hierRecords: [[(0, 0, oversizedRecordSize, 0)]],
+            nonHierRecords: []
+        )
+        try badIdx.write(to: mrxsDir.appendingPathComponent("Index.dat"))
+        XCTAssertThrowsError(try MRXSReader(url: mrxsDir)) { error in
+            guard case SlideError.corruptIndex = error else {
+                return XCTFail("Expected SlideError.corruptIndex for >256 MiB MRXS tile record, got \(error)")
+            }
+        }
+    }
+
+    func testP1_2_StitchedMRXSEmptyLevel0ValidLevel1RendersCorrectly() async throws {
+        func makeQuadrantPNG(tl: (UInt8, UInt8, UInt8), other: (UInt8, UInt8, UInt8), size: Int = 16) throws -> Data {
+            var px = [UInt8](repeating: 255, count: size * size * 4)
+            for y in 0..<size {
+                for x in 0..<size {
+                    let c = (x < size / 2 && y < size / 2) ? tl : other
+                    let o = (y * size + x) * 4
+                    px[o] = c.0; px[o + 1] = c.1; px[o + 2] = c.2; px[o + 3] = 255
+                }
+            }
+            let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+            let ctx = CGContext(
+                data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: size * 4,
+                space: cs, bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.noneSkipLast.rawValue
+            )!
+            _ = px.withUnsafeBytes { memcpy(ctx.data!, $0.baseAddress!, size * size * 4) }
+            let cg = ctx.makeImage()!
+            let out = NSMutableData()
+            let dst = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil)!
+            CGImageDestinationAddImage(dst, cg, nil)
+            XCTAssertTrue(CGImageDestinationFinalize(dst))
+            return out as Data
+        }
+        func appendI32(_ d: inout Data, _ v: Int32) {
+            var le = v.littleEndian; withUnsafeBytes(of: &le) { d.append(contentsOf: $0) }
+        }
+
+        // 2a. Nominal overlap stitching with completely empty Level 0 and valid Level 1
+        do {
+            let dir = tempDir.appendingPathComponent("MRXS_StitchedEmptyL0Overlap", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let slideID = "STITCHOVP1200001"
+            let ini = """
+            [GENERAL]
+            SLIDE_ID = \(slideID)
+            SLIDE_VERSION = 01.09
+            SLIDE_TYPE = SLIDE_TYPE_BRIGHTFIELD
+            IMAGENUMBER_X = 2
+            IMAGENUMBER_Y = 2
+            CameraImageDivisionsPerSide = 1
+            [HIERARCHICAL]
+            INDEXFILE = Index.dat
+            HIER_COUNT = 1
+            HIER_0_NAME = Slide zoom level
+            HIER_0_COUNT = 2
+            HIER_0_VAL_0_SECTION = L0
+            HIER_0_VAL_1_SECTION = L1
+            NONHIER_COUNT = 0
+            [DATAFILE]
+            FILE_COUNT = 1
+            FILE_0 = Data0000.dat
+            [L0]
+            DIGITIZER_WIDTH = 16
+            DIGITIZER_HEIGHT = 16
+            IMAGE_CONCAT_FACTOR = 0
+            OVERLAP_X = 4
+            OVERLAP_Y = 4
+            IMAGE_FORMAT = PNG
+            [L1]
+            DIGITIZER_WIDTH = 16
+            DIGITIZER_HEIGHT = 16
+            IMAGE_CONCAT_FACTOR = 1
+            IMAGE_FORMAT = PNG
+            """
+            try ini.write(to: dir.appendingPathComponent("Slidedat.ini"), atomically: true, encoding: .utf8)
+            let l1PNG = try makeQuadrantPNG(tl: (180, 90, 40), other: (180, 90, 40))
+            try l1PNG.write(to: dir.appendingPathComponent("Data0000.dat"))
+            let idx = buildMRXSIndexDat(
+                slideID: slideID,
+                hierRecords: [
+                    [],                                 // Level 0 empty
+                    [(0, 0, UInt32(l1PNG.count), 0)]    // Level 1 valid
+                ],
+                nonHierRecords: []
+            )
+            try idx.write(to: dir.appendingPathComponent("Index.dat"))
+
+            let reader = try MRXSReader(url: dir)
+            XCTAssertEqual(reader.metadata.levels.count, 2)
+            XCTAssertEqual(reader.metadata.baseWidth, 28)
+            XCTAssertEqual(reader.metadata.baseHeight, 28)
+            XCTAssertEqual(reader.metadata.levels[1].width, 14)
+            XCTAssertEqual(reader.metadata.levels[1].height, 14)
+
+            let l0Tile = try await reader.readTile(level: 0, col: 0, row: 0, planeGroup: 0)
+            XCTAssertNil(l0Tile)
+            let l1Tile = try await reader.readTile(level: 1, col: 0, row: 0, planeGroup: 0)
+            guard case .rgba8(let w, _, let rgba) = l1Tile else {
+                return XCTFail("Expected stitched .rgba8 tile at Level 1 when Level 0 is empty")
+            }
+            let pxOff = (7 * w + 7) * 4
+            XCTAssertEqual(rgba[pxOff], 180)
+            XCTAssertEqual(rgba[pxOff + 1], 90)
+            XCTAssertEqual(rgba[pxOff + 2], 40)
+            XCTAssertEqual(rgba[pxOff + 3], 255)
+        }
+
+        // 2b. Position-buffer stitching with empty Level 0, valid Level 1, and mixed camera active flags (only camera 0 active)
+        do {
+            let dir = tempDir.appendingPathComponent("MRXS_StitchedEmptyL0PosBuf", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let slideID = "STITCHPBP1200002"
+            let ini = """
+            [GENERAL]
+            SLIDE_ID = \(slideID)
+            SLIDE_VERSION = 01.09
+            SLIDE_TYPE = SLIDE_TYPE_BRIGHTFIELD
+            IMAGENUMBER_X = 2
+            IMAGENUMBER_Y = 2
+            CameraImageDivisionsPerSide = 1
+            [HIERARCHICAL]
+            INDEXFILE = Index.dat
+            HIER_COUNT = 1
+            HIER_0_NAME = Slide zoom level
+            HIER_0_COUNT = 2
+            HIER_0_VAL_0_SECTION = L0
+            HIER_0_VAL_1_SECTION = L1
+            NONHIER_COUNT = 1
+            NONHIER_0_NAME = VIMSLIDE_POSITION_BUFFER
+            NONHIER_0_COUNT = 1
+            NONHIER_0_VAL_0 = default
+            [DATAFILE]
+            FILE_COUNT = 1
+            FILE_0 = Data0000.dat
+            [L0]
+            DIGITIZER_WIDTH = 16
+            DIGITIZER_HEIGHT = 16
+            IMAGE_CONCAT_FACTOR = 0
+            IMAGE_FORMAT = PNG
+            [L1]
+            DIGITIZER_WIDTH = 16
+            DIGITIZER_HEIGHT = 16
+            IMAGE_CONCAT_FACTOR = 1
+            IMAGE_FORMAT = PNG
+            """
+            try ini.write(to: dir.appendingPathComponent("Slidedat.ini"), atomically: true, encoding: .utf8)
+
+            let l1PNG = try makeQuadrantPNG(tl: (210, 40, 20), other: (0, 0, 250))
+            var posBuf = Data()
+            // Camera (0,0): flag = 1 at (100, 200)
+            posBuf.append(1); appendI32(&posBuf, 100); appendI32(&posBuf, 200)
+            // Cameras (1,0), (0,1), (1,1): flag = 0 (unscanned)
+            for _ in 0..<3 {
+                posBuf.append(0); appendI32(&posBuf, 0); appendI32(&posBuf, 0)
+            }
+
+            var blob = Data()
+            let l1Off = UInt32(blob.count); blob.append(l1PNG)
+            let posOff = UInt32(blob.count); blob.append(posBuf)
+            try blob.write(to: dir.appendingPathComponent("Data0000.dat"))
+
+            let idx = buildMRXSIndexDat(
+                slideID: slideID,
+                hierRecords: [
+                    [],
+                    [(0, l1Off, UInt32(l1PNG.count), 0)]
+                ],
+                nonHierRecords: [(posOff, UInt32(posBuf.count), 0)]
+            )
+            try idx.write(to: dir.appendingPathComponent("Index.dat"))
+
+            let reader = try MRXSReader(url: dir)
+            XCTAssertEqual(reader.metadata.baseWidth, 16)
+            XCTAssertEqual(reader.metadata.baseHeight, 16)
+            XCTAssertEqual(reader.metadata.levels[1].width, 8)
+            XCTAssertEqual(reader.metadata.levels[1].height, 8)
+
+            let l1Tile = try await reader.readTile(level: 1, col: 0, row: 0, planeGroup: 0)
+            guard case .rgba8(let w, _, let rgba) = l1Tile else {
+                return XCTFail("Expected stitched .rgba8 tile at Level 1 with VIMSLIDE_POSITION_BUFFER")
+            }
+            let pxOff = (4 * w + 4) * 4
+            XCTAssertEqual(rgba[pxOff], 210)
+            XCTAssertEqual(rgba[pxOff + 1], 40)
+            XCTAssertEqual(rgba[pxOff + 2], 20)
+            XCTAssertEqual(rgba[pxOff + 3], 255)
+        }
+    }
+
+    func testP2_1_LegacyNonCartesianMRXSEmptySparseFilterFallback() async throws {
+        func makeSolidPNG(r: UInt8, g: UInt8, b: UInt8, size: Int = 16) throws -> Data {
+            var px = [UInt8](repeating: 255, count: size * size * 4)
+            for i in 0..<(size * size) { px[i * 4] = r; px[i * 4 + 1] = g; px[i * 4 + 2] = b }
+            let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+            let ctx = CGContext(
+                data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: size * 4,
+                space: cs, bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.noneSkipLast.rawValue
+            )!
+            _ = px.withUnsafeBytes { memcpy(ctx.data!, $0.baseAddress!, size * size * 4) }
+            let cg = ctx.makeImage()!
+            let out = NSMutableData()
+            let dst = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil)!
+            CGImageDestinationAddImage(dst, cg, nil)
+            XCTAssertTrue(CGImageDestinationFinalize(dst))
+            return out as Data
+        }
+
+        let dir = tempDir.appendingPathComponent("MRXS_LegacyNonCartesianEmptySparse", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let slideID = "LEGACYP210000001"
+        let ini = """
+        [GENERAL]
+        SLIDE_ID = \(slideID)
+        SLIDE_VERSION = 01.09
+        SLIDE_TYPE = SLIDE_TYPE_FLUORESCENCE
+        IMAGENUMBER_X = 1
+        IMAGENUMBER_Y = 1
+        [HIERARCHICAL]
+        INDEXFILE = Index.dat
+        HIER_COUNT = 2
+        HIER_0_NAME = Slide zoom level
+        HIER_0_COUNT = 2
+        HIER_0_VAL_0_SECTION = L0
+        HIER_0_VAL_1_SECTION = L1
+        HIER_1_NAME = Slide filter level
+        HIER_1_COUNT = 4
+        HIER_1_VAL_0 = FilterLevel_0
+        HIER_1_VAL_0_SECTION = FILTER_0
+        HIER_1_VAL_1 = FilterLevel_1
+        HIER_1_VAL_2 = FilterLevel_2
+        HIER_1_VAL_2_SECTION = FILTER_1
+        HIER_1_VAL_3 = FilterLevel_3
+        NONHIER_COUNT = 0
+        [DATAFILE]
+        FILE_COUNT = 1
+        FILE_0 = Data0000.dat
+        [L0]
+        DIGITIZER_WIDTH = 16
+        DIGITIZER_HEIGHT = 16
+        IMAGE_CONCAT_FACTOR = 0
+        IMAGE_FORMAT = PNG
+        [L1]
+        DIGITIZER_WIDTH = 16
+        DIGITIZER_HEIGHT = 16
+        IMAGE_CONCAT_FACTOR = 1
+        IMAGE_FORMAT = PNG
+        [FILTER_0]
+        FILTER_NAME = DAPI
+        STORING_CHANNEL_NUMBER = 0
+        DATA_IN_THIS_FILTER_LEVEL = FilterLevel_0
+        [FILTER_1]
+        FILTER_NAME = FITC
+        STORING_CHANNEL_NUMBER = 0
+        DATA_IN_THIS_FILTER_LEVEL = FilterLevel_2
+        """
+        try ini.write(to: dir.appendingPathComponent("Slidedat.ini"), atomically: true, encoding: .utf8)
+
+        let pngA = try makeSolidPNG(r: 200, g: 0, b: 0)
+        try pngA.write(to: dir.appendingPathComponent("Data0000.dat"))
+
+        // 3a. Legacy 4-record non-Cartesian pointer table (slots 0..1 = DAPI, slots 2..3 = empty fallback; ownSlot=4 is OOB)
+        let legacy4Idx = buildMRXSIndexDat(
+            slideID: slideID,
+            hierRecords: [
+                [(0, 0, UInt32(pngA.count), 0)], [],
+                [], []
+            ],
+            nonHierRecords: []
+        )
+        try legacy4Idx.write(to: dir.appendingPathComponent("Index.dat"))
+        let reader4 = try MRXSReader(url: dir)
+        let g0L0 = try await reader4.readTile(level: 0, col: 0, row: 0, planeGroup: 0)
+        XCTAssertEqual(g0L0?.channelPlane(componentIndex: 0)?.data[0], 200)
+        let g1L0 = try await reader4.readTile(level: 0, col: 0, row: 0, planeGroup: 1)
+        let g1L1 = try await reader4.readTile(level: 1, col: 0, row: 0, planeGroup: 1)
+        XCTAssertNil(g1L0)
+        XCTAssertNil(g1L1)
+
+        // 3b. Legacy 2-record pointer table (only DAPI present; no in-bounds fallback for empty FilterLevel_2)
+        let legacy2Idx = buildMRXSIndexDat(
+            slideID: slideID,
+            hierRecords: [
+                [(0, 0, UInt32(pngA.count), 0)], []
+            ],
+            nonHierRecords: []
+        )
+        try legacy2Idx.write(to: dir.appendingPathComponent("Index.dat"))
+        let reader2 = try MRXSReader(url: dir)
+        let g0L0Two = try await reader2.readTile(level: 0, col: 0, row: 0, planeGroup: 0)
+        XCTAssertEqual(g0L0Two?.channelPlane(componentIndex: 0)?.data[0], 200)
+        let g1L0Two = try await reader2.readTile(level: 0, col: 0, row: 0, planeGroup: 1)
+        let g1L1Two = try await reader2.readTile(level: 1, col: 0, row: 0, planeGroup: 1)
+        XCTAssertNil(g1L0Two)
+        XCTAssertNil(g1L1Two)
+    }
+
+    func testP2_2_HighBitDepthGrayscaleRestartMarkerJPEG() async throws {
+        func jpegSeg(_ marker: UInt8, _ body: [UInt8]) -> Data {
+            let len = UInt16(body.count + 2)
+            var out = Data([0xFF, marker, UInt8((len >> 8) & 0xFF), UInt8(len & 0xFF)])
+            out.append(contentsOf: body)
+            return out
+        }
+        func packBits(_ bits: String) -> Data {
+            var padded = bits
+            while padded.count % 8 != 0 { padded.append("1") }
+            var out = Data()
+            var idx = padded.startIndex
+            while idx < padded.endIndex {
+                let next = padded.index(idx, offsetBy: 8)
+                let b = UInt8(padded[idx..<next], radix: 2)!
+                out.append(b)
+                if b == 0xFF { out.append(0x00) }
+                idx = next
+            }
+            return out
+        }
+        func binary(_ value: Int, width: Int) -> String {
+            let raw = String(value, radix: 2)
+            return raw.count < width ? String(repeating: "0", count: width - raw.count) + raw : raw
+        }
+
+        // Build a valid 12-bit Extended Sequential (SOF1) grayscale JPEG (16x8, 2 MCUs, DRI=1)
+        // 12-bit IDCT DC scaling: pixel = 2048 + DC/8 (range 0..4095 -> scaled to 0..65535)
+        // MCU 0 (x=0..7): DC = +12000 -> 3548/4095 (~56782 in 16-bit)
+        // MCU 1 (x=8..15): DC = -12000 -> 548/4095 (~8770 in 16-bit)
+        var jpg = Data([0xFF, 0xD8])
+        var dqtBody: [UInt8] = [0x10]
+        for _ in 0..<64 { dqtBody.append(contentsOf: [0x00, 0x01]) }
+        jpg.append(jpegSeg(0xDB, dqtBody))
+        jpg.append(jpegSeg(0xC1, [12, 0, 8, 0, 16, 1, 1, 0x11, 0]))
+        jpg.append(jpegSeg(0xC4, [0x00, 0, 3] + [UInt8](repeating: 0, count: 14) + [0, 13, 14]))
+        jpg.append(jpegSeg(0xC4, [0x10, 1] + [UInt8](repeating: 0, count: 15) + [0x00]))
+        jpg.append(jpegSeg(0xDD, [0, 1]))
+        jpg.append(jpegSeg(0xDA, [1, 1, 0x00, 0, 63, 0]))
+        let mcu0Start = UInt32(jpg.count)
+        jpg.append(packBits("10" + binary(12_000, width: 14) + "0"))
+        jpg.append(contentsOf: [0xFF, 0xD0]) // RST0
+        let mcu1Start = UInt32(jpg.count)
+        jpg.append(packBits("10" + binary(16_383 - 12_000, width: 14) + "0"))
+        jpg.append(contentsOf: [0xFF, 0xD9]) // EOI
+
+        func build12BitGrayRestartTIFF(photometric: UInt16) -> Data {
+            func appendU16(_ d: inout Data, _ v: UInt16) {
+                var le = v.littleEndian; withUnsafeBytes(of: &le) { d.append(contentsOf: $0) }
+            }
+            func appendU32(_ d: inout Data, _ v: UInt32) {
+                var le = v.littleEndian; withUnsafeBytes(of: &le) { d.append(contentsOf: $0) }
+            }
+            func patchU32(_ d: inout Data, at pos: Int, value: UInt32) {
+                var le = value.littleEndian; withUnsafeBytes(of: &le) { d.replaceSubrange(pos..<(pos + 4), with: $0) }
+            }
+            var out = Data([0x49, 0x49, 42, 0])
+            let firstIFDPtr = out.count
+            appendU32(&out, 0)
+            let stripOff = UInt32(out.count)
+            out.append(jpg)
+            let mcuStartsOff = UInt32(out.count)
+            appendU32(&out, mcu0Start)
+            appendU32(&out, mcu1Start)
+
+            let entries: [(UInt16, UInt16, UInt32, UInt32)] = [
+                (256, 4, 1, 16),
+                (257, 4, 1, 8),
+                (258, 3, 1, 12),
+                (259, 3, 1, 7),
+                (262, 3, 1, UInt32(photometric)),
+                (273, 4, 1, stripOff),
+                (277, 3, 1, 1),
+                (278, 4, 1, 8),
+                (279, 4, 1, UInt32(jpg.count)),
+                (65426, 4, 2, mcuStartsOff)
+            ]
+            let ifdStart = UInt32(out.count)
+            patchU32(&out, at: firstIFDPtr, value: ifdStart)
+            appendU16(&out, UInt16(entries.count))
+            for (tag, type, count, val) in entries {
+                appendU16(&out, tag); appendU16(&out, type); appendU32(&out, count); appendU32(&out, val)
+            }
+            appendU32(&out, 0)
+            return out
+        }
+
+        func readU16LE(_ data: Data, pixelIndex: Int) -> UInt16 {
+            let o = pixelIndex * 2
+            return UInt16(data[o]) | (UInt16(data[o + 1]) << 8)
+        }
+
+        // 4a. BlackIsZero (photometric = 1): left half bright (> 45000), right half dark (< 15000) across all 8 rows
+        let minIsBlackURL = tempDir.appendingPathComponent("Gray12Restart_BlackIsZero.tif")
+        try build12BitGrayRestartTIFF(photometric: 1).write(to: minIsBlackURL)
+        let reader = try TIFFPyramidReader(url: minIsBlackURL)
+        let tile = try await reader.readTile(level: 0, col: 0, row: 0, planeGroup: 0)
+        guard case .gray16(let w, let h, let data) = tile else {
+            return XCTFail("Expected .gray16 tile for 12-bit grayscale restart-marker JPEG, got \(String(describing: tile))")
+        }
+        XCTAssertEqual(w, 16)
+        XCTAssertEqual(h, 8)
+        XCTAssertEqual(data.count, 16 * 8 * 2)
+        for y in 0..<8 {
+            XCTAssertGreaterThan(readU16LE(data, pixelIndex: y * 16 + 0), 45_000, "Row \(y) left block should be bright 16-bit")
+            XCTAssertGreaterThan(readU16LE(data, pixelIndex: y * 16 + 7), 45_000, "Row \(y) left block edge should be bright 16-bit")
+            XCTAssertLessThan(readU16LE(data, pixelIndex: y * 16 + 8), 15_000, "Row \(y) right block should be dark 16-bit")
+            XCTAssertLessThan(readU16LE(data, pixelIndex: y * 16 + 15), 15_000, "Row \(y) right block edge should be dark 16-bit")
+        }
+
+        // 4b. WhiteIsZero (photometric = 0): inverted 16-bit values (left half dark, right half bright)
+        let minIsWhiteURL = tempDir.appendingPathComponent("Gray12Restart_WhiteIsZero.tif")
+        try build12BitGrayRestartTIFF(photometric: 0).write(to: minIsWhiteURL)
+        let invReader = try TIFFPyramidReader(url: minIsWhiteURL)
+        let invTile = try await invReader.readTile(level: 0, col: 0, row: 0, planeGroup: 0)
+        guard case .gray16(let iw, let ih, let invData) = invTile else {
+            return XCTFail("Expected .gray16 tile for inverted 12-bit grayscale restart-marker JPEG")
+        }
+        XCTAssertEqual(iw, 16)
+        XCTAssertEqual(ih, 8)
+        XCTAssertLessThan(readU16LE(invData, pixelIndex: 0), 20_000)
+        XCTAssertGreaterThan(readU16LE(invData, pixelIndex: 7 * 16 + 15), 50_000)
+    }
+
+    func testP2_3_OverBudgetMRXSPositionBufferThrowsInsteadOfRegularGridFallback() throws {
+        let tile = try makeJPEG(width: 16, height: 16, r: 180, g: 120, b: 90)
+        let overBudgetSize: UInt32 = 300 * 1024 * 1024
+
+        func makeIni(slideID: String, nonHierLayer: String, nonHierVal: String, overlapX: Int = 0) -> String {
+            """
+            [GENERAL]
+            SLIDE_ID = \(slideID)
+            SLIDE_VERSION = 01.09
+            SLIDE_TYPE = SLIDE_TYPE_BRIGHTFIELD
+            IMAGENUMBER_X = 2
+            IMAGENUMBER_Y = 1
+            CameraImageDivisionsPerSide = 1
+            [HIERARCHICAL]
+            INDEXFILE = Index.dat
+            HIER_COUNT = 1
+            HIER_0_NAME = Slide zoom level
+            HIER_0_COUNT = 1
+            HIER_0_VAL_0_SECTION = L0
+            NONHIER_COUNT = 1
+            NONHIER_0_NAME = \(nonHierLayer)
+            NONHIER_0_COUNT = 1
+            NONHIER_0_VAL_0 = \(nonHierVal)
+            [DATAFILE]
+            FILE_COUNT = 1
+            FILE_0 = Data0000.dat
+            [L0]
+            DIGITIZER_WIDTH = 16
+            DIGITIZER_HEIGHT = 16
+            OVERLAP_X = \(overlapX)
+            OVERLAP_Y = 0
+            IMAGE_CONCAT_FACTOR = 0
+            IMAGE_FORMAT = JPEG
+            """
+        }
+
+        // 1. Over-budget uncompressed VIMSLIDE_POSITION_BUFFER (> 256 MiB) with zero nominal overlap
+        // must throw SlideError.corruptIndex instead of silently opening with an unstitched regular grid.
+        do {
+            let dir = tempDir.appendingPathComponent("MRXS_OverBudgetPosBuf_NoOverlap", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let slideID = "POSBUDGET0000001"
+            try makeIni(slideID: slideID, nonHierLayer: "VIMSLIDE_POSITION_BUFFER", nonHierVal: "default", overlapX: 0)
+                .write(to: dir.appendingPathComponent("Slidedat.ini"), atomically: true, encoding: .utf8)
+            try tile.write(to: dir.appendingPathComponent("Data0000.dat"))
+            let idx = buildMRXSIndexDat(
+                slideID: slideID,
+                hierRecords: [[(0, 0, UInt32(tile.count), 0), (1, 0, UInt32(tile.count), 0)]],
+                nonHierRecords: [(0, overBudgetSize, 0)]
+            )
+            try idx.write(to: dir.appendingPathComponent("Index.dat"))
+            XCTAssertThrowsError(try MRXSReader(url: dir)) { error in
+                guard case SlideError.corruptIndex = error else {
+                    return XCTFail("Expected SlideError.corruptIndex for >256 MiB VIMSLIDE_POSITION_BUFFER, got \(error)")
+                }
+            }
+        }
+
+        // 2. Over-budget VIMSLIDE_POSITION_BUFFER with nominal overlap must also throw SlideError.corruptIndex
+        // instead of falling back to the nominal-overlap regular camera grid.
+        do {
+            let dir = tempDir.appendingPathComponent("MRXS_OverBudgetPosBuf_WithOverlap", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let slideID = "POSBUDGET0000002"
+            try makeIni(slideID: slideID, nonHierLayer: "VIMSLIDE_POSITION_BUFFER", nonHierVal: "default", overlapX: 4)
+                .write(to: dir.appendingPathComponent("Slidedat.ini"), atomically: true, encoding: .utf8)
+            try tile.write(to: dir.appendingPathComponent("Data0000.dat"))
+            let idx = buildMRXSIndexDat(
+                slideID: slideID,
+                hierRecords: [[(0, 0, UInt32(tile.count), 0), (1, 0, UInt32(tile.count), 0)]],
+                nonHierRecords: [(0, overBudgetSize, 0)]
+            )
+            try idx.write(to: dir.appendingPathComponent("Index.dat"))
+            XCTAssertThrowsError(try MRXSReader(url: dir)) { error in
+                guard case SlideError.corruptIndex = error else {
+                    return XCTFail("Expected SlideError.corruptIndex for >256 MiB VIMSLIDE_POSITION_BUFFER with overlap, got \(error)")
+                }
+            }
+        }
+
+        // 3. Compressed StitchingIntensityLayer whose decompressed output exceeds budget must throw instead of silently falling back.
+        do {
+            let dir = tempDir.appendingPathComponent("MRXS_OverBudgetCompressedPosBuf", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let slideID = "POSBUDGET0000003"
+            try makeIni(slideID: slideID, nonHierLayer: "StitchingIntensityLayer", nonHierVal: "StitchingIntensityLevel", overlapX: 4)
+                .write(to: dir.appendingPathComponent("Slidedat.ini"), atomically: true, encoding: .utf8)
+            let deflateBomb = try compressZlib(Data(count: 128 * 1024))
+            var blob = tile
+            let bombOff = UInt32(blob.count)
+            blob.append(deflateBomb)
+            try blob.write(to: dir.appendingPathComponent("Data0000.dat"))
+            let idx = buildMRXSIndexDat(
+                slideID: slideID,
+                hierRecords: [[(0, 0, UInt32(tile.count), 0), (1, 0, UInt32(tile.count), 0)]],
+                nonHierRecords: [(bombOff, UInt32(deflateBomb.count), 0)]
+            )
+            try idx.write(to: dir.appendingPathComponent("Index.dat"))
+            XCTAssertThrowsError(try MRXSReader(url: dir)) { error in
+                guard case SlideError.decodingFailure = error else {
+                    return XCTFail("Expected SlideError.decodingFailure for over-budget compressed StitchingIntensityLayer, got \(error)")
+                }
+            }
+        }
+
+        // 4. Truncated/malformed present VIMSLIDE_POSITION_BUFFER (non-multiple of 9 bytes) must throw corruptIndex.
+        do {
+            let dir = tempDir.appendingPathComponent("MRXS_TruncatedPosBuf", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let slideID = "POSBUDGET0000004"
+            try makeIni(slideID: slideID, nonHierLayer: "VIMSLIDE_POSITION_BUFFER", nonHierVal: "default", overlapX: 0)
+                .write(to: dir.appendingPathComponent("Slidedat.ini"), atomically: true, encoding: .utf8)
+            var blob = tile
+            let truncOff = UInt32(blob.count)
+            blob.append(Data([1, 0, 0, 0, 0]))
+            try blob.write(to: dir.appendingPathComponent("Data0000.dat"))
+            let idx = buildMRXSIndexDat(
+                slideID: slideID,
+                hierRecords: [[(0, 0, UInt32(tile.count), 0), (1, 0, UInt32(tile.count), 0)]],
+                nonHierRecords: [(truncOff, 5, 0)]
+            )
+            try idx.write(to: dir.appendingPathComponent("Index.dat"))
+            XCTAssertThrowsError(try MRXSReader(url: dir)) { error in
+                guard case SlideError.corruptIndex = error else {
+                    return XCTFail("Expected SlideError.corruptIndex for truncated VIMSLIDE_POSITION_BUFFER, got \(error)")
+                }
+            }
+        }
+
+        // 5. Control: genuinely absent/empty VIMSLIDE_POSITION_BUFFER (zero-length record or zero list head) still opens cleanly.
+        do {
+            let dir = tempDir.appendingPathComponent("MRXS_AbsentPosBufControl", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let slideID = "POSBUDGET0000005"
+            try makeIni(slideID: slideID, nonHierLayer: "VIMSLIDE_POSITION_BUFFER", nonHierVal: "default", overlapX: 0)
+                .write(to: dir.appendingPathComponent("Slidedat.ini"), atomically: true, encoding: .utf8)
+            try tile.write(to: dir.appendingPathComponent("Data0000.dat"))
+            let emptyRecIdx = buildMRXSIndexDat(
+                slideID: slideID,
+                hierRecords: [[(0, 0, UInt32(tile.count), 0), (1, 0, UInt32(tile.count), 0)]],
+                nonHierRecords: [(0, 0, 0)]
+            )
+            try emptyRecIdx.write(to: dir.appendingPathComponent("Index.dat"))
+            let reader = try MRXSReader(url: dir)
+            XCTAssertEqual(reader.metadata.baseWidth, 32)
+            XCTAssertEqual(reader.metadata.baseHeight, 16)
+        }
+    }
 }
 
 private final class CountingMockFluorescenceReader: SlideReader, @unchecked Sendable {

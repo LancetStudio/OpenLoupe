@@ -549,3 +549,4 @@
 "TIFF strip channel count mismatch." = "TIFF strip channel count mismatch.";
 "TIFF strip pixel format or bit depth mismatch." = "TIFF strip pixel format or bit depth mismatch.";
 "Multi-plane TIFF block exceeds memory limit." = "Multi-plane TIFF block exceeds memory limit.";
+"Decoded image dimensions exceed memory budget." = "Decoded image dimensions exceed memory budget.";

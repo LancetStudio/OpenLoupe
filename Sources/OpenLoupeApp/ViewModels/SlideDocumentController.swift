@@ -178,9 +178,11 @@ public final class SlideDocumentController {
     public var showInspector = true
     public var showMinimap = true
     public var showHUD = true
+    #if os(iOS)
     public var showExportSheet = false
-    public var showAccessEndedBanner = false
     public var isExportCommitting = false
+    #endif
+    public var showAccessEndedBanner = false
     public var inspectorTab: InspectorTab = .channels
     public let capture = SlideCaptureController()
     public let windowID = UUID()
@@ -400,7 +402,9 @@ public final class SlideDocumentController {
         discardPendingCoalescedUndo()
         undoManager?.removeAllActions(withTarget: self)
         isLoading = false
+        #if os(iOS)
         showExportSheet = false
+        #endif
         showAccessEndedBanner = false
         isGPUViewportBudgetConstrained = false
         releasePendingSecurityScopedTokens()
@@ -438,14 +442,17 @@ public final class SlideDocumentController {
             releasePendingSecurityScopedTokens()
         }
         capture.handleAccessRevoked()
+        #if os(iOS)
         if !isExportCommitting {
             showExportSheet = false
         }
+        #endif
         if metadata != nil {
             showAccessEndedBanner = true
         }
     }
 
+    #if os(iOS)
     public func requestExportSheet() {
         guard metadata != nil, !isLoading else { return }
         #if OPENLOUPE_APPSTORE
@@ -469,6 +476,7 @@ public final class SlideDocumentController {
         }
         showExportSheet = true
     }
+    #endif
 
     private nonisolated static func runCancellableDetached<T: Sendable>(
         priority: TaskPriority,
@@ -1021,7 +1029,9 @@ public final class SlideDocumentController {
         isFittedToWindow = false
         isGPUViewportBudgetConstrained = false
         cancelAutoFit()
+        #if os(iOS)
         showExportSheet = false
+        #endif
         showAccessEndedBanner = false
         capture.handleSlideClosed()
         canvasPointSize = .zero

@@ -1455,11 +1455,6 @@ final class SlideMetalMTKView: MTKView, MTKViewDelegate {
                     let validH = min(Double(level.tileHeight), Double(level.height) - ty)
                     guard validW > 0, validH > 0 else { continue }
 
-                    let screenRect = tileScreenRect(
-                        tx: tx, ty: ty, validW: validW, validH: validH,
-                        lx0: renderLX0, ly0: renderLY0, scale: renderScale, scaleY: renderScaleY
-                    )
-
                     let targetDraws = resolveAtomicFluorescenceCellAtTarget(
                         col: col,
                         row: row,

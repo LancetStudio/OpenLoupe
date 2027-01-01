@@ -71,7 +71,7 @@ struct ContentView: View {
                 }
                 .environment(\.locale, AppLanguageStore.shared.effectiveLocale)
         }
-        .frame(minWidth: 900, minHeight: 600)
+        .frame(minWidth: 640, minHeight: 600)
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             handleDrop(providers: providers)
         }
@@ -263,6 +263,19 @@ private struct ViewerWorkspaceCanvasStack: View {
     @State private var topLeftHUDSize: CGSize = .zero
     @State private var captureRightPanelFrame: CGRect = .zero
 
+    private var hasTopBanner: Bool {
+        if controller.tileDecodeError != nil { return true }
+        #if OPENLOUPE_APPSTORE
+        if controller.showAccessEndedBanner { return true }
+        #endif
+        return false
+    }
+
+    private var topBannerTopPadding: CGFloat {
+        let topHUDHeight = controller.showHUD ? topLeftHUDSize.height : 0
+        return OpenLoupeDesign.pageContentInset + (topHUDHeight > 0 ? topHUDHeight + 8 : 0)
+    }
+
     var body: some View {
         ZStack {
             SlideMetalCanvasView(controller: controller)
@@ -298,47 +311,49 @@ private struct ViewerWorkspaceCanvasStack: View {
                 }
             )
 
-            VStack(spacing: 8) {
-                if let decodeErr = controller.tileDecodeError {
-                    HStack(spacing: 10) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(.orange)
-                            .accessibilityHidden(true)
+            if hasTopBanner {
+                VStack(spacing: 8) {
+                    if let decodeErr = controller.tileDecodeError {
+                        HStack(spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(.orange)
+                                .accessibilityHidden(true)
 
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("Slide Decoding Error")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(.primary)
-                            Text(decodeErr)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                        }
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Slide Decoding Error")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Text(decodeErr)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
 
-                        Button("Retry") {
-                            controller.retryTileDecoding()
+                            Button("Retry") {
+                                controller.retryTileDecoding()
+                            }
+                            .prominentCapsuleActionButton(controlSize: .small)
                         }
-                        .prominentCapsuleActionButton(controlSize: .small)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .floatingGlassCard(cornerRadius: 14)
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .floatingGlassCard(cornerRadius: 14)
-                }
 
-                #if OPENLOUPE_APPSTORE
-                if controller.showAccessEndedBanner {
-                    ViewerAccessEndedBanner(
-                        windowID: controller.windowID,
-                        onDismiss: { controller.showAccessEndedBanner = false }
-                    )
-                }
-                #endif
+                    #if OPENLOUPE_APPSTORE
+                    if controller.showAccessEndedBanner {
+                        ViewerAccessEndedBanner(
+                            windowID: controller.windowID,
+                            onDismiss: { controller.showAccessEndedBanner = false }
+                        )
+                    }
+                    #endif
 
-                Spacer()
+                    Spacer()
+                }
+                .padding(.top, topBannerTopPadding)
+                .padding(.horizontal, OpenLoupeDesign.pageContentInset)
             }
-            .padding(.top, OpenLoupeDesign.pageContentInset)
-            .padding(.horizontal, OpenLoupeDesign.pageContentInset)
         }
         .onChange(of: controller.showHUD) { _, shown in
             if !shown {

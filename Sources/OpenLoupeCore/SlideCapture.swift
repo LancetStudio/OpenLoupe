@@ -1249,10 +1249,14 @@ public enum SlideCaptureGeometry {
         }
     }
 
-    private static func stripMatchingExtension(from stem: String, fileExtension lowerExt: String) -> String {
+    public static func stripMatchingExtension(from stem: String, fileExtension: String) -> String {
         let trimmed = stem.trimmingCharacters(in: .whitespacesAndNewlines)
-        let suffix = "." + lowerExt
-        if trimmed.lowercased().hasSuffix(suffix), trimmed.count > suffix.count {
+        let lowerExt = fileExtension.lowercased()
+        let suffixes: [String] = (lowerExt == "tiff" || lowerExt == "tif")
+            ? [".tiff", ".tif"]
+            : [".\(lowerExt)"]
+        let lowerTrimmed = trimmed.lowercased()
+        for suffix in suffixes where lowerTrimmed.hasSuffix(suffix) && trimmed.count > suffix.count {
             return String(trimmed.dropLast(suffix.count))
         }
         return trimmed

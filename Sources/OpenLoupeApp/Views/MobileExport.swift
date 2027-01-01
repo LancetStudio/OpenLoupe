@@ -172,10 +172,16 @@ struct MobileExport: View {
                         Text("TIFF").tag(CaptureFileFormat.tiff)
                     }
                     LabeledContent("File Name") {
-                        TextField("File Name", text: $fileNameStem)
-                            .multilineTextAlignment(.trailing)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
+                        HStack(spacing: 2) {
+                            TextField("File Name", text: $fileNameStem)
+                                .multilineTextAlignment(.trailing)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                            Text(verbatim: ".\(options.format.fileExtension)")
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                                .accessibilityHidden(true)
+                        }
                     }
                     if fixedUnit == .microns {
                         Picker("Resolution", selection: $options.micronsResolution) {
@@ -368,7 +374,8 @@ struct MobileExport: View {
                     choosingFolder = true
                 case .share:
                     let ext = format.fileExtension
-                    let stem = SlideCaptureGeometry.sanitizeFilenameStem(fileNameStem, reserving: ".\(ext)")
+                    let strippedStem = SlideCaptureGeometry.stripMatchingExtension(from: fileNameStem, fileExtension: ext)
+                    let stem = SlideCaptureGeometry.sanitizeFilenameStem(strippedStem, reserving: ".\(ext)")
                     let filename = "\(stem).\(ext)"
                     let dir = FileManager.default.temporaryDirectory
                         .appendingPathComponent("OpenLoupeShare-\(UUID().uuidString)", isDirectory: true)

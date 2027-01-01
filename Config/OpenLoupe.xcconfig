@@ -13,7 +13,7 @@ SUPPORTED_PLATFORMS = macosx iphoneos iphonesimulator
 SUPPORTS_MACCATALYST = NO
 SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO
 TARGETED_DEVICE_FAMILY[sdk=iphone*] = 1,2
-EXCLUDED_SOURCE_FILE_NAMES[sdk=iphone*] = OpenLoupeApp.swift ContentView.swift CaptureOverlayView.swift ExportSnapshotSheet.swift
+EXCLUDED_SOURCE_FILE_NAMES[sdk=iphone*] = OpenLoupeApp.swift ContentView.swift CaptureOverlayView.swift
 EXCLUDED_SOURCE_FILE_NAMES[sdk=macosx*] = MobileWorkspace.swift MobileViewer.swift MobileExport.swift
 SWIFT_VERSION = 6.0
 

@@ -19,7 +19,6 @@
 		010101010101010100001016 /* SlideMetalCanvasView.swift */ = {isa = PBXBuildFile; fileRef = 010101010101010100001015 /* SlideMetalCanvasView.swift */; };
 		010101010101010100001018 /* ContentView.swift */ = {isa = PBXBuildFile; fileRef = 010101010101010100001017 /* ContentView.swift */; };
 		01010101010101010000101A /* InspectorSidebarView.swift */ = {isa = PBXBuildFile; fileRef = 010101010101010100001019 /* InspectorSidebarView.swift */; };
-		01010101010101010000101C /* ExportSnapshotSheet.swift */ = {isa = PBXBuildFile; fileRef = 01010101010101010000101B /* ExportSnapshotSheet.swift */; };
 		01010101010101010000101E /* SlideShaders.metal */ = {isa = PBXBuildFile; fileRef = 01010101010101010000101D /* SlideShaders.metal */; };
 		010101010101010100001020 /* Assets.xcassets */ = {isa = PBXBuildFile; fileRef = 01010101010101010000101F /* Assets.xcassets */; };
 		010101010101010100009021 /* OpenLoupe.icon in Resources */ = {isa = PBXBuildFile; fileRef = 010101010101010100009020 /* OpenLoupe.icon */; };
@@ -66,7 +65,6 @@
 		010101010101010100001015 /* SlideMetalCanvasView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SlideMetalCanvasView.swift"; path = "Sources/OpenLoupeApp/Rendering/SlideMetalCanvasView.swift"; sourceTree = SOURCE_ROOT; };
 		010101010101010100001017 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ContentView.swift"; path = "Sources/OpenLoupeApp/Views/ContentView.swift"; sourceTree = SOURCE_ROOT; };
 		010101010101010100001019 /* InspectorSidebarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "InspectorSidebarView.swift"; path = "Sources/OpenLoupeApp/Views/InspectorSidebarView.swift"; sourceTree = SOURCE_ROOT; };
-		01010101010101010000101B /* ExportSnapshotSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ExportSnapshotSheet.swift"; path = "Sources/OpenLoupeApp/Views/ExportSnapshotSheet.swift"; sourceTree = SOURCE_ROOT; };
 		01010101010101010000101D /* SlideShaders.metal */ = {isa = PBXFileReference; lastKnownFileType = text; name = "SlideShaders.metal"; path = "Sources/OpenLoupeApp/Rendering/SlideShaders.metal"; sourceTree = SOURCE_ROOT; };
 		01010101010101010000101F /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; name = "Assets.xcassets"; path = "Sources/OpenLoupeApp/Resources/Assets.xcassets"; sourceTree = SOURCE_ROOT; };
 		010101010101010100009020 /* OpenLoupe.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; name = "OpenLoupe.icon"; path = "Sources/OpenLoupeApp/Resources/OpenLoupe.icon"; sourceTree = SOURCE_ROOT; };
@@ -163,7 +161,6 @@
 				010101010101010100001017 /* ContentView.swift */,
 				010101010101010100009034 /* CaptureOverlayView.swift */,
 				010101010101010100001019 /* InspectorSidebarView.swift */,
-				01010101010101010000101B /* ExportSnapshotSheet.swift */,
 				010101010101010100009044 /* PurchaseOfferView.swift */,
 				01010101010101010000101D /* SlideShaders.metal */,
 				01010101010101010000101F /* Assets.xcassets */,
@@ -312,7 +309,6 @@
 				010101010101010100001018 /* ContentView.swift */,
 				010101010101010100009035 /* CaptureOverlayView.swift */,
 				01010101010101010000101A /* InspectorSidebarView.swift */,
-				01010101010101010000101C /* ExportSnapshotSheet.swift */,
 				010101010101010100009045 /* PurchaseOfferView.swift */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

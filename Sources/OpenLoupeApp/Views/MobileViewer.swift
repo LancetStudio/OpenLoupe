@@ -11,6 +11,7 @@ struct MobileViewer: View {
     @State private var pendingSize: (unit: FixedCaptureUnit, width: Double, height: Double)?
     @State private var showHUDHiddenHint = false
     @State private var hudHintTask: Task<Void, Never>?
+    @State private var topScaleBarHeight: CGFloat = 0
     private var capture: SlideCaptureController { controller.capture }
     private var ready: Bool {
         controller.showHUD && capture.canCaptureCurrentSelection
@@ -68,6 +69,7 @@ struct MobileViewer: View {
         .onChange(of: controller.showHUD) { _, visible in
             hudHintTask?.cancel()
             if !visible {
+                topScaleBarHeight = 0
                 showHUDHiddenHint = true
                 hudHintTask = Task {
                     try? await Task.sleep(for: .seconds(2.5))
@@ -76,6 +78,11 @@ struct MobileViewer: View {
                 }
             } else {
                 showHUDHiddenHint = false
+            }
+        }
+        .onChange(of: capture.isOverlayActive) { _, active in
+            if active {
+                topScaleBarHeight = 0
             }
         }
         .onDisappear { hudHintTask?.cancel() }
@@ -325,45 +332,66 @@ struct MobileViewer: View {
         }
     }
 
-    private var topBannersOverlay: some View {
-        VStack(spacing: 8) {
-            if let decodeErr = controller.tileDecodeError {
-                HStack(spacing: 10) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Slide Decoding Error")
-                            .font(.footnote.weight(.semibold))
-                        Text(decodeErr)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    }
-                    Spacer(minLength: 4)
-                    Button("Retry") {
-                        controller.retryTileDecoding()
-                    }
-                    .prominentCapsuleActionButton(controlSize: .small)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .floatingGlassCard(cornerRadius: 14)
-            }
-            if controller.isGPUViewportBudgetConstrained {
-                Text("Fluorescence viewport exceeds GPU tile memory budget. Zoom in to inspect all tiles at full resolution.")
-                    .font(.caption).padding(10).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
-                    .allowsHitTesting(false)
-            }
-            #if OPENLOUPE_APPSTORE
-            if controller.showAccessEndedBanner {
-                ViewerAccessEndedBanner(windowID: controller.windowID) {
-                    controller.showAccessEndedBanner = false
-                }
-            }
-            #endif
+    private var hasTopBanners: Bool {
+        if controller.tileDecodeError != nil || controller.isGPUViewportBudgetConstrained {
+            return true
         }
-        .padding(8)
+        #if OPENLOUPE_APPSTORE
+        if controller.showAccessEndedBanner { return true }
+        #endif
+        return false
+    }
+
+    private var topBannersTopPadding: CGFloat {
+        if controller.showHUD && !capture.isOverlayActive && topScaleBarHeight > 0 {
+            return 12 + topScaleBarHeight + 8
+        }
+        return 8
+    }
+
+    @ViewBuilder
+    private var topBannersOverlay: some View {
+        if hasTopBanners {
+            VStack(spacing: 8) {
+                if let decodeErr = controller.tileDecodeError {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Slide Decoding Error")
+                                .font(.footnote.weight(.semibold))
+                            Text(decodeErr)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
+                        Spacer(minLength: 4)
+                        Button("Retry") {
+                            controller.retryTileDecoding()
+                        }
+                        .prominentCapsuleActionButton(controlSize: .small)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .floatingGlassCard(cornerRadius: 14)
+                }
+                if controller.isGPUViewportBudgetConstrained {
+                    Text("Fluorescence viewport exceeds GPU tile memory budget. Zoom in to inspect all tiles at full resolution.")
+                        .font(.caption).padding(10).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+                        .allowsHitTesting(false)
+                }
+                #if OPENLOUPE_APPSTORE
+                if controller.showAccessEndedBanner {
+                    ViewerAccessEndedBanner(windowID: controller.windowID) {
+                        controller.showAccessEndedBanner = false
+                    }
+                }
+                #endif
+            }
+            .padding(.top, topBannersTopPadding)
+            .padding([.horizontal, .bottom], 8)
+        }
     }
 
     private var canvas: some View {
@@ -373,7 +401,11 @@ struct MobileViewer: View {
                     if capture.isOverlayActive {
                         MobileFrameOverlay(capture: capture, editingSize: $editingSize)
                     } else {
-                        MobileOverlays(controller: controller, meta: meta)
+                        MobileOverlays(controller: controller, meta: meta) { height in
+                            if abs(topScaleBarHeight - height) > 0.5 {
+                                topScaleBarHeight = height
+                            }
+                        }
                     }
                 }
             }
@@ -390,6 +422,7 @@ struct MobileViewer: View {
 private struct MobileOverlays: View {
     let controller: SlideDocumentController
     let meta: SlideMetadata
+    var onScaleBarHeightChanged: (CGFloat) -> Void = { _ in }
 
     var body: some View {
         GeometryReader { proxy in
@@ -397,6 +430,14 @@ private struct MobileOverlays: View {
             if let bar = controller.currentScaleBar, bar.pixels + 100 < proxy.size.width {
                 TopSlideScaleHUD(scaleBar: bar)
                     .allowsHitTesting(false)
+                    .onGeometryChange(for: CGFloat.self) { geo in
+                        geo.size.height
+                    } action: { newHeight in
+                        onScaleBarHeightChanged(newHeight)
+                    }
+                    .onDisappear {
+                        onScaleBarHeightChanged(0)
+                    }
                     .padding(12)
             }
             if controller.showMinimap, proxy.size.height > 180 {

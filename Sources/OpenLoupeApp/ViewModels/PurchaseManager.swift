@@ -443,6 +443,12 @@ public final class PurchaseManager {
     @ObservationIgnored private var pendingUnlockWindowID: UUID?
     @ObservationIgnored private var visibleOfferWindows = Set<UUID>()
     @ObservationIgnored private var actionsAfterDismissal: [UUID: @MainActor () -> Void] = [:]
+    @ObservationIgnored private let expirationDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
+        return formatter
+    }()
 
     private init() {
         loadCachedAccessSynchronously()
@@ -555,11 +561,11 @@ public final class PurchaseManager {
     }
 
     public func formattedExpirationDate(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = AppLanguageStore.shared.effectiveLocale
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .short
-        return formatter.string(from: date)
+        let locale = AppLanguageStore.shared.effectiveLocale
+        if expirationDateFormatter.locale != locale {
+            expirationDateFormatter.locale = locale
+        }
+        return expirationDateFormatter.string(from: date)
     }
 
     // MARK: - Multi-Window Offer Presentation

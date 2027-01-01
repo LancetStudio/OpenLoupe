@@ -144,7 +144,7 @@ private struct MobileWorkspace: View {
         .onOpenURL { url in
             guard url.isFileURL, !controller.isExportCommitting else { return }
             controller.showExportSheet = false
-            controller.openSlide(at: url)
+            controller.openSlide(at: url, acquiredToken: SecurityScopedToken(url: url))
         }
         #if OPENLOUPE_APPSTORE
         .onChange(of: purchase.accessRevocationTick) { controller.handleAccessRevoked() }

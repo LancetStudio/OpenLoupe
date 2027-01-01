@@ -2024,55 +2024,93 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
         applyICC: Bool,
         blockOriginAndInterval jobs: [(bx: Int, by: Int, bw: Int, bh: Int, idx: Int)]
     ) throws -> DecodedTile {
+        func readRestartSlice(for jobIdx: Int) throws -> Data {
+            guard jobIdx >= 0, jobIdx + 1 < index.intervalStarts.count else {
+                throw SlideError.decodingFailure(OpenLoupeLocalization.string("Corrupt JPEG restart marker index."))
+            }
+            let s0 = index.intervalStarts[jobIdx]
+            let s1 = index.intervalStarts[jobIdx + 1]
+            guard s1 > s0 else {
+                throw SlideError.decodingFailure(OpenLoupeLocalization.string("Corrupt JPEG restart marker index."))
+            }
+            let (readOffset, offOverflow) = index.stripOffset.addingReportingOverflow(s0)
+            guard !offOverflow else {
+                throw SlideError.decodingFailure(OpenLoupeLocalization.string("Corrupt JPEG restart marker index."))
+            }
+            let sliceLength = try Self.checkedByteCount(s1 - s0)
+            return try file.read(offset: readOffset, length: sliceLength)
+        }
+
         let spp = max(1, ifd.samplesPerPixel)
         if spp == 1 {
-            var out = Data(count: regionW * regionH)
+            var expectedBitDepth: Int? = nil
+            var out = Data()
             for job in jobs {
-                guard job.idx >= 0, job.idx + 1 < index.intervalStarts.count else {
-                    throw SlideError.decodingFailure(OpenLoupeLocalization.string("Corrupt JPEG restart marker index."))
-                }
-                let s0 = index.intervalStarts[job.idx]
-                let s1 = index.intervalStarts[job.idx + 1]
-                guard s1 > s0 else {
-                    throw SlideError.decodingFailure(OpenLoupeLocalization.string("Corrupt JPEG restart marker index."))
-                }
-                let slice = try file.read(offset: index.stripOffset + s0, length: Int(s1 - s0))
+                let slice = try readRestartSlice(for: job.idx)
                 let mini = index.synthesizeMiniJPEG(width: job.bw, height: job.bh, entropySlice: slice)
                 let decoded = try decodeGrayImage(mini, ifd: ifd)
                 guard let plane = decoded.channelPlane(componentIndex: 0) else { continue }
+                let blockBitDepth = plane.bitDepth > 8 ? 16 : 8
+                let bytesPerSample = blockBitDepth == 16 ? 2 : 1
+                if let expected = expectedBitDepth {
+                    guard expected == blockBitDepth else {
+                        throw SlideError.decodingFailure(
+                            OpenLoupeLocalization.string("TIFF strip pixel format or bit depth mismatch.")
+                        )
+                    }
+                } else {
+                    expectedBitDepth = blockBitDepth
+                    let outBytes = try Self.checkedProduct([regionW, regionH, bytesPerSample], maxValue: Self.maxDecodedBlockBytes)
+                    out = Data(count: outBytes)
+                }
+
+                let requiredSrcBytes = try Self.checkedProduct([decoded.width, decoded.height, bytesPerSample], maxValue: Self.maxDecodedBlockBytes)
+                guard plane.data.count >= requiredSrcBytes else {
+                    throw SlideError.decodingFailure(OpenLoupeLocalization.string("TIFF strip buffer is truncated."))
+                }
+
                 let xStart = max(regionX, job.bx)
                 let xEnd = min(regionX + regionW, job.bx + min(job.bw, decoded.width))
                 let yStart = max(regionY, job.by)
                 let yEnd = min(regionY + regionH, job.by + min(job.bh, decoded.height))
                 guard xStart < xEnd, yStart < yEnd else { continue }
                 let cw = xEnd - xStart
+                let dstRowBytes = regionW * bytesPerSample
+                let srcRowBytes = decoded.width * bytesPerSample
+                let copyBytes = cw * bytesPerSample
                 plane.data.withUnsafeBytes { sRaw in
                     out.withUnsafeMutableBytes { dRaw in
                         guard let s = sRaw.baseAddress?.assumingMemoryBound(to: UInt8.self),
                               let d = dRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
                         for y in yStart..<yEnd {
                             memcpy(
-                                d.advanced(by: (y - regionY) * regionW + (xStart - regionX)),
-                                s.advanced(by: (y - job.by) * decoded.width + (xStart - job.bx)),
-                                cw
+                                d.advanced(by: (y - regionY) * dstRowBytes + (xStart - regionX) * bytesPerSample),
+                                s.advanced(by: (y - job.by) * srcRowBytes + (xStart - job.bx) * bytesPerSample),
+                                copyBytes
                             )
                         }
                     }
                 }
             }
-            return .gray8(width: regionW, height: regionH, data: out)
+            let finalBitDepth = expectedBitDepth ?? (ifd.bitsPerSample > 8 ? 16 : 8)
+            if expectedBitDepth == nil {
+                let bytesPerSample = finalBitDepth == 16 ? 2 : 1
+                let outBytes = try Self.checkedProduct([regionW, regionH, bytesPerSample], maxValue: Self.maxDecodedBlockBytes)
+                out = Data(count: outBytes)
+            }
+            return finalBitDepth == 16
+                ? .gray16(width: regionW, height: regionH, data: out)
+                : .gray8(width: regionW, height: regionH, data: out)
         } else if isFluorescence {
-            var planes = (0..<3).map { _ in Data(count: regionW * regionH) }
+            let (planeBytes, _) = try Self.checkedAggregatePlanarBytes(
+                planeCount: 3,
+                blockWidth: regionW,
+                blockHeight: regionH,
+                bytesPerSample: 1
+            )
+            var planes = (0..<3).map { _ in Data(count: planeBytes) }
             for job in jobs {
-                guard job.idx >= 0, job.idx + 1 < index.intervalStarts.count else {
-                    throw SlideError.decodingFailure(OpenLoupeLocalization.string("Corrupt JPEG restart marker index."))
-                }
-                let s0 = index.intervalStarts[job.idx]
-                let s1 = index.intervalStarts[job.idx + 1]
-                guard s1 > s0 else {
-                    throw SlideError.decodingFailure(OpenLoupeLocalization.string("Corrupt JPEG restart marker index."))
-                }
-                let slice = try file.read(offset: index.stripOffset + s0, length: Int(s1 - s0))
+                let slice = try readRestartSlice(for: job.idx)
                 let mini = index.synthesizeMiniJPEG(width: job.bw, height: job.bh, entropySlice: slice)
                 let (dw, dh, srcPlanes) = try ImageCodec.decodeToPlanarRGB8(mini)
                 let xStart = max(regionX, job.bx)
@@ -2100,7 +2138,8 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             return .planar8(width: regionW, height: regionH, planes: planes)
         } else {
             let bg = metadata.backgroundColor
-            var outRGBA = Data(count: regionW * regionH * 4)
+            let rgbaBytes = try Self.checkedProduct([regionW, regionH, 4], maxValue: Self.maxDecodedBlockBytes)
+            var outRGBA = Data(count: rgbaBytes)
             let bgR = UInt8(clamping: Int((bg.x * 255).rounded()))
             let bgG = UInt8(clamping: Int((bg.y * 255).rounded()))
             let bgB = UInt8(clamping: Int((bg.z * 255).rounded()))
@@ -2112,15 +2151,7 @@ public final class TIFFPyramidReader: SlideReader, @unchecked Sendable {
             }
             let hasContainerICC = ImageCodec.hasEmbeddedICCProfile(index.mergedHeaderBytes)
             for job in jobs {
-                guard job.idx >= 0, job.idx + 1 < index.intervalStarts.count else {
-                    throw SlideError.decodingFailure(OpenLoupeLocalization.string("Corrupt JPEG restart marker index."))
-                }
-                let s0 = index.intervalStarts[job.idx]
-                let s1 = index.intervalStarts[job.idx + 1]
-                guard s1 > s0 else {
-                    throw SlideError.decodingFailure(OpenLoupeLocalization.string("Corrupt JPEG restart marker index."))
-                }
-                let slice = try file.read(offset: index.stripOffset + s0, length: Int(s1 - s0))
+                let slice = try readRestartSlice(for: job.idx)
                 let mini = index.synthesizeMiniJPEG(width: job.bw, height: job.bh, entropySlice: slice)
                 let (dw, dh, rgba) = try ImageCodec.decodeToRGBA8(
                     mini,

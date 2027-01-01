@@ -22,6 +22,9 @@ Config/LocalSigning.xcconfig
 *.mobileprovision
 *.provisionprofile
 
+# Marketing & promotional assets
+Marketing/
+
 # Test slide fixtures (never commit large or private slides)
 TestSlides/
 *.mrxs

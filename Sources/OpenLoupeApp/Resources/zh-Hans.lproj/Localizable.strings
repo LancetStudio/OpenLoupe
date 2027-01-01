@@ -549,3 +549,4 @@
 "TIFF strip channel count mismatch." = "TIFF 条带的通道数量不匹配。";
 "TIFF strip pixel format or bit depth mismatch." = "TIFF 条带的像素格式或位深不匹配。";
 "Multi-plane TIFF block exceeds memory limit." = "多平面 TIFF 图像块超出内存上限。";
+"Decoded image dimensions exceed memory budget." = "解码后的图像尺寸超出内存预算上限。";

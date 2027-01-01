@@ -1821,6 +1821,12 @@ public final class SlideCaptureController {
                 )
                 return
             }
+            #if OPENLOUPE_APPSTORE
+            guard PurchaseManager.shared.checkAccessNow() else {
+                PurchaseManager.shared.presentOffer(in: .mainWindowOwner(doc.windowID))
+                return
+            }
+            #endif
 
             self.activeCaptureRequestID &+= 1
             let requestID = self.activeCaptureRequestID

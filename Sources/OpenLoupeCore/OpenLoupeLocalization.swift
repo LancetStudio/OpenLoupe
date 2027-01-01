@@ -31,6 +31,7 @@ public enum OpenLoupeLocalization {
         let lock = NSLock()
         var loaded = false
         var language: AppLanguage = .system
+        var bundleCache: [String: Bundle] = [:]
     }
 
     private static let state = State()
@@ -136,18 +137,37 @@ public enum OpenLoupeLocalization {
         systemLanguages: [String]? = nil
     ) -> Bundle {
         let lproj = resolvedLocalization(in: baseBundle, for: language, systemLanguages: systemLanguages)
+        let cacheKey = "\(baseBundle.bundlePath)\0\(lproj)"
+        state.lock.lock()
+        if let cached = state.bundleCache[cacheKey] {
+            state.lock.unlock()
+            return cached
+        }
+        state.lock.unlock()
+
+        let resolved: Bundle
         if let path = baseBundle.path(forResource: lproj, ofType: "lproj"),
            let lprojBundle = Bundle(path: path) {
-            return lprojBundle
+            resolved = lprojBundle
+        } else {
+            // Fallback when `resolvedLocalization` carries a region/script variant (e.g. `zh-Hans-CN` -> `zh-Hans`)
+            let fallbackPrefix = lproj.split(separator: "-").prefix(2).joined(separator: "-")
+            if !fallbackPrefix.isEmpty,
+               let path = baseBundle.path(forResource: fallbackPrefix, ofType: "lproj"),
+               let lprojBundle = Bundle(path: path) {
+                resolved = lprojBundle
+            } else {
+                resolved = baseBundle
+            }
         }
-        // Fallback when `resolvedLocalization` carries a region/script variant (e.g. `zh-Hans-CN` -> `zh-Hans`)
-        let fallbackPrefix = lproj.split(separator: "-").prefix(2).joined(separator: "-")
-        if !fallbackPrefix.isEmpty,
-           let path = baseBundle.path(forResource: fallbackPrefix, ofType: "lproj"),
-           let lprojBundle = Bundle(path: path) {
-            return lprojBundle
+
+        state.lock.lock()
+        if state.bundleCache.count >= 64 {
+            state.bundleCache.removeAll(keepingCapacity: true)
         }
-        return baseBundle
+        state.bundleCache[cacheKey] = resolved
+        state.lock.unlock()
+        return resolved
     }
 
     public static func string(

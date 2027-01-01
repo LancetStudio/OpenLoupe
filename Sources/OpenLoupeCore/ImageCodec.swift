@@ -94,6 +94,62 @@ public enum ImageCodec {
         return out
     }
 
+    public static let maxDecodedImagePixels = 64 * 1024 * 1024
+    public static let maxDecodedImageBytes = 256 * 1024 * 1024
+
+    /// Validates decoded image dimensions and required byte count against memory budgets
+    /// using overflow-safe arithmetic before allocating any pixel buffers or drawing into a `CGContext`.
+    @discardableResult
+    private static func checkedDecodedPixelCount(
+        width: Int,
+        height: Int,
+        bytesPerPixel: Int
+    ) throws -> Int {
+        guard width > 0, height > 0, bytesPerPixel > 0 else {
+            throw SlideError.decodingFailure(OpenLoupeLocalization.string("Decoded image tile is empty."))
+        }
+        let (pixels, pxOverflow) = width.multipliedReportingOverflow(by: height)
+        guard !pxOverflow, pixels > 0, pixels <= maxDecodedImagePixels else {
+            throw SlideError.decodingFailure(OpenLoupeLocalization.string("Decoded image dimensions exceed memory budget."))
+        }
+        let (bytes, byteOverflow) = pixels.multipliedReportingOverflow(by: bytesPerPixel)
+        guard !byteOverflow, bytes <= maxDecodedImageBytes else {
+            throw SlideError.decodingFailure(OpenLoupeLocalization.string("Decoded image dimensions exceed memory budget."))
+        }
+        return pixels
+    }
+
+    private static func createValidatedCGImage(
+        _ data: Data,
+        bytesPerPixel8Bit: Int,
+        bytesPerPixel16Bit: Int,
+        failureMessage: @autoclosure () -> String
+    ) throws -> CGImage {
+        guard !data.isEmpty else {
+            throw SlideError.decodingFailure(failureMessage())
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceShouldAllowFloat: false
+        ]
+        guard let source = CGImageSourceCreateWithData(data as CFData, options as CFDictionary) else {
+            throw SlideError.decodingFailure(failureMessage())
+        }
+        if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
+           let w = (props[kCGImagePropertyPixelWidth as String] as? NSNumber)?.intValue,
+           let h = (props[kCGImagePropertyPixelHeight as String] as? NSNumber)?.intValue {
+            let depth = (props[kCGImagePropertyDepth as String] as? NSNumber)?.intValue ?? 8
+            let bpp = depth > 8 ? bytesPerPixel16Bit : bytesPerPixel8Bit
+            _ = try checkedDecodedPixelCount(width: w, height: h, bytesPerPixel: bpp)
+        }
+        guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, options as CFDictionary) else {
+            throw SlideError.decodingFailure(failureMessage())
+        }
+        let decodedBPP = cgImage.bitsPerComponent > 8 ? bytesPerPixel16Bit : bytesPerPixel8Bit
+        _ = try checkedDecodedPixelCount(width: cgImage.width, height: cgImage.height, bytesPerPixel: decodedBPP)
+        return cgImage
+    }
+
     /// Decodes a JPEG, PNG, BMP, or JPEG 2000 tile blob into raw RGBA8 bytes.
     /// Defaults to `DeviceRGB` (no ColorSync cross-channel bleed); brightfield callers with
     /// embedded ICC profiles may supply `targetColorSpace` (e.g. sRGB) for single-pass conversion.
@@ -106,11 +162,12 @@ public enum ImageCodec {
         let decodeInput = (data.count >= 4 && data[data.startIndex] == 0xFF && data[data.startIndex + 1] == 0x4F)
             ? wrapRawJ2KInJP2(data, isYCbCr: convertRawJ2KYCbCr)
             : data
-        guard let cgImage = decodeCGImage(decodeInput) else {
-            throw SlideError.decodingFailure(
-                OpenLoupeLocalization.format("Unable to decode compressed tile (%lld bytes).", Int64(data.count))
-            )
-        }
+        let cgImage = try createValidatedCGImage(
+            decodeInput,
+            bytesPerPixel8Bit: 4,
+            bytesPerPixel16Bit: 4,
+            failureMessage: OpenLoupeLocalization.format("Unable to decode compressed tile (%lld bytes).", Int64(data.count))
+        )
         return try extractRGBA8(
             from: cgImage,
             targetColorSpace: targetColorSpace,
@@ -228,7 +285,8 @@ public enum ImageCodec {
         from sourceColorSpace: CGColorSpace,
         to destinationColorSpace: CGColorSpace
     ) -> Data {
-        guard width > 0, height > 0, rgba.count >= width * height * 4 else { return rgba }
+        guard let pixelCount = try? checkedDecodedPixelCount(width: width, height: height, bytesPerPixel: 4),
+              rgba.count >= pixelCount * 4 else { return rgba }
         let bitmapInfo = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.noneSkipLast.rawValue)
         guard let provider = CGDataProvider(data: rgba as CFData),
               let srcImage = CGImage(
@@ -246,7 +304,7 @@ public enum ImageCodec {
               ) else {
             return rgba
         }
-        var converted = Data(count: width * height * 4)
+        var converted = Data(count: pixelCount * 4)
         let ok = converted.withUnsafeMutableBytes { ptr -> Bool in
             guard let base = ptr.baseAddress else { return false }
             guard let ctx = CGContext(
@@ -315,19 +373,17 @@ public enum ImageCodec {
         let decodeInput = (normalized.count >= 4 && normalized[normalized.startIndex] == 0xFF && normalized[normalized.startIndex + 1] == 0x4F)
             ? wrapRawJ2KInJP2(normalized, isYCbCr: false)
             : normalized
-        guard let cgImage = decodeCGImage(decodeInput) else {
-            throw SlideError.decodingFailure(
-                OpenLoupeLocalization.format("Unable to decode fluorescence tile (%lld bytes).", Int64(data.count))
-            )
-        }
+        let cgImage = try createValidatedCGImage(
+            decodeInput,
+            bytesPerPixel8Bit: 4,
+            bytesPerPixel16Bit: 8,
+            failureMessage: OpenLoupeLocalization.format("Unable to decode fluorescence tile (%lld bytes).", Int64(data.count))
+        )
 
         let w = cgImage.width
         let h = cgImage.height
-        guard w > 0, h > 0 else {
-            throw SlideError.decodingFailure(OpenLoupeLocalization.string("Decoded image tile is empty."))
-        }
-
         let bpc = cgImage.bitsPerComponent
+        let count = try checkedDecodedPixelCount(width: w, height: h, bytesPerPixel: bpc > 8 ? 8 : 4)
         let bpp = cgImage.bitsPerPixel
         let componentsPerPixel = bpc > 0 ? (bpp / bpc) : 0
         let hasFourthChannel = componentsPerPixel == 4 &&
@@ -345,9 +401,11 @@ public enum ImageCodec {
             let bpr = cgImage.bytesPerRow
             let bytesPerComponent = bpc / 8
             let pixelBytes = 4 * bytesPerComponent
-            let minNeeded = (h - 1) * bpr + w * pixelBytes
-            if bpr >= w * pixelBytes, CFDataGetLength(providerData) >= minNeeded, let base = CFDataGetBytePtr(providerData) {
-                let count = w * h
+            let (rowSpan, rowOverflow) = (h - 1).multipliedReportingOverflow(by: bpr)
+            let (lastRowBytes, lastRowOverflow) = w.multipliedReportingOverflow(by: pixelBytes)
+            let (minNeeded, minNeededOverflow) = rowSpan.addingReportingOverflow(lastRowBytes)
+            if !rowOverflow, !lastRowOverflow, !minNeededOverflow,
+               bpr >= lastRowBytes, CFDataGetLength(providerData) >= minNeeded, let base = CFDataGetBytePtr(providerData) {
                 let isFirstAlpha = cgImage.alphaInfo == .first || cgImage.alphaInfo == .premultipliedFirst
                 if bpc == 16 {
                     let isBigEndian = cgImage.bitmapInfo.contains(.byteOrder16Big)
@@ -422,7 +480,7 @@ public enum ImageCodec {
 
         if cgImage.bitsPerComponent > 8 {
             let colorSpace = CGColorSpaceCreateDeviceRGB()
-            var rgba16 = Data(count: w * h * 8)
+            var rgba16 = Data(count: count * 8)
             let ok = rgba16.withUnsafeMutableBytes { ptr -> Bool in
                 guard let base = ptr.baseAddress else { return false }
                 let bitmapInfo = CGBitmapInfo.byteOrder16Little.rawValue | CGImageAlphaInfo.noneSkipLast.rawValue
@@ -443,7 +501,6 @@ public enum ImageCodec {
                 throw SlideError.decodingFailure(OpenLoupeLocalization.string("Unable to decode 16-bit fluorescence channel data."))
             }
 
-            let count = w * h
             var rPlane = Data(count: count * 2)
             var gPlane = Data(count: count * 2)
             var bPlane = Data(count: count * 2)
@@ -469,10 +526,10 @@ public enum ImageCodec {
         }
 
         let (ew, eh, rgba) = try extractRGBA8(from: cgImage)
-        let count = ew * eh
-        var rPlane = Data(count: count)
-        var gPlane = Data(count: count)
-        var bPlane = Data(count: count)
+        let extractedCount = ew * eh
+        var rPlane = Data(count: extractedCount)
+        var gPlane = Data(count: extractedCount)
+        var bPlane = Data(count: extractedCount)
         rgba.withUnsafeBytes { src in
             rPlane.withUnsafeMutableBytes { rDst in
                 gPlane.withUnsafeMutableBytes { gDst in
@@ -481,7 +538,7 @@ public enum ImageCodec {
                               let r = rDst.baseAddress?.assumingMemoryBound(to: UInt8.self),
                               let g = gDst.baseAddress?.assumingMemoryBound(to: UInt8.self),
                               let b = bDst.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                        for i in 0..<count {
+                        for i in 0..<extractedCount {
                             let idx = i * 4
                             r[i] = s[idx]
                             g[i] = s[idx + 1]
@@ -578,18 +635,20 @@ public enum ImageCodec {
 
     /// Decodes a compressed grayscale (or single-channel) image into 8-bit or 16-bit intensity bytes.
     public static func decodeToGrayscale(_ data: Data) throws -> DecodedTile {
-        guard let cgImage = decodeCGImage(data) else {
-            throw SlideError.decodingFailure(
-                OpenLoupeLocalization.format("Unable to decode grayscale tile (%lld bytes).", Int64(data.count))
-            )
-        }
+        let cgImage = try createValidatedCGImage(
+            data,
+            bytesPerPixel8Bit: 1,
+            bytesPerPixel16Bit: 2,
+            failureMessage: OpenLoupeLocalization.format("Unable to decode grayscale tile (%lld bytes).", Int64(data.count))
+        )
         let w = cgImage.width
         let h = cgImage.height
         let bpc = cgImage.bitsPerComponent
+        let pixelCount = try checkedDecodedPixelCount(width: w, height: h, bytesPerPixel: bpc > 8 ? 2 : 1)
         let graySpace = CGColorSpaceCreateDeviceGray()
 
         if bpc > 8 {
-            var out = Data(count: w * h * 2)
+            var out = Data(count: pixelCount * 2)
             let ok = out.withUnsafeMutableBytes { ptr -> Bool in
                 guard let base = ptr.baseAddress else { return false }
                 let bitmapInfo = CGBitmapInfo.byteOrder16Little.rawValue | CGImageAlphaInfo.none.rawValue
@@ -611,7 +670,7 @@ public enum ImageCodec {
             }
             return .gray16(width: w, height: h, data: out)
         } else {
-            var out = Data(count: w * h)
+            var out = Data(count: pixelCount)
             let ok = out.withUnsafeMutableBytes { ptr -> Bool in
                 guard let base = ptr.baseAddress else { return false }
                 let bitmapInfo = CGImageAlphaInfo.none.rawValue
@@ -636,15 +695,12 @@ public enum ImageCodec {
     }
 
     public static func decodeCGImage(_ data: Data) -> CGImage? {
-        guard !data.isEmpty else { return nil }
-        let options: [CFString: Any] = [
-            kCGImageSourceShouldCache: false,
-            kCGImageSourceShouldAllowFloat: false
-        ]
-        guard let source = CGImageSourceCreateWithData(data as CFData, options as CFDictionary) else {
-            return nil
-        }
-        return CGImageSourceCreateImageAtIndex(source, 0, options as CFDictionary)
+        try? createValidatedCGImage(
+            data,
+            bytesPerPixel8Bit: 1,
+            bytesPerPixel16Bit: 2,
+            failureMessage: ""
+        )
     }
 
     public static func extractRGBA8(
@@ -654,9 +710,7 @@ public enum ImageCodec {
     ) throws -> (width: Int, height: Int, rgba: Data) {
         let w = cgImage.width
         let h = cgImage.height
-        guard w > 0, h > 0 else {
-            throw SlideError.decodingFailure(OpenLoupeLocalization.string("Decoded image tile is empty."))
-        }
+        let count = try checkedDecodedPixelCount(width: w, height: h, bytesPerPixel: 4)
         let deviceRGB = CGColorSpaceCreateDeviceRGB()
         let drawImage: CGImage
         let colorSpace: CGColorSpace
@@ -669,7 +723,7 @@ public enum ImageCodec {
             drawImage = cgImage
             colorSpace = targetColorSpace ?? deviceRGB
         }
-        var rgba = Data(count: w * h * 4)
+        var rgba = Data(count: count * 4)
         let ok = rgba.withUnsafeMutableBytes { ptr -> Bool in
             guard let base = ptr.baseAddress else { return false }
             let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.noneSkipLast.rawValue
@@ -692,7 +746,6 @@ public enum ImageCodec {
         // Set alpha channel to 255 explicitly since noneSkipLast leaves alpha undefined.
         rgba.withUnsafeMutableBytes { ptr in
             guard let p = ptr.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            let count = w * h
             for i in 0..<count {
                 p[i * 4 + 3] = 255
             }

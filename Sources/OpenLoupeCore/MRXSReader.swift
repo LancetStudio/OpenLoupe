@@ -172,6 +172,9 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                     OpenLoupeLocalization.format("Invalid MRXS data file index (%lld).", Int64(fileNumber))
                 )
             }
+            guard length >= 0, length <= MRXSReader.maxDecodedTileBytes else {
+                throw SlideError.decodingFailure(OpenLoupeLocalization.string("MRXS tile dimensions exceed memory budget."))
+            }
 
             let raf: RandomAccessFile
             lock.lock()
@@ -573,20 +576,18 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             var camCols = floorCamCols
             var camRows = floorCamRows
 
-            if let posRec = parsedIndex.positionRecord {
-                if let decodedPos = Self.loadCameraPositions(
-                    record: posRec,
-                    dataFilePool: self.dataFilePool,
-                    floorCount: floorCamCols * floorCamRows,
-                    ceilCount: ceilCamCols * ceilCamRows,
-                    baseStep: baseStep
-                ) {
-                    cameraPositions = decodedPos
-                    // The last camera row may be partial even when every column is complete.
-                    if decodedPos.count == ceilCamCols * ceilCamRows {
-                        camCols = ceilCamCols
-                        camRows = ceilCamRows
-                    }
+            if let decodedPos = try Self.loadCameraPositions(
+                record: parsedIndex.positionRecord,
+                dataFilePool: self.dataFilePool,
+                floorCount: floorCamCols * floorCamRows,
+                ceilCount: ceilCamCols * ceilCamRows,
+                baseStep: baseStep
+            ) {
+                cameraPositions = decodedPos
+                // The last camera row may be partial even when every column is complete.
+                if decodedPos.count == ceilCamCols * ceilCamRows {
+                    camCols = ceilCamCols
+                    camRows = ceilCamRows
                 }
             }
 
@@ -614,9 +615,38 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                 return cameraPositions.indices.contains(index) ? cameraPositions[index] : nil
             }
             let hasExplicitFlags = cameraPositions.isEmpty || cameraPositions.contains { $0.flag != 0 }
-            let l0PositionsPerImage = max(1, baseStep / div)
-            let subSpan0W = Int64(baseZoom.tileWidth * min(baseStep, div))
-            let subSpan0H = Int64(baseZoom.tileHeight * min(baseStep, div))
+            func isValidCamera(_ cam: CameraPosition, xp: Int, yp: Int) -> Bool {
+                if hasExplicitFlags {
+                    return cam.flag != 0
+                } else if cam.pos0X == 0 && cam.pos0Y == 0 && (xp != 0 || yp != 0) {
+                    return false
+                }
+                return true
+            }
+
+            // Build active camera seed sets: prefer Level 0 across all groups when present; when Level 0
+            // is completely empty, derive active cameras from each group's finest non-empty zoom level so
+            // stitched L1+ tiles still populate `stitchedBuckets` and render cleanly.
+            var seedLevels: [(levelIndex: Int, indices: Set<Int>)] = []
+            if !allL0Indices.isEmpty {
+                seedLevels.append((levelIndex: 0, indices: allL0Indices))
+            } else {
+                var byLevel: [Int: Set<Int>] = [:]
+                for g in 0..<groupCount {
+                    for lvl in 1..<ini.zoomLevels.count {
+                        if let map = parsedIndex.tileMaps[TileGroupLevelKey(planeGroup: g, level: lvl)],
+                           !map.isEmpty {
+                            byLevel[lvl, default: []].formUnion(map.keys)
+                            break
+                        }
+                    }
+                }
+                for lvl in byLevel.keys.sorted() {
+                    if let indices = byLevel[lvl], !indices.isEmpty {
+                        seedLevels.append((levelIndex: lvl, indices: indices))
+                    }
+                }
+            }
 
             var activeCameras = Set<Int>()
             var minOrigin0X = Int64.max
@@ -624,34 +654,44 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             var maxExtent0X = Int64.min
             var maxExtent0Y = Int64.min
 
-            for imageIdx in allL0Indices.sorted() {
-                let ix = imageIdx % ini.tileCountX
-                let iy = imageIdx / ini.tileCountX
-                for yi in 0..<l0PositionsPerImage {
-                    let yy = iy + yi * div
-                    guard yy < ini.tileCountY else { break }
-                    let yp = yy / div
-                    guard yp >= 0, yp < camRows else { continue }
-                    for xi in 0..<l0PositionsPerImage {
-                        let xx = ix + xi * div
-                        guard xx < ini.tileCountX else { break }
-                        let xp = xx / div
-                        guard xp >= 0, xp < camCols else { continue }
-                        let cp = yp * camCols + xp
-                        guard let cam = position(x: xp, y: yp) else { continue }
-                        if hasExplicitFlags {
-                            guard cam.flag != 0 else { continue }
-                        } else if cam.pos0X == 0 && cam.pos0Y == 0 && (xp != 0 || yp != 0) {
-                            continue
-                        }
+            for (seedLevelIdx, seedIndices) in seedLevels {
+                let seedZoom = ini.zoomLevels[seedLevelIdx]
+                let seedConcat = max(1, steps[seedLevelIdx])
+                let seedPositionsPerImage = max(1, seedConcat / div)
+                let seedSubSpan0W: Int64
+                let seedSubSpan0H: Int64
+                if seedLevelIdx == 0 {
+                    seedSubSpan0W = Int64(baseZoom.tileWidth * min(baseStep, div))
+                    seedSubSpan0H = Int64(baseZoom.tileHeight * min(baseStep, div))
+                } else {
+                    seedSubSpan0W = max(Int64(1), Int64((Double(seedZoom.tileWidth) / Double(seedPositionsPerImage) * Double(seedConcat)).rounded()))
+                    seedSubSpan0H = max(Int64(1), Int64((Double(seedZoom.tileHeight) / Double(seedPositionsPerImage) * Double(seedConcat)).rounded()))
+                }
 
-                        activeCameras.insert(cp)
-                        let p0X = cam.pos0X + Int64(baseZoom.tileWidth) * Int64(xx - xp * div)
-                        let p0Y = cam.pos0Y + Int64(baseZoom.tileHeight) * Int64(yy - yp * div)
-                        minOrigin0X = min(minOrigin0X, p0X)
-                        minOrigin0Y = min(minOrigin0Y, p0Y)
-                        maxExtent0X = max(maxExtent0X, p0X + subSpan0W)
-                        maxExtent0Y = max(maxExtent0Y, p0Y + subSpan0H)
+                for imageIdx in seedIndices.sorted() {
+                    let ix = imageIdx % ini.tileCountX
+                    let iy = imageIdx / ini.tileCountX
+                    for yi in 0..<seedPositionsPerImage {
+                        let yy = iy + yi * div
+                        guard yy < ini.tileCountY else { break }
+                        let yp = yy / div
+                        guard yp >= 0, yp < camRows else { continue }
+                        for xi in 0..<seedPositionsPerImage {
+                            let xx = ix + xi * div
+                            guard xx < ini.tileCountX else { break }
+                            let xp = xx / div
+                            guard xp >= 0, xp < camCols else { continue }
+                            let cp = yp * camCols + xp
+                            guard let cam = position(x: xp, y: yp), isValidCamera(cam, xp: xp, yp: yp) else { continue }
+
+                            activeCameras.insert(cp)
+                            let p0X = cam.pos0X + Int64(baseZoom.tileWidth) * Int64(xx - xp * div)
+                            let p0Y = cam.pos0Y + Int64(baseZoom.tileHeight) * Int64(yy - yp * div)
+                            minOrigin0X = min(minOrigin0X, p0X)
+                            minOrigin0Y = min(minOrigin0Y, p0Y)
+                            maxExtent0X = max(maxExtent0X, p0X + seedSubSpan0W)
+                            maxExtent0Y = max(maxExtent0Y, p0Y + seedSubSpan0H)
+                        }
                     }
                 }
             }
@@ -730,7 +770,9 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                                 let xp = xx / div
                                 guard xp >= 0, xp < camCols else { continue }
                                 let cp = yp * camCols + xp
-                                guard activeCameras.contains(cp), let cam = position(x: xp, y: yp) else { continue }
+                                guard activeCameras.contains(cp),
+                                      let cam = position(x: xp, y: yp),
+                                      isValidCamera(cam, xp: xp, yp: yp) else { continue }
                                 let pos0X = cam.pos0X + Int64(baseZoom.tileWidth) * Int64(xx - xp * div)
                                 let pos0Y = cam.pos0Y + Int64(baseZoom.tileHeight) * Int64(yy - yp * div)
                                 let dstX = Double(pos0X - origin0X) / Double(concat)
@@ -854,6 +896,9 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         guard record.fileNumber >= 0, record.fileNumber < dataFilePool.count, record.size > 0 else {
             return nil
         }
+        guard record.size <= Self.maxDecodedTileBytes else {
+            throw SlideError.decodingFailure(OpenLoupeLocalization.string("MRXS tile dimensions exceed memory budget."))
+        }
 
         let rawPayload = try dataFilePool.read(fileNumber: record.fileNumber, offset: record.offset, length: record.size)
         let targetW = ini.zoomLevels[level].tileWidth
@@ -964,6 +1009,9 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             let rKey = RawRecordKey(fileNumber: r.fileNumber, offset: r.offset, size: r.size)
             if decodedByRecord[rKey] != nil { continue }
             guard r.fileNumber >= 0, r.fileNumber < pool.count, r.size > 0 else { continue }
+            guard r.size <= Self.maxDecodedTileBytes else {
+                throw SlideError.decodingFailure(OpenLoupeLocalization.string("MRXS tile dimensions exceed memory budget."))
+            }
             let tile = try await cache.decodeOnce(key: rKey) {
                 let rawPayload = try pool.read(fileNumber: r.fileNumber, offset: r.offset, length: r.size)
                 let decoded: DecodedTile
@@ -1113,6 +1161,9 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
               record.fileNumber >= 0, record.fileNumber < dataFilePool.count,
               record.size > 0 else {
             return nil
+        }
+        guard record.size <= Self.maxDecodedTileBytes else {
+            throw SlideError.decodingFailure(OpenLoupeLocalization.string("MRXS tile dimensions exceed memory budget."))
         }
         let payload = try dataFilePool.read(fileNumber: record.fileNumber, offset: record.offset, length: record.size)
         return ImageCodec.decodeCGImage(payload)
@@ -1515,6 +1566,11 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                     let tileSize = Int(try slice.readUInt32(at: cursor + 8))
                     let fileno = Int(try slice.readInt32(at: cursor + 12))
                     if imageIdx >= 0 && tileSize > 0 && fileno >= 0 && fileno < ini.dataFileNames.count {
+                        guard tileSize <= Self.maxDecodedTileBytes else {
+                            throw SlideError.corruptIndex(
+                                OpenLoupeLocalization.string("MRXS tile dimensions exceed memory budget.")
+                            )
+                        }
                         map[imageIdx] = TileRecord(
                             imageIndex: imageIdx,
                             offset: tileOffset,
@@ -1653,7 +1709,7 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                 }
 
                 let fallbackCandidates = candidates.filter { $0 != ownExactSlot }
-                let chosenBase: Int
+                let chosenBase: Int?
                 if let ownSlot = ownExactSlot {
                     let ownSlotFitsInTable = ownSlot >= 0 && ownSlot + zoomCount <= hierTableRecordCount
                     if try baseHasLevel0Tiles(ownSlot, propagateCorruption: true) {
@@ -1669,22 +1725,26 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                         // Prefer ownExactSlot if it has tiles at ANY zoom level (e.g. empty L0, valid L1+)
                         // before falling back to unrelated unlisted slots.
                         chosenBase = ownSlot
-                    } else if !ownSlotFitsInTable {
+                    } else if !ownSlotFitsInTable && hierTableRecordCount >= zoomCount {
                         // Only fall back to legacy cumulative/stride candidates when the hierarchy pointer
                         // table cannot accommodate ownExactSlot (genuine legacy non-Cartesian layout).
+                        // When all fallback candidates are also empty, pick the first in-bounds candidate
+                        // (or leave the filter group empty) instead of strict-reading out-of-bounds ownSlot.
                         chosenBase = fallbackCandidates.first(where: { (try? baseHasLevel0Tiles($0)) == true })
                             ?? fallbackCandidates.first(where: { (try? baseHasAnyTiles($0)) == true })
-                            ?? ownSlot
+                            ?? fallbackCandidates.first(where: { $0 >= 0 && $0 + zoomCount <= hierTableRecordCount })
                     } else {
-                        // Complete Cartesian hierarchy accommodates ownExactSlot: keep ownExactSlot empty
-                        // instead of stealing an unlisted intermediate filter slot (e.g. FilterLevel_1).
+                        // Complete Cartesian hierarchy accommodates ownExactSlot (or pointer table is genuinely
+                        // truncated below one zoom chain): keep ownExactSlot empty or propagate truncation strictly.
                         chosenBase = ownSlot
                     }
                 } else {
                     chosenBase = candidates.first(where: { (try? baseHasLevel0Tiles($0)) == true })
                         ?? candidates.first(where: { (try? baseHasAnyTiles($0)) == true })
+                        ?? candidates.first(where: { $0 >= 0 && $0 + zoomCount <= hierTableRecordCount })
                         ?? (candidates.first ?? (groupIdx == 0 ? zoomBase : (cumulativeFilterBase + groupOffset)))
                 }
+                guard let chosenBase else { continue }
                 usedGroupBases.insert(chosenBase)
 
                 for lvl in 0..<zoomCount {
@@ -1702,31 +1762,75 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
             }
         }
 
-        // Helper: walk a non-hierarchical linked list of pages and return the first valid record
-        func readFirstNonHierRecord(at recordIndex: Int) -> TileRecord? {
+        // Helper: walk a non-hierarchical linked list of pages and return the first valid record.
+        // When `strict` is true (used for position buffers), corrupt/truncated/cyclic page chains throw
+        // `SlideError.corruptIndex`, and over-budget records (`sz > maxDecodedTileBytes`) are returned
+        // intact so `loadCameraPositions` fails explicitly instead of treating them as absent.
+        func readFirstNonHierRecord(at recordIndex: Int, strict: Bool = false) throws -> TileRecord? {
             let ptrOffset = nonHierRoot + recordIndex * 4
-            guard ptrOffset >= 0, ptrOffset + 4 <= data.count,
-                  let listHead = try? Int(slice.readUInt32(at: ptrOffset)),
-                  listHead > 0, listHead + 8 <= data.count else {
+            guard ptrOffset >= 0, ptrOffset + 4 <= data.count else {
+                if strict {
+                    throw SlideError.corruptIndex(
+                        OpenLoupeLocalization.string("Index.dat is incomplete or corrupt.")
+                    )
+                }
+                return nil
+            }
+            let listHead = Int(try slice.readUInt32(at: ptrOffset))
+            if listHead == 0 { return nil }
+            guard listHead > 0, listHead + 8 <= data.count else {
+                if strict {
+                    throw SlideError.corruptIndex(
+                        OpenLoupeLocalization.string("Index.dat is incomplete or corrupt.")
+                    )
+                }
                 return nil
             }
             var visited = Set<Int>()
             var pagePtr = listHead
             var safety = 0
-            while pagePtr != 0 && safety < 4096 {
+            while pagePtr != 0 {
                 safety += 1
-                guard visited.insert(pagePtr).inserted else { break }
-                guard pagePtr > 0, pagePtr + 8 <= data.count else { break }
-                guard let count = try? Int(slice.readUInt32(at: pagePtr)),
-                      let nextPage = try? Int(slice.readUInt32(at: pagePtr + 4)) else { break }
-                if count > 0, pagePtr + 8 + count * 20 <= data.count {
+                guard safety <= 4096,
+                      visited.insert(pagePtr).inserted,
+                      pagePtr > 0, pagePtr + 8 <= data.count else {
+                    if strict {
+                        throw SlideError.corruptIndex(
+                            OpenLoupeLocalization.string("Index.dat is incomplete or corrupt.")
+                        )
+                    }
+                    break
+                }
+                let count = Int(try slice.readUInt32(at: pagePtr))
+                let nextPage = Int(try slice.readUInt32(at: pagePtr + 4))
+                let (entryBytes, entryOverflow) = count.multipliedReportingOverflow(by: 20)
+                guard count >= 0, !entryOverflow, entryBytes <= data.count - (pagePtr + 8) else {
+                    if strict {
+                        throw SlideError.corruptIndex(
+                            OpenLoupeLocalization.string("Index.dat is incomplete or corrupt.")
+                        )
+                    }
+                    break
+                }
+                if count > 0 {
                     for i in 0..<count {
                         let recStart = pagePtr + 8 + i * 20
                         // Non-hierarchical entry: 2x int32 padding + offset + size + fileno (20 bytes)
-                        if let off = try? UInt64(slice.readUInt32(at: recStart + 8)),
-                           let sz = try? Int(slice.readUInt32(at: recStart + 12)),
-                           let fno = try? Int(slice.readInt32(at: recStart + 16)),
-                           sz > 0, fno >= 0, fno < ini.dataFileNames.count {
+                        let off = UInt64(try slice.readUInt32(at: recStart + 8))
+                        let sz = Int(try slice.readUInt32(at: recStart + 12))
+                        let fno = Int(try slice.readInt32(at: recStart + 16))
+                        if sz > 0 {
+                            guard fno >= 0, fno < ini.dataFileNames.count else {
+                                if strict {
+                                    throw SlideError.corruptIndex(
+                                        OpenLoupeLocalization.string("Index.dat is incomplete or corrupt.")
+                                    )
+                                }
+                                continue
+                            }
+                            if !strict && sz > Self.maxDecodedTileBytes {
+                                continue
+                            }
                             return TileRecord(imageIndex: 0, offset: off, size: sz, fileNumber: fno)
                         }
                     }
@@ -1738,18 +1842,18 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
 
         // Parse Non-Hierarchical associated images (thumbnail, macro, label) and slide position buffer
         var associated: [AssociatedImageKind: TileRecord] = [:]
-        var vimslidePosRecord: TileRecord? = nil
-        var stitchingPosRecord: TileRecord? = nil
+        var vimslidePosIndices: [Int] = []
+        var stitchingPosIndices: [Int] = []
         if nonHierRoot > 0, nonHierRoot < data.count {
             var nonHierRecordIdx = 0
             for layer in ini.nonHierLayers {
                 let layerLower = layer.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 for (valIdx, valName) in layer.values.enumerated() {
                     let valLower = valName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                    if layerLower == "vimslide_position_buffer" && valIdx == 0 && vimslidePosRecord == nil {
-                        vimslidePosRecord = readFirstNonHierRecord(at: nonHierRecordIdx)
-                    } else if layerLower == "stitchingintensitylayer" && valIdx == 0 && stitchingPosRecord == nil {
-                        stitchingPosRecord = readFirstNonHierRecord(at: nonHierRecordIdx)
+                    if layerLower == "vimslide_position_buffer" && valIdx == 0 {
+                        vimslidePosIndices.append(nonHierRecordIdx)
+                    } else if layerLower == "stitchingintensitylayer" && valIdx == 0 {
+                        stitchingPosIndices.append(nonHierRecordIdx)
                     } else {
                         let kind: AssociatedImageKind?
                         switch valLower {
@@ -1758,12 +1862,23 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
                         case "scandatalayer_slidebarcode": kind = .label
                         default: kind = nil
                         }
-                        if let kind, let rec = readFirstNonHierRecord(at: nonHierRecordIdx) {
+                        if let kind, let rec = try readFirstNonHierRecord(at: nonHierRecordIdx) {
                             associated[kind] = rec
                         }
                     }
                     nonHierRecordIdx += 1
                 }
+            }
+        }
+
+        var vimslidePosRecord: TileRecord? = nil
+        for idx in vimslidePosIndices where vimslidePosRecord == nil {
+            vimslidePosRecord = try readFirstNonHierRecord(at: idx, strict: true)
+        }
+        var stitchingPosRecord: TileRecord? = nil
+        if vimslidePosRecord == nil {
+            for idx in stitchingPosIndices where stitchingPosRecord == nil {
+                stitchingPosRecord = try readFirstNonHierRecord(at: idx, strict: true)
             }
         }
 
@@ -1782,39 +1897,64 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
     // MARK: - Slide Position Buffer & Sub-Tile Compositing Helpers
 
     private static func loadCameraPositions(
-        record: PositionBufferRecord,
+        record: PositionBufferRecord?,
         dataFilePool: DataFilePool,
         floorCount: Int,
         ceilCount: Int,
         baseStep: Int
-    ) -> [CameraPosition]? {
+    ) throws -> [CameraPosition]? {
+        guard let record else {
+            return nil
+        }
         guard record.record.fileNumber >= 0,
               record.record.fileNumber < dataFilePool.count,
               record.record.size > 0 else {
-            return nil
+            throw SlideError.corruptIndex(
+                OpenLoupeLocalization.string("Index.dat is incomplete or corrupt.")
+            )
         }
-        guard let raw = try? dataFilePool.read(
+        guard record.record.size <= Self.maxDecodedTileBytes else {
+            throw SlideError.corruptIndex(
+                OpenLoupeLocalization.string("MRXS tile dimensions exceed memory budget.")
+            )
+        }
+        let raw = try dataFilePool.read(
             fileNumber: record.record.fileNumber,
             offset: record.record.offset,
             length: record.record.size
-        ) else {
-            return nil
-        }
+        )
 
-        let expectedFloorBytes = floorCount * 9
-        let expectedCeilBytes = ceilCount * 9
+        let (expectedFloorBytes, floorOverflow) = floorCount.multipliedReportingOverflow(by: 9)
+        let (expectedCeilBytes, ceilOverflow) = ceilCount.multipliedReportingOverflow(by: 9)
+        let validFloorBytes = !floorOverflow && expectedFloorBytes > 0 ? expectedFloorBytes : -1
+        let validCeilBytes = !ceilOverflow && expectedCeilBytes > 0 ? expectedCeilBytes : -1
+        let expectedMaxBytes: Int? = {
+            let maxExpected = max(validFloorBytes, validCeilBytes)
+            return maxExpected > 0 ? maxExpected : nil
+        }()
+
         let payload: Data
-        let looksZlib = raw.count >= 2 && (raw[raw.startIndex] & 0x0F) == 8
-        if record.isCompressed || (raw.count != expectedFloorBytes && raw.count != expectedCeilBytes && looksZlib) {
-            guard let decompressed = try? ImageCodec.decompressZlib(raw, expectedBytes: max(expectedFloorBytes, expectedCeilBytes)) else {
-                return nil
+        let looksZlib = raw.count >= 2
+            && (raw[raw.startIndex] & 0x0F) == 8
+            && (raw[raw.startIndex] >> 4) <= 7
+            && (((Int(raw[raw.startIndex]) << 8) | Int(raw[raw.startIndex + 1])) % 31 == 0)
+        if record.isCompressed || (raw.count != validFloorBytes && raw.count != validCeilBytes && looksZlib) {
+            let decompressed = try ImageCodec.decompressZlib(raw, expectedBytes: expectedMaxBytes)
+            guard decompressed.count <= Self.maxDecodedTileBytes else {
+                throw SlideError.corruptIndex(
+                    OpenLoupeLocalization.string("MRXS tile dimensions exceed memory budget.")
+                )
             }
             payload = decompressed
         } else {
             payload = raw
         }
 
-        guard payload.count >= 9, payload.count % 9 == 0 else { return nil }
+        guard payload.count >= 9, payload.count % 9 == 0 else {
+            throw SlideError.corruptIndex(
+                OpenLoupeLocalization.string("Index.dat is incomplete or corrupt.")
+            )
+        }
         let count = payload.count / 9
         let slice = BinarySlice(data: payload, isLittleEndian: true)
         var out: [CameraPosition] = []
@@ -1823,10 +1963,8 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         for i in 0..<count {
             let off = i * 9
             let flag = payload[payload.startIndex + off]
-            guard let rx = try? slice.readInt32(at: off + 1),
-                  let ry = try? slice.readInt32(at: off + 5) else {
-                return nil
-            }
+            let rx = try slice.readInt32(at: off + 1)
+            let ry = try slice.readInt32(at: off + 5)
             out.append(CameraPosition(
                 flag: flag,
                 pos0X: Int64(rx) * step64,
