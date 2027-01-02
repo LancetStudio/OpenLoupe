@@ -67,8 +67,9 @@ Every `.mrxs` slide consists of a `.mrxs` index file paired with a same-name com
 - Drag the companion folder directly into OpenLoupe (fastest — grants folder access in one step), **or**
 - Open the `.mrxs` file and grant one-time read permission when prompted for its companion folder.
 
-## License
+## License & Trademarks
 
 GNU General Public License v3.0 (`GPL-3.0-only`) — see [LICENSE](LICENSE).
 
-Copyright © 2026 Lancet Studio. Official App Store releases are distributed separately by Lancet Studio as sole copyright holder. By submitting a pull request or contribution, you agree that Lancet Studio may include and distribute your contribution under both GPL-3.0-only and the official App Store release terms.
+- **Trademarks & Brand Assets (GPLv3 § 7(e))**: `GPL-3.0-only` applies **only to the source code**. It does **not** grant permission to use the **Lancet Studio** name/logo, the **OpenLoupe** product name, official app icons, screenshots, or bundle identifiers. Third-party builds, forks, or redistributions must replace these brand assets — see [TRADEMARKS.md](TRADEMARKS.md).
+- **App Store Releases & Contributions**: Copyright © 2026–2027 Lancet Studio. Official App Store releases are distributed separately by Lancet Studio as sole copyright holder. External pull requests containing copyrightable code will not be merged into official App Store commercial releases without a separate written Contributor License Agreement (CLA) — see [CONTRIBUTING.md](CONTRIBUTING.md).

@@ -67,8 +67,9 @@ cp Config/LocalSigning.xcconfig.example Config/LocalSigning.xcconfig
 - **最简便方式：** 直接把**同名数据文件夹**拖进 OpenLoupe 窗口即可一步打开；
 - **或者：** 打开 `.mrxs` 文件后，在系统弹出的文件夹授权框中点一次允许读取同名文件夹。
 
-## 开源协议
+## 开源协议与商标声明
 
 本项目基于 **GNU General Public License v3.0（`GPL-3.0-only`）** 开源，详见 [LICENSE](LICENSE)。
 
-Copyright © 2026 Lancet Studio。App Store 官方发行版由唯一著作权人 Lancet Studio 另行发行。向本仓库提交 Pull Request 或代码贡献即表示你同意 Lancet Studio 同时在 GPL-3.0-only 与官方 App Store 发行版条款下使用和分发该贡献。
+- **商标与品牌边界（GPLv3 第 7(e) 条）**：`GPL-3.0-only` **仅开源源代码**，**不授予**使用 **Lancet Studio** 名称与 Logo、**OpenLoupe** 产品名、官方应用图标、商店截图及官方 Bundle ID 的许可。第三方编译、分叉或再分发须替换上述品牌标识，详见 [TRADEMARKS.md](TRADEMARKS.md)。
+- **商店版与外部贡献**：Copyright © 2026–2027 Lancet Studio。App Store 官方发行版由唯一著作权人 Lancet Studio 另行发行。未另行签署书面贡献者许可协议（CLA）前，包含受版权保护代码的外部 Pull Request 不会合入官方 App Store 商业版，详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
