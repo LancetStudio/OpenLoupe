@@ -4,7 +4,7 @@
 
 OpenLoupe 是适用于 Mac、iPhone 和 iPad 的全景病理与多重免疫荧光切片阅片器，基于 **Swift 6、SwiftUI 与 Metal** 构建。
 
-**GPLv3 开源 · 纯原生 Swift 与 Metal · 切片在设备上处理**
+**Apache-2.0 开源 · 纯原生 Swift 与 Metal · 切片在设备上处理**
 
 > **科研与教学用途声明：** OpenLoupe 仅用于医学科研、教学与一般显微图像浏览，**并非医疗器械，不可用于临床病理诊断**。
 
@@ -69,7 +69,7 @@ cp Config/LocalSigning.xcconfig.example Config/LocalSigning.xcconfig
 
 ## 开源协议与商标声明
 
-本项目基于 **GNU General Public License v3.0（`GPL-3.0-only`）** 开源，详见 [LICENSE](LICENSE)。
+本项目基于 **Apache License 2.0（`Apache-2.0`）** 开源，详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
 
-- **商标与品牌边界（GPLv3 第 7(e) 条）**：`GPL-3.0-only` **仅开源源代码**，**不授予**使用 **Lancet Studio** 名称与 Logo、**OpenLoupe** 产品名、官方应用图标、商店截图及官方 Bundle ID 的许可。第三方编译、分叉或再分发须替换上述品牌标识，详见 [TRADEMARKS.md](TRADEMARKS.md)。
-- **商店版与外部贡献**：Copyright © 2026–2027 Lancet Studio。App Store 官方发行版由唯一著作权人 Lancet Studio 另行发行。未另行签署书面贡献者许可协议（CLA）前，包含受版权保护代码的外部 Pull Request 不会合入官方 App Store 商业版，详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+- **商标与品牌边界（Apache-2.0 第 6 条）**：`Apache-2.0` **仅开源源代码**，**不授予**使用 **Lancet Studio** 名称与 Logo、**OpenLoupe** 产品名、官方应用图标、商店截图及官方 Bundle ID 的许可。第三方编译、分叉或再分发须替换上述品牌标识并保留版权声明，详见 [TRADEMARKS.md](TRADEMARKS.md)。
+- **参与贡献与商店发行**：Copyright © 2026–2027 Lancet Studio。非常欢迎直接提交 Pull Request 参与共建（依据 Apache-2.0 第 5 条自动授权，**无需签署书面 CLA**），合入的贡献可同时惠及 GitHub 免费开源版与官方 App Store 版，详见 [CONTRIBUTING.md](CONTRIBUTING.md)。

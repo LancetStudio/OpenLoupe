@@ -1,4 +1,4 @@
-// Shared build settings for OpenLoupe (public GPL-3.0 repository defaults).
+// Shared build settings for OpenLoupe (public Apache-2.0 repository defaults).
 // Override signing locally by creating Config/LocalSigning.xcconfig (gitignored).
 
 MARKETING_VERSION = 1.1.6
@@ -18,7 +18,7 @@ EXCLUDED_SOURCE_FILE_NAMES[sdk=macosx*] = MobileWorkspace.swift MobileViewer.swi
 SWIFT_VERSION = 6.0
 
 // Distribution channel isolation:
-// - Public GPL-3.0 / GitHub builds default to `github` (zero StoreKit code or linkage).
+// - Public Apache-2.0 / GitHub builds default to `github` (zero StoreKit code or linkage).
 // - Official App Store / TestFlight builds set `OPENLOUPE_CHANNEL = appstore`
 //   together with `PRODUCT_BUNDLE_IDENTIFIER = com.siweili.product0002`.
 OPENLOUPE_CHANNEL = github

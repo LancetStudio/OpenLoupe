@@ -1,7 +1,7 @@
 // Copy this file to Config/LocalSigning.xcconfig (gitignored) to configure
 // your Apple Developer Team and Bundle Identifier locally.
 //
-// Keep OPENLOUPE_CHANNEL = github (default) for open-source GPL-3.0 builds.
+// Keep OPENLOUPE_CHANNEL = github (default) for open-source Apache-2.0 builds.
 // Only official Mac App Store / TestFlight builds (`com.siweili.product0002`)
 // enable `OPENLOUPE_CHANNEL = appstore`. Local GitHub unsigned DMG builds must
 // pass `OPENLOUPE_CHANNEL=github PRODUCT_BUNDLE_IDENTIFIER=org.openloupe.OpenLoupe`.

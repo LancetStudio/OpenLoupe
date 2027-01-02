@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 OpenLoupe is a whole-slide pathology and multiplex fluorescence viewer for Mac, iPhone, and iPad, built with **Swift 6, SwiftUI, and Metal**.
 
-**GPLv3 Licensed · Pure Native Swift & Metal · On-device slide processing**
+**Apache-2.0 Licensed · Pure Native Swift & Metal · On-device slide processing**
 
 > **Research & Educational Use Only:** OpenLoupe is designed exclusively for scientific research, teaching, and general microscopy image inspection. It is **not** a medical device and must **not** be used for clinical diagnosis.
 
@@ -69,7 +69,7 @@ Every `.mrxs` slide consists of a `.mrxs` index file paired with a same-name com
 
 ## License & Trademarks
 
-GNU General Public License v3.0 (`GPL-3.0-only`) — see [LICENSE](LICENSE).
+Apache License, Version 2.0 (`Apache-2.0`) — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
-- **Trademarks & Brand Assets (GPLv3 § 7(e))**: `GPL-3.0-only` applies **only to the source code**. It does **not** grant permission to use the **Lancet Studio** name/logo, the **OpenLoupe** product name, official app icons, screenshots, or bundle identifiers. Third-party builds, forks, or redistributions must replace these brand assets — see [TRADEMARKS.md](TRADEMARKS.md).
-- **App Store Releases & Contributions**: Copyright © 2026–2027 Lancet Studio. Official App Store releases are distributed separately by Lancet Studio as sole copyright holder. External pull requests containing copyrightable code will not be merged into official App Store commercial releases without a separate written Contributor License Agreement (CLA) — see [CONTRIBUTING.md](CONTRIBUTING.md).
+- **Trademarks & Brand Assets (Apache-2.0 § 6)**: `Apache-2.0` applies **only to the source code**. It does **not** grant permission to use the **Lancet Studio** name/logo, the **OpenLoupe** product name, official app icons, screenshots, or bundle identifiers. Third-party builds, forks, or redistributions must replace these brand assets and retain required notices — see [TRADEMARKS.md](TRADEMARKS.md).
+- **App Store Releases & Contributions**: Copyright © 2026–2027 Lancet Studio. Pull requests are warmly welcomed under `Apache-2.0` (no CLA required); accepted contributions may be included in both the GitHub open-source edition and official App Store releases — see [CONTRIBUTING.md](CONTRIBUTING.md).
