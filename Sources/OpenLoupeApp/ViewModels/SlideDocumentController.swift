@@ -1799,6 +1799,47 @@ public final class SlideDocumentController {
         applyVisibilityState(nextState, actionName: OpenLoupeLocalization.string("Show All Channels"))
     }
 
+    public func resetChannelLevels(id: Int) {
+        guard !isLoading, channelSettings.contains(where: { $0.id == id }) else { return }
+        applyChannelLevelsDelta(
+            [ChannelLevelDelta(id: id, minLevel: 0.0, maxLevel: 1.0)],
+            actionName: OpenLoupeLocalization.string("Reset Channel Levels")
+        )
+    }
+
+    public func resetChannelGamma(id: Int) {
+        guard !isLoading, channelSettings.contains(where: { $0.id == id }) else { return }
+        applyChannelGamma(
+            id: id,
+            gamma: 1.0,
+            actionName: OpenLoupeLocalization.string("Adjust Channel Gamma")
+        )
+    }
+
+    public func resetChannel(id: Int) {
+        guard !isLoading,
+              let meta = metadata,
+              let defaultChannel = ChannelDisplaySetting.defaultSettings(for: meta.channels).first(where: { $0.id == id }) else {
+            return
+        }
+        let current = currentResetDisplaySnapshot()
+        guard let existing = current.valuesByID[id] else { return }
+        var valuesByID = current.valuesByID
+        valuesByID[id] = ChannelDisplayValues(
+            color: defaultChannel.color,
+            isVisible: existing.isVisible,
+            minLevel: defaultChannel.minLevel,
+            maxLevel: defaultChannel.maxLevel,
+            gamma: defaultChannel.gamma
+        )
+        let targetSnapshot = ChannelResetDisplaySnapshot(
+            valuesByID: valuesByID,
+            soloedChannelID: current.soloedChannelID,
+            soloBackupVisibility: current.soloBackupVisibility
+        )
+        applyResetDisplaySnapshot(targetSnapshot, actionName: OpenLoupeLocalization.string("Reset Channel"))
+    }
+
     public func resetAllChannels() {
         guard !isLoading, let meta = metadata else { return }
         let defaults = ChannelDisplaySetting.defaultSettings(for: meta.channels)

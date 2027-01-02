@@ -1,8 +1,8 @@
 // Shared build settings for OpenLoupe (public Apache-2.0 repository defaults).
 // Override signing locally by creating Config/LocalSigning.xcconfig (gitignored).
 
-MARKETING_VERSION = 1.1.6
-CURRENT_PROJECT_VERSION = 30
+MARKETING_VERSION = 1.1.7
+CURRENT_PROJECT_VERSION = 31
 OPENLOUPE_PUBLISHER = Lancet Studio
 PRODUCT_BUNDLE_IDENTIFIER = org.openloupe.OpenLoupe
 DEVELOPMENT_TEAM =

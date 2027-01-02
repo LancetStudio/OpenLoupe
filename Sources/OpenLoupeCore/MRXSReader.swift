@@ -1422,14 +1422,31 @@ public final class MRXSReader: SlideReader, @unchecked Sendable {
         )
     }
 
-    private static func parseWavelengthCenter(_ raw: String?) -> Double? {
-        guard let raw, !raw.isEmpty else { return nil }
-        if let direct = Double(raw) { return direct > 0 ? direct : nil }
-        if let first = raw.components(separatedBy: CharacterSet(charactersIn: "±/,- ")).first,
-           let val = Double(first) {
-            return val > 0 ? val : nil
+    public static func parseWavelengthCenter(_ raw: String?) -> Double? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let direct = Double(trimmed), direct.isFinite, direct > 0, direct <= 100_000 {
+            return direct
         }
-        return nil
+        // Extract the first positive numeric token (handles formats like "527/20", "450±25", "455nm", "BP 460/50").
+        var numberBuffer = ""
+        var sawDecimalPoint = false
+        for scalar in trimmed.unicodeScalars {
+            if CharacterSet.decimalDigits.contains(scalar) {
+                numberBuffer.unicodeScalars.append(scalar)
+            } else if scalar == "." && !numberBuffer.isEmpty && !sawDecimalPoint {
+                sawDecimalPoint = true
+                numberBuffer.unicodeScalars.append(scalar)
+            } else if !numberBuffer.isEmpty {
+                break
+            }
+        }
+        guard !numberBuffer.isEmpty, let val = Double(numberBuffer),
+              val.isFinite, val > 0, val <= 100_000 else {
+            return nil
+        }
+        return val
     }
 
     private static func orderedDistinctFilterLevels(from filters: [MRXSFilterChannel]) -> [String] {

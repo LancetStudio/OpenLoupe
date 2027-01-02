@@ -4141,6 +4141,76 @@ final class OpenLoupeCoreTests: XCTestCase {
         )
         let badgeRect = CGRect(x: badgeCenter.x - 100, y: badgeCenter.y - 13, width: 200, height: 26)
         XCTAssertFalse(badgeRect.intersects(shiftedCard), "Dimension badge must avoid shifted top-right capture card")
+
+        // 7. Draggable floating capture card clamping & default docking
+        let canvas = CGSize(width: 1000, height: 700)
+        let cardSize = CGSize(width: 436, height: 280)
+        let defaultOrigin = SlideCaptureGeometry.floatingControlCardOrigin(
+            userOrigin: nil,
+            cardSize: cardSize,
+            canvasSize: canvas,
+            topLeftHUDSize: CGSize(width: 160, height: 32)
+        )
+        XCTAssertEqual(defaultOrigin.x, 1000 - 14 - 436, accuracy: 1e-6)
+        XCTAssertEqual(defaultOrigin.y, 14, accuracy: 1e-6)
+
+        // Dragged beyond top-left & bottom-right clamps strictly inside [inset, max]
+        let clampedTL = SlideCaptureGeometry.floatingControlCardOrigin(
+            userOrigin: CGPoint(x: -120, y: -50),
+            cardSize: cardSize,
+            canvasSize: canvas,
+            topLeftHUDSize: .zero
+        )
+        XCTAssertEqual(clampedTL.x, 14, accuracy: 1e-6)
+        XCTAssertEqual(clampedTL.y, 14, accuracy: 1e-6)
+
+        let clampedBR = SlideCaptureGeometry.floatingControlCardOrigin(
+            userOrigin: CGPoint(x: 900, y: 650),
+            cardSize: cardSize,
+            canvasSize: canvas,
+            topLeftHUDSize: .zero
+        )
+        XCTAssertEqual(clampedBR.x, 1000 - 14 - 436, accuracy: 1e-6)
+        XCTAssertEqual(clampedBR.y, 700 - 14 - 280, accuracy: 1e-6)
+
+        // Toast dodges top-right card when card is docked there, and sits at top-right when card is moved to bottom-left
+        let dockedCardFrame = CGRect(origin: defaultOrigin, size: cardSize)
+        let toastBelowDocked = SlideCaptureGeometry.floatingToastTopOffset(
+            canvasSize: canvas,
+            topLeftHUDSize: .zero,
+            controlCardFrame: dockedCardFrame
+        )
+        XCTAssertEqual(toastBelowDocked, dockedCardFrame.maxY + 10, accuracy: 1e-6)
+
+        let movedLeftFrame = CGRect(x: 24, y: 380, width: cardSize.width, height: cardSize.height)
+        let toastWhenMovedAway = SlideCaptureGeometry.floatingToastTopOffset(
+            canvasSize: canvas,
+            topLeftHUDSize: .zero,
+            controlCardFrame: movedLeftFrame
+        )
+        XCTAssertEqual(toastWhenMovedAway, 14, accuracy: 1e-6)
+
+        // 8. Centered logarithmic gamma slider mapping round-trips cleanly around neutral 1.0
+        XCTAssertEqual(ChannelDisplaySetting.normalizedGammaPosition(for: 0.3), 0.0, accuracy: 1e-6)
+        XCTAssertEqual(ChannelDisplaySetting.normalizedGammaPosition(for: 1.0), 0.5, accuracy: 1e-6)
+        XCTAssertEqual(ChannelDisplaySetting.normalizedGammaPosition(for: 2.5), 1.0, accuracy: 1e-6)
+        XCTAssertEqual(ChannelDisplaySetting.gammaValue(forNormalizedPosition: 0.5), 1.0, accuracy: 1e-6)
+        XCTAssertEqual(ChannelDisplaySetting.gammaValue(forNormalizedPosition: 0.51, snapToNeutralTolerance: 0.018), 1.0, accuracy: 1e-6)
+        for sample in [Float(0.35), 0.6, 0.85, 1.0, 1.35, 1.85, 2.4] {
+            let pos = ChannelDisplaySetting.normalizedGammaPosition(for: sample)
+            let roundTripped = ChannelDisplaySetting.gammaValue(forNormalizedPosition: pos)
+            XCTAssertEqual(roundTripped, sample, accuracy: 1e-5)
+        }
+
+        // 9. MRXS emission wavelength parsing handles units & filter cube prefixes
+        XCTAssertEqual(MRXSReader.parseWavelengthCenter("527") ?? -1, 527, accuracy: 1e-6)
+        XCTAssertEqual(MRXSReader.parseWavelengthCenter("527/20") ?? -1, 527, accuracy: 1e-6)
+        XCTAssertEqual(MRXSReader.parseWavelengthCenter("455nm") ?? -1, 455, accuracy: 1e-6)
+        XCTAssertEqual(MRXSReader.parseWavelengthCenter("BP 460/50") ?? -1, 460, accuracy: 1e-6)
+        XCTAssertEqual(MRXSReader.parseWavelengthCenter("DAPI 461.5±20 nm") ?? -1, 461.5, accuracy: 1e-6)
+        XCTAssertNil(MRXSReader.parseWavelengthCenter("0"))
+        XCTAssertNil(MRXSReader.parseWavelengthCenter(""))
+        XCTAssertNil(MRXSReader.parseWavelengthCenter("N/A"))
     }
 
     // MARK: - 25. Overwrite Protection, Truncation, ICC, Compression, O(budget) Admission & Small-Box Hit-Testing

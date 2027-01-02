@@ -246,8 +246,89 @@ public enum SlideCaptureGeometry {
         return canvasWidth < requiredWidth ? (scaleBarSize.height + verticalGap) : 0
     }
 
+    /// Resolves and clamps the floating capture control card's top-left origin inside the canvas.
+    /// When `userOrigin` is `nil`, docks at the default top-right resting position (clearing the top-left HUD when narrow).
+    /// When `userOrigin` is non-nil (after dragging), clamps strictly inside the visible canvas so window resizes
+    /// or capture mode changes never leave the dialog partially offscreen.
+    public static func floatingControlCardOrigin(
+        userOrigin: CGPoint?,
+        cardSize: CGSize,
+        canvasSize: CGSize,
+        topLeftHUDSize: CGSize,
+        inset: CGFloat = 14
+    ) -> CGPoint {
+        let safeInset = max(0, inset.isFinite ? inset : 14)
+        guard canvasSize.width.isFinite, canvasSize.height.isFinite,
+              canvasSize.width > 10, canvasSize.height > 10 else {
+            return CGPoint(x: safeInset, y: safeInset)
+        }
+        let safeCardW = (cardSize.width.isFinite && cardSize.width > 0) ? cardSize.width : 436
+        let safeCardH = (cardSize.height.isFinite && cardSize.height > 0) ? cardSize.height : 244
+
+        let maxX = max(0, canvasSize.width - safeInset - safeCardW)
+        let minX = min(safeInset, maxX)
+        let maxY = max(0, canvasSize.height - safeInset - safeCardH)
+        let minY = min(safeInset, maxY)
+
+        if let userOrigin, userOrigin.x.isFinite, userOrigin.y.isFinite {
+            return CGPoint(
+                x: min(max(userOrigin.x, minX), maxX),
+                y: min(max(userOrigin.y, minY), maxY)
+            )
+        }
+
+        let topOffset = captureTopOverlapOffset(
+            canvasWidth: canvasSize.width,
+            scaleBarSize: topLeftHUDSize,
+            rightPanelWidth: safeCardW,
+            inset: safeInset
+        )
+        let defaultY = min(safeInset + topOffset, maxY)
+        return CGPoint(x: maxX, y: max(minY, defaultY))
+    }
+
+    /// Computes the top-right vertical origin for capture confirmation toasts so they never collide with
+    /// the top-left HUD or the (possibly user-repositioned) floating capture control card.
+    public static func floatingToastTopOffset(
+        canvasSize: CGSize,
+        topLeftHUDSize: CGSize,
+        toastWidth: CGFloat = 376,
+        toastHeight: CGFloat = 62,
+        controlCardFrame: CGRect?,
+        inset: CGFloat = 14,
+        spacing: CGFloat = 10
+    ) -> CGFloat {
+        let safeInset = max(0, inset.isFinite ? inset : 14)
+        let baseTop = safeInset + captureTopOverlapOffset(
+            canvasWidth: canvasSize.width,
+            scaleBarSize: topLeftHUDSize,
+            rightPanelWidth: toastWidth,
+            inset: safeInset
+        )
+        guard let card = controlCardFrame, !card.isEmpty,
+              canvasSize.width.isFinite, canvasSize.height.isFinite,
+              canvasSize.width > 10, canvasSize.height > 10 else {
+            return baseTop
+        }
+        let toastX = max(0, canvasSize.width - safeInset - toastWidth)
+        let toastRect = CGRect(x: toastX, y: baseTop, width: toastWidth, height: toastHeight)
+        guard toastRect.intersects(card.insetBy(dx: -6, dy: -6)) else {
+            return baseTop
+        }
+        let belowCard = card.maxY + spacing
+        let maxAllowedY = max(safeInset, canvasSize.height - safeInset - toastHeight)
+        if belowCard <= maxAllowedY {
+            return belowCard
+        }
+        let aboveCard = card.minY - spacing - toastHeight
+        if aboveCard >= baseTop {
+            return aboveCard
+        }
+        return min(belowCard, maxAllowedY)
+    }
+
     /// Computes a collision-free center point for the capture dimension badge, respecting both canvas bounds
-    /// and the actual (possibly vertically shifted) top-right floating capture card frame.
+    /// and the actual (possibly user-repositioned) floating capture card frame.
     public static func dimensionBadgePosition(
         boxRect: CGRect,
         canvasSize: CGSize,
@@ -272,6 +353,14 @@ public enum SlideCaptureGeometry {
                 let belowRect = CGRect(x: badgeX - halfW, y: belowY - halfH, width: halfW * 2, height: halfH * 2)
                 if belowY + halfH <= canvasSize.height - 10 && !belowRect.intersects(expandedPanel) {
                     return CGPoint(x: badgeX, y: belowY)
+                }
+                let belowPanelY = expandedPanel.maxY + halfH + 4
+                if belowPanelY + halfH <= canvasSize.height - 10 {
+                    return CGPoint(x: badgeX, y: max(belowPanelY, boxRect.maxY - halfH - 5))
+                }
+                let abovePanelY = expandedPanel.minY - halfH - 4
+                if abovePanelY >= halfH + 8 {
+                    return CGPoint(x: badgeX, y: abovePanelY)
                 }
                 let fallbackY = min(
                     max(halfH + 8, canvasSize.height - halfH - 10),

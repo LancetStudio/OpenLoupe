@@ -113,24 +113,34 @@
 "Change Pseudocolor" = "Change Pseudocolor";
 "Change Pseudocolor for %@" = "Change Pseudocolor for %@";
 "Click to Rename Channel" = "Click to Rename Channel";
+"Click to Rename Channel · %@" = "Click to Rename Channel · %@";
 "Rename Channel" = "Rename Channel";
 "Rename Channel %@" = "Rename Channel %@";
 "Channel Name" = "Channel Name";
 "Channel Name for %@" = "Channel Name for %@";
 "Restore Default Channel Name" = "Restore Default Channel Name";
 "Custom Color" = "Custom Color";
+"Solo" = "Solo";
+"Channel Details" = "Channel Details";
 "Show Only This Channel" = "Show Only This Channel";
 "Solo Channel" = "Solo Channel";
 "Show Only Channel %@" = "Show Only Channel %@";
 "Change Channel Color" = "Change Channel Color";
 "Adjust Channel Contrast" = "Adjust Channel Contrast";
 "Adjust Channel Gamma" = "Adjust Channel Gamma";
+"Reset Channel" = "Reset Channel";
+"Reset Channel Levels" = "Reset Channel Levels";
+"Levels" = "Levels";
 "Min" = "Min";
 "Max" = "Max";
 "γ" = "γ";
 "%@ Minimum Level" = "%@ Minimum Level";
 "%@ Maximum Level" = "%@ Maximum Level";
 "%@ Gamma" = "%@ Gamma";
+"Drag handles to adjust min and max levels, or drag the middle bar to shift range. Double-click label or value to reset." = "Drag handles to adjust min and max levels, or drag the middle bar to shift range. Double-click label or value to reset.";
+"Adjust midtone curve (>1 brightens dim signal, <1 suppresses background). Double-click label or value to reset to 1.00." = "Adjust midtone curve (>1 brightens dim signal, <1 suppresses background). Double-click label or value to reset to 1.00.";
+"Double-click to reset levels" = "Double-click to reset levels";
+"Double-click to reset gamma to 1.00" = "Double-click to reset gamma to 1.00";
 "Em %lld nm · %lld-bit" = "Em %lld nm · %lld-bit";
 
 /* Scanner Properties */
@@ -196,6 +206,10 @@
 "Close Capture & Export" = "Close Capture & Export";
 "Close Capture & Export (Esc)" = "Close Capture & Export (Esc)";
 "Capture & Export (⌘E / C)" = "Capture & Export (⌘E / C)";
+"Move Capture Panel" = "Move Capture Panel";
+"Drag to Move" = "Drag to Move";
+"Drag to Move · Double-Click to Reset Position" = "Drag to Move · Double-Click to Reset Position";
+"Reset Panel Position" = "Reset Panel Position";
 "Save Location" = "Save Location";
 "Change…" = "Change…";
 "Change Folder…" = "Change Folder…";

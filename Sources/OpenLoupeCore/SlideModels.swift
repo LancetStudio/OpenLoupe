@@ -101,6 +101,8 @@ public struct SlideChannel: Identifiable, Hashable, Sendable {
 }
 
 public struct ChannelDisplaySetting: Identifiable, Hashable, Sendable {
+    public static let gammaRange: ClosedRange<Float> = 0.3...2.5
+
     public let id: Int
     public var name: String
     public var color: SIMD3<Float>
@@ -141,6 +143,36 @@ public struct ChannelDisplaySetting: Identifiable, Hashable, Sendable {
                 maxLevel: 1.0,
                 gamma: 1.0
             )
+        }
+    }
+
+    /// Maps display gamma in `[0.3, 2.5]` to a normalized `[0, 1]` slider coordinate with neutral `1.0`
+    /// centered at `0.5` via piecewise logarithmic scaling for balanced fine adjustment on both sides.
+    public static func normalizedGammaPosition(for gamma: Float) -> Double {
+        let clamped = Double(min(max(gamma.isFinite ? gamma : 1.0, gammaRange.lowerBound), gammaRange.upperBound))
+        if clamped <= 1.0 {
+            let minG = Double(gammaRange.lowerBound)
+            let t = log(clamped / minG) / log(1.0 / minG)
+            return min(max(t * 0.5, 0.0), 0.5)
+        } else {
+            let maxG = Double(gammaRange.upperBound)
+            let t = log(clamped) / log(maxG)
+            return min(max(0.5 + t * 0.5, 0.5), 1.0)
+        }
+    }
+
+    /// Inverse of `normalizedGammaPosition(for:)`: maps `[0, 1]` back to gamma in `[0.3, 2.5]` with `0.5 -> 1.0`.
+    public static func gammaValue(forNormalizedPosition position: Double, snapToNeutralTolerance: Double = 0.0) -> Float {
+        let p = min(max(position.isFinite ? position : 0.5, 0.0), 1.0)
+        if snapToNeutralTolerance > 0 && abs(p - 0.5) <= snapToNeutralTolerance {
+            return 1.0
+        }
+        if p <= 0.5 {
+            let minG = Double(gammaRange.lowerBound)
+            return Float(minG * pow(1.0 / minG, p / 0.5))
+        } else {
+            let maxG = Double(gammaRange.upperBound)
+            return Float(pow(maxG, (p - 0.5) / 0.5))
         }
     }
 }

@@ -177,7 +177,7 @@ struct InspectorSidebarView: View {
                     meta.channels.map { ($0.id, $0) },
                     uniquingKeysWith: { first, _ in first }
                 )
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 8) {
                     channelActionsToolbar
 
                     ForEach(controller.channelSettings) { setting in
@@ -200,11 +200,14 @@ struct InspectorSidebarView: View {
                                 )
                             },
                             onEndLevelsDrag: { controller.endChannelLevelDrag(id: setting.id) },
+                            onResetLevels: { controller.resetChannelLevels(id: setting.id) },
                             onBeginGammaDrag: { controller.beginChannelGammaDrag(id: setting.id) },
                             onUpdateGamma: { gamma in
                                 controller.updateChannelGammaLive(id: setting.id, gamma: gamma)
                             },
                             onEndGammaDrag: { controller.endChannelGammaDrag(id: setting.id) },
+                            onResetGamma: { controller.resetChannelGamma(id: setting.id) },
+                            onResetChannel: { controller.resetChannel(id: setting.id) },
                             onRename: { newName in controller.renameChannel(id: setting.id, newName: newName) }
                         )
                         .id(setting.id)
@@ -268,6 +271,47 @@ struct InspectorSidebarView: View {
                 }
             }
             .workspaceSectionCard()
+
+            if meta.colorMode == .fluorescenceMultiChannel && !meta.channels.isEmpty {
+                let settingsByID = Dictionary(
+                    controller.channelSettings.map { ($0.id, $0) },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Channel Details")
+                        .font(OpenLoupeDesign.sectionTitleFont)
+                        .accessibilityAddTraits(.isHeader)
+                    VStack(spacing: 7) {
+                        ForEach(meta.channels) { ch in
+                            let liveSetting = settingsByID[ch.id]
+                            let liveColor = liveSetting?.color ?? ch.defaultColor
+                            let rawName = liveSetting?.name ?? ch.name
+                            let displayName = (rawName == ch.name)
+                                ? localizedChannelDisplayName(ch.name, using: languageStore)
+                                : rawName
+                            let specText = channelSpecSummary(for: ch, using: languageStore)
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Circle()
+                                    .fill(Color(red: Double(liveColor.x), green: Double(liveColor.y), blue: Double(liveColor.z)))
+                                    .frame(width: 9, height: 9)
+                                    .overlay(Circle().strokeBorder(Color.primary.opacity(0.22), lineWidth: 0.75))
+                                    .accessibilityHidden(true)
+                                Text(displayName)
+                                    .font(OpenLoupeDesign.rowDetailFont)
+                                    .foregroundStyle(OpenLoupeDesign.secondaryText(for: colorScheme))
+                                    .lineLimit(1)
+                                Spacer(minLength: 8)
+                                Text(specText)
+                                    .font(OpenLoupeDesign.rowDetailFont.monospacedDigit())
+                                    .multilineTextAlignment(.trailing)
+                                    .textSelection(.enabled)
+                            }
+                            .accessibilityElement(children: .combine)
+                        }
+                    }
+                }
+                .workspaceSectionCard()
+            }
 
             if !meta.properties.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
@@ -458,9 +502,12 @@ private struct ChannelControlCard: View {
     let onBeginLevelsDrag: () -> Void
     let onUpdateLevels: (Float?, Float?) -> Void
     let onEndLevelsDrag: () -> Void
+    let onResetLevels: () -> Void
     let onBeginGammaDrag: () -> Void
     let onUpdateGamma: (Float) -> Void
     let onEndGammaDrag: () -> Void
+    let onResetGamma: () -> Void
+    let onResetChannel: () -> Void
     let onRename: (String) -> Void
 
     #if os(iOS)
@@ -470,6 +517,7 @@ private struct ChannelControlCard: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var showColorPopover = false
     @State private var isEditingName = false
+    @State private var isHoveringName = false
     @State private var nameDraft = ""
     @FocusState private var isNameFieldFocused: Bool
 
@@ -703,21 +751,13 @@ private struct ChannelControlCard: View {
             #else
             renameLabelButton
             #endif
-
-            if let em = channelMeta?.emissionWavelengthNm,
-               em.isFinite, em > 0, em <= 100_000,
-               let roundedEm = Int64(exactly: em.rounded()) {
-                Text(AppLanguageStore.shared.format(
-                    "Em %lld nm · %lld-bit",
-                    roundedEm,
-                    Int64(channelMeta?.bitDepth ?? 8)
-                ))
-                .font(.caption)
-                .foregroundStyle(OpenLoupeDesign.secondaryText(for: colorScheme))
-                .padding(.leading, 4)
-            }
         }
         .layoutPriority(1)
+    }
+
+    private var channelSpecTooltipSuffix: String? {
+        guard let channelMeta else { return nil }
+        return channelSpecSummary(for: channelMeta, using: .shared)
     }
 
     private var displayChannelName: String {
@@ -746,24 +786,41 @@ private struct ChannelControlCard: View {
                 Image(systemName: "pencil")
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(OpenLoupeDesign.secondaryText(for: colorScheme))
+                    #if os(macOS)
+                    .opacity(isHoveringName ? 0.85 : 0.30)
+                    #else
+                    .opacity(0.65)
+                    #endif
                     .accessibilityHidden(true)
             }
             .padding(.horizontal, 4)
             .padding(.vertical, 2)
         }
         .buttonStyle(InteractiveRowButtonStyle(cornerRadius: 6, showsRestingFill: false))
+        #if os(macOS)
+        .onHover { hovering in
+            isHoveringName = hovering
+        }
+        #endif
         .accessibilityLabel(AppLanguageStore.shared.format("Rename Channel %@", displayChannelName))
-        .help("Click to Rename Channel")
+        .help(
+            channelSpecTooltipSuffix.map {
+                AppLanguageStore.shared.format("Click to Rename Channel · %@", $0)
+            } ?? AppLanguageStore.shared.string("Click to Rename Channel")
+        )
     }
 
     private var channelControlsCluster: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             Button(action: onSolo) {
-                Text("S")
+                Text("Solo")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(isSoloed ? OpenLoupeDesign.primaryTint : .primary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 8)
             }
-            .buttonStyle(InteractiveIconButtonStyle(minWidth: 28, minHeight: 26, showsRestingFill: true, isActive: isSoloed))
+            .buttonStyle(InteractiveIconButtonStyle(minWidth: 38, minHeight: 26, showsRestingFill: true, isActive: isSoloed))
             .accessibilityLabel(AppLanguageStore.shared.format("Show Only Channel %@", displayChannelName))
             .accessibilityAddTraits(isSoloed ? .isSelected : [])
             .help("Show Only This Channel")
@@ -783,8 +840,24 @@ private struct ChannelControlCard: View {
         }
     }
 
+    private var isLevelsModified: Bool {
+        setting.minLevel > 0.0005 || setting.maxLevel < 0.9995
+    }
+
+    private var isGammaModified: Bool {
+        abs(setting.gamma - 1.0) > 0.005
+    }
+
+    private var isChannelModified: Bool {
+        if isLevelsModified || isGammaModified { return true }
+        if let defaultColor = channelMeta?.defaultColor {
+            return !isColorClose(setting.color, defaultColor)
+        }
+        return false
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             if typeSize.isAccessibilitySize {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(alignment: .top, spacing: 8) {
@@ -807,71 +880,25 @@ private struct ChannelControlCard: View {
 
             if setting.isVisible {
                 VStack(spacing: 6) {
-                    sliderRow(
-                        label: "Min",
-                        accessibilityName: AppLanguageStore.shared.format("%@ Minimum Level", displayChannelName),
-                        value: Binding(
-                            get: { Double(setting.minLevel) },
-                            set: { v in
-                                let clamped = Float(min(v, Double(setting.maxLevel) - 0.002))
-                                onUpdateLevels(clamped, nil)
-                            }
-                        ),
-                        range: 0...0.995,
-                        format: formatPercent(setting.minLevel),
-                        onEditingChanged: { editing in
-                            if editing {
-                                onBeginLevelsDrag()
-                            } else {
-                                onEndLevelsDrag()
-                            }
-                        }
-                    )
-
-                    sliderRow(
-                        label: "Max",
-                        accessibilityName: AppLanguageStore.shared.format("%@ Maximum Level", displayChannelName),
-                        value: Binding(
-                            get: { Double(setting.maxLevel) },
-                            set: { v in
-                                let clamped = Float(max(v, Double(setting.minLevel) + 0.002))
-                                onUpdateLevels(nil, clamped)
-                            }
-                        ),
-                        range: 0.002...1.0,
-                        format: formatPercent(setting.maxLevel),
-                        onEditingChanged: { editing in
-                            if editing {
-                                onBeginLevelsDrag()
-                            } else {
-                                onEndLevelsDrag()
-                            }
-                        }
-                    )
-
-                    sliderRow(
-                        label: "γ",
-                        accessibilityName: AppLanguageStore.shared.format("%@ Gamma", displayChannelName),
-                        value: Binding(
-                            get: { Double(setting.gamma) },
-                            set: { v in
-                                onUpdateGamma(Float(v))
-                            }
-                        ),
-                        range: 0.3...2.5,
-                        format: String(format: "%.2f", setting.gamma),
-                        onEditingChanged: { editing in
-                            if editing {
-                                onBeginGammaDrag()
-                            } else {
-                                onEndGammaDrag()
-                            }
-                        }
-                    )
+                    levelsRangeRow
+                    gammaRow
                 }
             }
         }
-        .workspaceSectionCard()
+        .workspaceSectionCard(padding: 11)
+        .contextMenu {
+            Button(isSoloed ? AppLanguageStore.shared.format("Exit Solo: %@", displayChannelName) : AppLanguageStore.shared.string("Show Only This Channel")) {
+                onSolo()
+            }
+            Button("Rename Channel") {
+                beginRename()
+            }
+            Divider()
+            Button("Reset Channel") {
+                onResetChannel()
+            }
+            .disabled(!isChannelModified)
+        }
         #if os(iOS)
         .alert(
             AppLanguageStore.shared.format("Rename Channel %@", localizedOriginalName),
@@ -893,72 +920,616 @@ private struct ChannelControlCard: View {
         #endif
     }
 
-    private func formatPercent(_ value: Float) -> String {
+    @ViewBuilder
+    private var levelsRangeRow: some View {
+        let rangeText = formatRange(min: setting.minLevel, max: setting.maxLevel)
+        let slider = ChannelLevelsRangeSlider(
+            minLevel: setting.minLevel,
+            maxLevel: setting.maxLevel,
+            accentColor: sliderAccentColor,
+            minAccessibilityLabel: AppLanguageStore.shared.format("%@ Minimum Level", displayChannelName),
+            maxAccessibilityLabel: AppLanguageStore.shared.format("%@ Maximum Level", displayChannelName),
+            minAccessibilityValue: formatPercent(setting.minLevel),
+            maxAccessibilityValue: formatPercent(setting.maxLevel),
+            onBeginDrag: onBeginLevelsDrag,
+            onUpdate: onUpdateLevels,
+            onEndDrag: onEndLevelsDrag
+        )
+        .help("Drag handles to adjust min and max levels, or drag the middle bar to shift range. Double-click label or value to reset.")
+
+        if typeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Levels")
+                        .font(.caption)
+                        .foregroundStyle(OpenLoupeDesign.secondaryText(for: colorScheme))
+                        .lineLimit(1)
+                        .onTapGesture(count: 2) { onResetLevels() }
+                        .accessibilityHidden(true)
+                    Spacer(minLength: 8)
+                    Text(rangeText)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(isLevelsModified ? .primary : OpenLoupeDesign.secondaryText(for: colorScheme))
+                        .lineLimit(1)
+                        .onTapGesture(count: 2) { onResetLevels() }
+                        .accessibilityHidden(true)
+                }
+                slider
+            }
+        } else {
+            HStack(spacing: 8) {
+                Text("Levels")
+                    .font(.caption)
+                    .foregroundStyle(OpenLoupeDesign.secondaryText(for: colorScheme))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .frame(minWidth: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) { onResetLevels() }
+                    .help("Double-click to reset levels")
+                    .accessibilityHidden(true)
+                slider
+                Text(rangeText)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(isLevelsModified ? .primary : OpenLoupeDesign.secondaryText(for: colorScheme))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .frame(minWidth: 54, alignment: .trailing)
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) { onResetLevels() }
+                    .help("Double-click to reset levels")
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var gammaRow: some View {
+        let gammaText = String(format: "%.2f", setting.gamma)
+        let slider = ChannelGammaSlider(
+            gamma: setting.gamma,
+            accentColor: sliderAccentColor,
+            accessibilityLabel: AppLanguageStore.shared.format("%@ Gamma", displayChannelName),
+            accessibilityValue: gammaText,
+            onBeginDrag: onBeginGammaDrag,
+            onUpdate: onUpdateGamma,
+            onEndDrag: onEndGammaDrag
+        )
+        .help("Adjust midtone curve (>1 brightens dim signal, <1 suppresses background). Double-click label or value to reset to 1.00.")
+
+        if typeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Gamma")
+                        .font(.caption)
+                        .foregroundStyle(OpenLoupeDesign.secondaryText(for: colorScheme))
+                        .lineLimit(1)
+                        .onTapGesture(count: 2) { onResetGamma() }
+                        .accessibilityHidden(true)
+                    Spacer(minLength: 8)
+                    Text(gammaText)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(isGammaModified ? .primary : OpenLoupeDesign.secondaryText(for: colorScheme))
+                        .lineLimit(1)
+                        .onTapGesture(count: 2) { onResetGamma() }
+                        .accessibilityHidden(true)
+                }
+                slider
+            }
+        } else {
+            HStack(spacing: 8) {
+                Text("Gamma")
+                    .font(.caption)
+                    .foregroundStyle(OpenLoupeDesign.secondaryText(for: colorScheme))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .frame(minWidth: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) { onResetGamma() }
+                    .help("Double-click to reset gamma to 1.00")
+                    .accessibilityHidden(true)
+                slider
+                Text(gammaText)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(isGammaModified ? .primary : OpenLoupeDesign.secondaryText(for: colorScheme))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .frame(minWidth: 54, alignment: .trailing)
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) { onResetGamma() }
+                    .help("Double-click to reset gamma to 1.00")
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+
+    private func formatPercentNumber(_ value: Float) -> String {
         let pct = Double(value) * 100.0
         if value > 0.0005 && value < 0.10 {
-            return String(format: "%.1f%%", pct)
+            return String(format: "%.1f", pct)
         }
-        return "\(Int(pct.rounded()))%"
+        return "\(Int(pct.rounded()))"
+    }
+
+    private func formatPercent(_ value: Float) -> String {
+        "\(formatPercentNumber(value))%"
+    }
+
+    private func formatRange(min: Float, max: Float) -> String {
+        "\(formatPercentNumber(min))–\(formatPercentNumber(max))%"
     }
 
     private var swiftUIColor: Color {
         Color(red: Double(setting.color.x), green: Double(setting.color.y), blue: Double(setting.color.z))
     }
 
-    @ViewBuilder
-    private func sliderRow(
-        label: LocalizedStringKey,
-        accessibilityName: String,
-        value: Binding<Double>,
-        range: ClosedRange<Double>,
-        format: String,
-        onEditingChanged: @escaping (Bool) -> Void
-    ) -> some View {
-        if typeSize.isAccessibilitySize {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text(label)
-                        .font(.caption)
-                        .foregroundStyle(OpenLoupeDesign.secondaryText(for: colorScheme))
-                        .lineLimit(1)
-                        .accessibilityHidden(true)
-                    Spacer(minLength: 8)
-                    Text(format)
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .accessibilityHidden(true)
-                }
-                Slider(value: value, in: range, onEditingChanged: onEditingChanged)
-                    .labelsHidden()
-                    .controlSize(.small)
-                    .tint(OpenLoupeDesign.primaryTint)
-                    .accessibilityLabel(accessibilityName)
-                    .accessibilityValue(format)
+    /// Contrast-safe channel accent for slider tracks in both Light Mode and Dark Mode
+    /// (keeps White, Yellow, Green, and Cyan fluorophores crisp on white cards).
+    private var sliderAccentColor: Color {
+        let r = Double(min(max(setting.color.x, 0), 1))
+        let g = Double(min(max(setting.color.y, 0), 1))
+        let b = Double(min(max(setting.color.z, 0), 1))
+        let maxC = max(r, max(g, b))
+        let minC = min(r, min(g, b))
+        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+        if colorScheme == .dark {
+            if luma < 0.22 {
+                let lift = 0.35
+                return Color(
+                    red: r + (1.0 - r) * lift,
+                    green: g + (1.0 - g) * lift,
+                    blue: b + (1.0 - b) * lift
+                )
             }
+            return Color(red: r, green: g, blue: b)
         } else {
-            HStack(spacing: 8) {
-                Text(label)
-                    .font(.caption)
-                    .foregroundStyle(OpenLoupeDesign.secondaryText(for: colorScheme))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .frame(minWidth: 34, alignment: .leading)
-                    .accessibilityHidden(true)
-                Slider(value: value, in: range, onEditingChanged: onEditingChanged)
-                    .labelsHidden()
-                    .controlSize(.small)
-                    .tint(OpenLoupeDesign.primaryTint)
-                    .accessibilityLabel(accessibilityName)
-                    .accessibilityValue(format)
-                Text(format)
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .frame(minWidth: 44, alignment: .trailing)
-                    .accessibilityHidden(true)
+            if (maxC - minC) < 0.14 && luma > 0.68 {
+                return Color(white: 0.42)
             }
+            if luma > 0.62 {
+                let factor = 0.62 / luma
+                return Color(red: r * factor, green: g * factor, blue: b * factor)
+            }
+            return Color(red: r, green: g, blue: b)
+        }
+    }
+}
+
+// MARK: - Compact Channel-Colored Dual-Thumb Levels Range Slider
+
+private struct ChannelLevelsRangeSlider: View {
+    let minLevel: Float
+    let maxLevel: Float
+    let accentColor: Color
+    let minAccessibilityLabel: String
+    let maxAccessibilityLabel: String
+    let minAccessibilityValue: String
+    let maxAccessibilityValue: String
+    let onBeginDrag: () -> Void
+    let onUpdate: (Float?, Float?) -> Void
+    let onEndDrag: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var dragMode: DragMode?
+
+    private enum DragMode {
+        case minHandle
+        case maxHandle
+        case window(initialMin: Float, initialMax: Float, startX: CGFloat)
+    }
+
+    private var thumbDiameter: CGFloat {
+        #if os(iOS)
+        typeSize.isAccessibilitySize ? 22 : 19
+        #else
+        typeSize.isAccessibilitySize ? 16 : 13
+        #endif
+    }
+
+    private var controlHeight: CGFloat {
+        #if os(iOS)
+        typeSize.isAccessibilitySize ? 36 : 30
+        #else
+        typeSize.isAccessibilitySize ? 28 : 22
+        #endif
+    }
+
+    private var trackHeight: CGFloat {
+        #if os(iOS)
+        7
+        #else
+        6
+        #endif
+    }
+
+    private var dragMinimumDistance: CGFloat {
+        #if os(iOS)
+        4
+        #else
+        0
+        #endif
+    }
+
+    private var handleHitRadius: CGFloat {
+        #if os(iOS)
+        20
+        #else
+        12
+        #endif
+    }
+
+    private var isMinActive: Bool {
+        if case .minHandle = dragMode { return true }
+        return false
+    }
+
+    private var isMaxActive: Bool {
+        if case .maxHandle = dragMode { return true }
+        return false
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let totalWidth = max(thumbDiameter + 2, geo.size.width)
+            let thumbRadius = thumbDiameter * 0.5
+            let usableWidth = max(1, totalWidth - thumbDiameter)
+            let safeMin = CGFloat(min(max(minLevel, 0), 0.995))
+            let safeMax = CGFloat(min(max(maxLevel, Float(safeMin) + 0.002), 1.0))
+            let minX = thumbRadius + safeMin * usableWidth
+            let maxX = thumbRadius + safeMax * usableWidth
+            let midY = geo.size.height * 0.5
+
+            ZStack(alignment: .leading) {
+                // Clipped background track + channel-colored gradient window + saturated ceiling
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(colorScheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.10))
+
+                    Rectangle()
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color.black.opacity(colorScheme == .dark ? 0.72 : 0.30),
+                                    accentColor
+                                ],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                        .frame(width: max(0, maxX - minX), height: trackHeight)
+                        .offset(x: minX)
+
+                    Rectangle()
+                        .fill(accentColor.opacity(colorScheme == .dark ? 0.88 : 0.82))
+                        .frame(width: max(0, totalWidth - maxX), height: trackHeight)
+                        .offset(x: maxX)
+                }
+                .frame(width: totalWidth, height: trackHeight)
+                .clipShape(Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            Color.primary.opacity(contrast == .increased ? 0.38 : 0.14),
+                            lineWidth: contrast == .increased ? 1.0 : 0.75
+                        )
+                )
+                .position(x: totalWidth * 0.5, y: midY)
+
+                // Left handle (min / background cutoff)
+                rangeThumb(
+                    dotColor: Color.black.opacity(0.68),
+                    dotSize: 3.5,
+                    borderColor: Color.primary.opacity(isMinActive ? 0.48 : 0.24),
+                    isActive: isMinActive
+                )
+                .position(x: minX, y: midY)
+                .zIndex(isMinActive ? 3 : 1)
+
+                // Right handle (max / signal ceiling)
+                rangeThumb(
+                    dotColor: accentColor,
+                    dotSize: 4.5,
+                    borderColor: accentColor.opacity(isMaxActive ? 0.95 : 0.52),
+                    isActive: isMaxActive
+                )
+                .position(x: maxX, y: midY)
+                .zIndex(isMaxActive ? 3 : 2)
+            }
+            .frame(width: totalWidth, height: geo.size.height)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: dragMinimumDistance, coordinateSpace: .local)
+                    .onChanged { value in
+                        guard isEnabled else { return }
+                        if dragMode == nil {
+                            let startX = value.startLocation.x
+                            let mode = resolveDragMode(startX: startX, minX: minX, maxX: maxX)
+                            dragMode = mode
+                            onBeginDrag()
+                        }
+                        guard let mode = dragMode else { return }
+                        let fraction = Double((value.location.x - thumbRadius) / usableWidth)
+                        switch mode {
+                        case .minHandle:
+                            let clamped = Float(min(max(fraction, 0.0), min(0.995, Double(maxLevel) - 0.002)))
+                            onUpdate(clamped, nil)
+                        case .maxHandle:
+                            let clamped = Float(min(max(fraction, max(0.002, Double(minLevel) + 0.002)), 1.0))
+                            onUpdate(nil, clamped)
+                        case .window(let initialMin, let initialMax, let startX):
+                            let span = Double(initialMax - initialMin)
+                            let delta = Double((value.location.x - startX) / usableWidth)
+                            let nextMin = min(max(Double(initialMin) + delta, 0.0), max(0.0, 1.0 - span))
+                            let nextMax = min(1.0, max(nextMin + 0.002, nextMin + span))
+                            onUpdate(Float(nextMin), Float(nextMax))
+                        }
+                    }
+                    .onEnded { _ in
+                        if dragMode != nil {
+                            dragMode = nil
+                            onEndDrag()
+                        }
+                    }
+            )
+        }
+        .frame(height: controlHeight)
+        .opacity(isEnabled ? 1.0 : 0.45)
+        .onDisappear {
+            if dragMode != nil {
+                dragMode = nil
+                onEndDrag()
+            }
+        }
+        .accessibilityRepresentation {
+            HStack {
+                Slider(
+                    value: Binding(
+                        get: { Double(minLevel) },
+                        set: { v in
+                            let clamped = Float(min(max(v, 0.0), Double(maxLevel) - 0.002))
+                            onUpdate(clamped, nil)
+                        }
+                    ),
+                    in: 0...0.995,
+                    onEditingChanged: { editing in
+                        if editing { onBeginDrag() } else { onEndDrag() }
+                    }
+                )
+                .accessibilityLabel(minAccessibilityLabel)
+                .accessibilityValue(minAccessibilityValue)
+
+                Slider(
+                    value: Binding(
+                        get: { Double(maxLevel) },
+                        set: { v in
+                            let clamped = Float(max(min(v, 1.0), Double(minLevel) + 0.002))
+                            onUpdate(nil, clamped)
+                        }
+                    ),
+                    in: 0.002...1.0,
+                    onEditingChanged: { editing in
+                        if editing { onBeginDrag() } else { onEndDrag() }
+                    }
+                )
+                .accessibilityLabel(maxAccessibilityLabel)
+                .accessibilityValue(maxAccessibilityValue)
+            }
+        }
+    }
+
+    private func resolveDragMode(startX: CGFloat, minX: CGFloat, maxX: CGFloat) -> DragMode {
+        // Prevent pinning both handles at the extreme ends from trapping the upper/lower thumb.
+        if maxLevel <= 0.03 && startX >= maxX - 2 {
+            return .maxHandle
+        }
+        if minLevel >= 0.97 && startX <= minX + 2 {
+            return .minHandle
+        }
+        let distMin = abs(startX - minX)
+        let distMax = abs(startX - maxX)
+        if distMin <= handleHitRadius || distMax <= handleHitRadius {
+            if abs(distMin - distMax) < 0.5 {
+                return startX < minX ? .minHandle : .maxHandle
+            }
+            return distMin < distMax ? .minHandle : .maxHandle
+        }
+        if startX > minX + handleHitRadius && startX < maxX - handleHitRadius {
+            return .window(initialMin: minLevel, initialMax: maxLevel, startX: startX)
+        }
+        return startX < minX ? .minHandle : .maxHandle
+    }
+
+    private func rangeThumb(
+        dotColor: Color,
+        dotSize: CGFloat,
+        borderColor: Color,
+        isActive: Bool
+    ) -> some View {
+        Circle()
+            .fill(Color.white)
+            .overlay(
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: dotSize, height: dotSize)
+            )
+            .overlay(
+                Circle()
+                    .strokeBorder(borderColor, lineWidth: isActive ? 1.5 : 1.0)
+            )
+            .shadow(color: .black.opacity(colorScheme == .dark ? 0.45 : 0.24), radius: isActive ? 3 : 2, y: 1)
+            .frame(width: thumbDiameter, height: thumbDiameter)
+            .scaleEffect((!reduceMotion && isActive) ? 1.12 : 1.0)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: isActive)
+    }
+}
+
+// MARK: - Compact Centered Bipolar Channel Gamma Slider
+
+private struct ChannelGammaSlider: View {
+    let gamma: Float
+    let accentColor: Color
+    let accessibilityLabel: String
+    let accessibilityValue: String
+    let onBeginDrag: () -> Void
+    let onUpdate: (Float) -> Void
+    let onEndDrag: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isDragging = false
+
+    private var thumbDiameter: CGFloat {
+        #if os(iOS)
+        typeSize.isAccessibilitySize ? 22 : 19
+        #else
+        typeSize.isAccessibilitySize ? 16 : 13
+        #endif
+    }
+
+    private var controlHeight: CGFloat {
+        #if os(iOS)
+        typeSize.isAccessibilitySize ? 36 : 30
+        #else
+        typeSize.isAccessibilitySize ? 28 : 22
+        #endif
+    }
+
+    private var trackHeight: CGFloat {
+        #if os(iOS)
+        6
+        #else
+        5
+        #endif
+    }
+
+    private var dragMinimumDistance: CGFloat {
+        #if os(iOS)
+        4
+        #else
+        0
+        #endif
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let totalWidth = max(thumbDiameter + 2, geo.size.width)
+            let thumbRadius = thumbDiameter * 0.5
+            let usableWidth = max(1, totalWidth - thumbDiameter)
+            let normPos = CGFloat(ChannelDisplaySetting.normalizedGammaPosition(for: gamma))
+            let centerX = thumbRadius + 0.5 * usableWidth
+            let thumbX = thumbRadius + normPos * usableWidth
+            let fillStart = min(centerX, thumbX)
+            let fillWidth = abs(thumbX - centerX)
+            let isNeutral = abs(gamma - 1.0) < 0.008
+            let midY = geo.size.height * 0.5
+
+            ZStack(alignment: .leading) {
+                // Neutral base track + bipolar fill from center (1.00) to current thumb
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(colorScheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.10))
+
+                    if fillWidth > 0.5 {
+                        Rectangle()
+                            .fill(accentColor.opacity(colorScheme == .dark ? 0.90 : 0.85))
+                            .frame(width: fillWidth, height: trackHeight)
+                            .offset(x: fillStart)
+                    }
+                }
+                .frame(width: totalWidth, height: trackHeight)
+                .clipShape(Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            Color.primary.opacity(contrast == .increased ? 0.36 : 0.12),
+                            lineWidth: contrast == .increased ? 1.0 : 0.75
+                        )
+                )
+                .position(x: totalWidth * 0.5, y: midY)
+
+                // Subtle neutral tick at 1.00 center
+                Capsule()
+                    .fill(Color.primary.opacity(isNeutral ? 0.36 : 0.24))
+                    .frame(width: 1.5, height: trackHeight + 4)
+                    .position(x: centerX, y: midY)
+
+                // Thumb
+                Circle()
+                    .fill(Color.white)
+                    .overlay(
+                        Circle()
+                            .fill(isNeutral ? Color.primary.opacity(0.26) : accentColor)
+                            .frame(width: isNeutral ? 3.5 : 4.5, height: isNeutral ? 3.5 : 4.5)
+                    )
+                    .overlay(
+                        Circle()
+                            .strokeBorder(
+                                isNeutral
+                                    ? Color.primary.opacity(isDragging ? 0.45 : 0.24)
+                                    : accentColor.opacity(isDragging ? 0.95 : 0.55),
+                                lineWidth: isDragging ? 1.5 : 1.0
+                            )
+                    )
+                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.45 : 0.24), radius: isDragging ? 3 : 2, y: 1)
+                    .frame(width: thumbDiameter, height: thumbDiameter)
+                    .scaleEffect((!reduceMotion && isDragging) ? 1.12 : 1.0)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: isDragging)
+                    .position(x: thumbX, y: midY)
+            }
+            .frame(width: totalWidth, height: geo.size.height)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: dragMinimumDistance, coordinateSpace: .local)
+                    .onChanged { value in
+                        guard isEnabled else { return }
+                        if !isDragging {
+                            isDragging = true
+                            onBeginDrag()
+                        }
+                        let norm = Double((value.location.x - thumbRadius) / usableWidth)
+                        let nextGamma = ChannelDisplaySetting.gammaValue(
+                            forNormalizedPosition: norm,
+                            snapToNeutralTolerance: 0.02
+                        )
+                        onUpdate(nextGamma)
+                    }
+                    .onEnded { _ in
+                        if isDragging {
+                            isDragging = false
+                            onEndDrag()
+                        }
+                    }
+            )
+        }
+        .frame(height: controlHeight)
+        .opacity(isEnabled ? 1.0 : 0.45)
+        .onDisappear {
+            if isDragging {
+                isDragging = false
+                onEndDrag()
+            }
+        }
+        .accessibilityRepresentation {
+            Slider(
+                value: Binding(
+                    get: { Double(gamma) },
+                    set: { onUpdate(Float($0)) }
+                ),
+                in: Double(ChannelDisplaySetting.gammaRange.lowerBound)...Double(ChannelDisplaySetting.gammaRange.upperBound),
+                onEditingChanged: { editing in
+                    if editing { onBeginDrag() } else { onEndDrag() }
+                }
+            )
+            .accessibilityLabel(accessibilityLabel)
+            .accessibilityValue(accessibilityValue)
         }
     }
 }
@@ -973,6 +1544,23 @@ private func localizedChannelDisplayName(
         return languageStore.format("Channel %lld", num)
     }
     return rawName
+}
+
+@MainActor
+private func channelSpecSummary(
+    for channel: SlideChannel,
+    using languageStore: AppLanguageStore = .shared
+) -> String {
+    if let em = channel.emissionWavelengthNm,
+       em.isFinite, em > 0, em <= 100_000,
+       let roundedEm = Int64(exactly: em.rounded()) {
+        return languageStore.format(
+            "Em %lld nm · %lld-bit",
+            roundedEm,
+            Int64(channel.bitDepth)
+        )
+    }
+    return languageStore.format("%lld-bit", Int64(channel.bitDepth))
 }
 
 private struct BrightfieldAdjustmentsSection: View {

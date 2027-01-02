@@ -263,126 +263,221 @@ struct CaptureCanvasOverlayView: View {
 // MARK: - Interactive Floating Capture Controls, Offscreen Helper & Toast
 
 struct CaptureFloatingControlsLayer: View {
+    private static let dragSpaceName = "OpenLoupe.CaptureFloatingControlsLayer"
+
     var controller: SlideDocumentController
     var topLeftHUDSize: CGSize = .zero
     var onControlCardFrameChanged: (CGRect) -> Void = { _ in }
-    @State private var rightColumnWidth: CGFloat = 0
+    @State private var layerSize: CGSize = .zero
     @State private var controlCardSize: CGSize = .zero
+    @State private var toastSize: CGSize = CGSize(width: 376, height: 62)
+    @State private var cardUserOrigin: CGPoint?
+    @State private var dragStartOrigin: CGPoint?
+    @State private var isDraggingCard = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var capture: SlideCaptureController { controller.capture }
 
+    private var effectiveCanvasSize: CGSize {
+        if layerSize.width > 10 && layerSize.height > 10 {
+            return layerSize
+        }
+        return controller.canvasPointSize
+    }
+
     private var adaptiveControlCardWidth: CGFloat {
-        let available = controller.canvasPointSize.width
+        let available = effectiveCanvasSize.width
         guard available > 10 else { return 436 }
         return min(436, max(356, available - OpenLoupeDesign.pageContentInset * 2))
     }
 
-    private var expectedRightPanelWidth: CGFloat {
-        if rightColumnWidth > 1 { return rightColumnWidth }
-        if capture.isOverlayActive { return adaptiveControlCardWidth }
-        if capture.toast != nil { return 376 }
-        return 0
+    private var resolvedControlCardSize: CGSize {
+        let cardW = controlCardSize.width > 1 ? controlCardSize.width : adaptiveControlCardWidth
+        let cardH = controlCardSize.height > 1
+            ? controlCardSize.height
+            : (capture.mode == .fixedSize ? 294 : (capture.mode == .viewport ? 218 : 252))
+        return CGSize(width: cardW, height: cardH)
     }
 
-    private var avoidTopLeftHUDOverlapPadding: CGFloat {
-        guard capture.isOverlayActive || capture.toast != nil else { return 0 }
-        return SlideCaptureGeometry.captureTopOverlapOffset(
-            canvasWidth: controller.canvasPointSize.width,
-            scaleBarSize: topLeftHUDSize,
-            rightPanelWidth: expectedRightPanelWidth,
+    private var resolvedControlCardOrigin: CGPoint {
+        SlideCaptureGeometry.floatingControlCardOrigin(
+            userOrigin: cardUserOrigin,
+            cardSize: resolvedControlCardSize,
+            canvasSize: effectiveCanvasSize,
+            topLeftHUDSize: topLeftHUDSize,
             inset: OpenLoupeDesign.pageContentInset
         )
     }
 
     private var computedControlCardFrame: CGRect {
         guard capture.isOverlayActive,
-              controller.canvasPointSize.width > 10 else {
+              effectiveCanvasSize.width > 10 else {
             return .zero
         }
-        let cardW = controlCardSize.width > 1 ? controlCardSize.width : adaptiveControlCardWidth
-        let cardH = controlCardSize.height > 1
-            ? controlCardSize.height
-            : (capture.mode == .fixedSize ? 286 : (capture.mode == .viewport ? 210 : 244))
+        return CGRect(origin: resolvedControlCardOrigin, size: resolvedControlCardSize)
+    }
+
+    private var resolvedToastOrigin: CGPoint {
         let inset = OpenLoupeDesign.pageContentInset
-        return CGRect(
-            x: max(0, controller.canvasPointSize.width - inset - cardW),
-            y: inset + avoidTopLeftHUDOverlapPadding,
-            width: cardW,
-            height: cardH
+        let width = toastSize.width > 1 ? toastSize.width : 376
+        let height = toastSize.height > 1 ? toastSize.height : 62
+        let x = max(0, effectiveCanvasSize.width - inset - width)
+        let y = SlideCaptureGeometry.floatingToastTopOffset(
+            canvasSize: effectiveCanvasSize,
+            topLeftHUDSize: topLeftHUDSize,
+            toastWidth: width,
+            toastHeight: height,
+            controlCardFrame: capture.isOverlayActive ? computedControlCardFrame : nil,
+            inset: inset
         )
+        return CGPoint(x: x, y: y)
     }
 
     private var cardTransition: AnyTransition {
+        reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.98, anchor: .center))
+    }
+
+    private var toastTransition: AnyTransition {
         reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top))
     }
 
     var body: some View {
-        ZStack {
-            VStack(spacing: 10) {
-                HStack(alignment: .top) {
-                    Spacer(minLength: 0)
-                    VStack(alignment: .trailing, spacing: 10) {
-                        if capture.isOverlayActive {
-                            CaptureControlCard(controller: controller)
-                                .onGeometryChange(for: CGSize.self) { proxy in
-                                    proxy.size
-                                } action: { newSize in
-                                    controlCardSize = newSize
-                                }
-                                .transition(cardTransition)
+        ZStack(alignment: .topLeading) {
+            if capture.isOverlayActive {
+                CaptureControlCard(
+                    controller: controller,
+                    isDraggingCard: isDraggingCard,
+                    hasCustomPosition: cardUserOrigin != nil,
+                    dragCoordinateSpaceName: Self.dragSpaceName,
+                    onDragChanged: { translation in
+                        if dragStartOrigin == nil {
+                            dragStartOrigin = resolvedControlCardOrigin
+                            isDraggingCard = true
+                            NSCursor.closedHand.set()
                         }
-                        if let toast = capture.toast {
-                            CaptureToastCard(
-                                toast: toast,
-                                onReveal: { url in
-                                    capture.revealFileInFinder(
-                                        url,
-                                        folderScopeBookmarkData: toast.folderScopeBookmarkData
-                                    )
-                                },
-                                onCopyFile: { url in
-                                    capture.copySavedFileToClipboard(
-                                        url,
-                                        folderScopeBookmarkData: toast.folderScopeBookmarkData
-                                    )
-                                },
-                                onDismiss: { capture.dismissToast() },
-                                onHoverChanged: { hovered in capture.setToastHovered(hovered) }
+                        if let start = dragStartOrigin {
+                            let proposed = CGPoint(
+                                x: start.x + translation.width,
+                                y: start.y + translation.height
                             )
-                            .transition(cardTransition)
+                            cardUserOrigin = SlideCaptureGeometry.floatingControlCardOrigin(
+                                userOrigin: proposed,
+                                cardSize: resolvedControlCardSize,
+                                canvasSize: effectiveCanvasSize,
+                                topLeftHUDSize: topLeftHUDSize,
+                                inset: OpenLoupeDesign.pageContentInset
+                            )
+                        }
+                    },
+                    onDragEnded: { hoveringHandle in
+                        dragStartOrigin = nil
+                        isDraggingCard = false
+                        (hoveringHandle ? NSCursor.openHand : NSCursor.arrow).set()
+                    },
+                    onResetPosition: {
+                        dragStartOrigin = nil
+                        isDraggingCard = false
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                            cardUserOrigin = nil
                         }
                     }
-                    .onGeometryChange(for: CGFloat.self) { proxy in
-                        proxy.size.width
-                    } action: { newWidth in
-                        rightColumnWidth = newWidth
+                )
+                .onGeometryChange(for: CGSize.self) { proxy in
+                    proxy.size
+                } action: { newSize in
+                    if abs(controlCardSize.width - newSize.width) > 0.5 || abs(controlCardSize.height - newSize.height) > 0.5 {
+                        controlCardSize = newSize
                     }
-                    .padding(.top, avoidTopLeftHUDOverlapPadding)
                 }
-                Spacer(minLength: 0)
+                .offset(x: resolvedControlCardOrigin.x, y: resolvedControlCardOrigin.y)
+                .transition(cardTransition)
             }
-            .padding(OpenLoupeDesign.pageContentInset)
+
+            if let toast = capture.toast {
+                CaptureToastCard(
+                    toast: toast,
+                    onReveal: { url in
+                        capture.revealFileInFinder(
+                            url,
+                            folderScopeBookmarkData: toast.folderScopeBookmarkData
+                        )
+                    },
+                    onCopyFile: { url in
+                        capture.copySavedFileToClipboard(
+                            url,
+                            folderScopeBookmarkData: toast.folderScopeBookmarkData
+                        )
+                    },
+                    onDismiss: { capture.dismissToast() },
+                    onHoverChanged: { hovered in capture.setToastHovered(hovered) }
+                )
+                .onGeometryChange(for: CGSize.self) { proxy in
+                    proxy.size
+                } action: { newSize in
+                    if newSize.width > 10 && newSize.height > 10 &&
+                        (abs(toastSize.width - newSize.width) > 0.5 || abs(toastSize.height - newSize.height) > 0.5) {
+                        toastSize = newSize
+                    }
+                }
+                .offset(x: resolvedToastOrigin.x, y: resolvedToastOrigin.y)
+                .transition(toastTransition)
+            }
 
             if capture.isOverlayActive && capture.isActiveBoxOffscreen {
-                Button {
-                    capture.recenterActiveBox()
-                } label: {
-                    Label("Bring Capture Frame Here", systemImage: "scope")
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
+                VStack {
+                    Spacer(minLength: 0)
+                    HStack {
+                        Spacer(minLength: 0)
+                        Button {
+                            capture.recenterActiveBox()
+                        } label: {
+                            Label("Bring Capture Frame Here", systemImage: "scope")
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 8)
+                        }
+                        .buttonStyle(InteractiveIconButtonStyle(minHeight: 34))
+                        .floatingGlassCapsule()
+                        Spacer(minLength: 0)
+                    }
+                    Spacer(minLength: 0)
                 }
-                .buttonStyle(InteractiveIconButtonStyle(minHeight: 34))
-                .floatingGlassCapsule()
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background {
+            Color.clear
+                .allowsHitTesting(false)
+                .onGeometryChange(for: CGSize.self) { proxy in
+                    proxy.size
+                } action: { newSize in
+                    if abs(layerSize.width - newSize.width) > 0.5 || abs(layerSize.height - newSize.height) > 0.5 {
+                        layerSize = newSize
+                    }
+                }
+        }
+        .coordinateSpace(name: Self.dragSpaceName)
         .onChange(of: computedControlCardFrame, initial: true) { _, newFrame in
             onControlCardFrameChanged(newFrame)
         }
         .onChange(of: capture.isOverlayActive) { _, active in
             if !active {
                 controlCardSize = .zero
+                if isDraggingCard {
+                    dragStartOrigin = nil
+                    isDraggingCard = false
+                    NSCursor.arrow.set()
+                }
+            }
+        }
+        .onChange(of: controller.metadata == nil) { _, isClosed in
+            if isClosed {
+                cardUserOrigin = nil
+                dragStartOrigin = nil
+                if isDraggingCard {
+                    isDraggingCard = false
+                    NSCursor.arrow.set()
+                }
             }
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: capture.isOverlayActive)
@@ -394,8 +489,15 @@ struct CaptureFloatingControlsLayer: View {
 
 private struct CaptureControlCard: View {
     var controller: SlideDocumentController
+    var isDraggingCard: Bool
+    var hasCustomPosition: Bool
+    var dragCoordinateSpaceName: String
+    var onDragChanged: (CGSize) -> Void
+    var onDragEnded: (Bool) -> Void
+    var onResetPosition: () -> Void
 
     @FocusState private var focusedField: ControlField?
+    @State private var isHoveringDragHandle = false
     @Environment(\.colorSchemeContrast) private var contrast
 
     private enum ControlField: Hashable {
@@ -461,31 +563,81 @@ private struct CaptureControlCard: View {
         return min(436, max(356, available - OpenLoupeDesign.pageContentInset * 2))
     }
 
+    private var dragHandleBar: some View {
+        ZStack {
+            Capsule()
+                .fill(
+                    Color.primary.opacity(
+                        isDraggingCard ? 0.44 : (isHoveringDragHandle ? 0.30 : 0.16)
+                    )
+                )
+                .frame(width: 38, height: 4)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 16)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            isHoveringDragHandle = hovering
+            if !isDraggingCard {
+                (hovering ? NSCursor.openHand : NSCursor.arrow).set()
+            }
+        }
+        .onTapGesture(count: 2) {
+            if hasCustomPosition {
+                onResetPosition()
+            }
+        }
+        .gesture(
+            DragGesture(minimumDistance: 2, coordinateSpace: .named(dragCoordinateSpaceName))
+                .onChanged { value in
+                    onDragChanged(value.translation)
+                }
+                .onEnded { _ in
+                    onDragEnded(isHoveringDragHandle)
+                }
+        )
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Move Capture Panel")
+        .accessibilityHint("Drag to Move · Double-Click to Reset Position")
+        .accessibilityAction(named: Text("Reset Panel Position")) {
+            onResetPosition()
+        }
+        .help(
+            hasCustomPosition
+                ? "Drag to Move · Double-Click to Reset Position"
+                : "Drag to Move"
+        )
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            // Row 1: Mode switcher + close button
-            HStack(spacing: 8) {
-                Picker("Capture Mode", selection: modeBinding) {
-                    Text("Current View").tag(SlideCaptureMode.viewport)
-                    Text("Region").tag(SlideCaptureMode.freeRegion)
-                    Text("Fixed Size").tag(SlideCaptureMode.fixedSize)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .controlSize(.regular)
+            VStack(alignment: .leading, spacing: 6) {
+                dragHandleBar
 
-                Button {
-                    focusedField = nil
-                    capture.closeOverlay()
-                    controller.focusCanvas()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                // Row 1: Mode switcher + close button
+                HStack(spacing: 8) {
+                    Picker("Capture Mode", selection: modeBinding) {
+                        Text("Current View").tag(SlideCaptureMode.viewport)
+                        Text("Region").tag(SlideCaptureMode.freeRegion)
+                        Text("Fixed Size").tag(SlideCaptureMode.fixedSize)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.regular)
+
+                    Button {
+                        focusedField = nil
+                        capture.closeOverlay()
+                        controller.focusCanvas()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(InteractiveIconButtonStyle(minWidth: 28, minHeight: 28, showsRestingFill: true))
+                    .accessibilityLabel("Close Capture & Export")
+                    .help("Close Capture & Export (Esc)")
                 }
-                .buttonStyle(InteractiveIconButtonStyle(minWidth: 28, minHeight: 28, showsRestingFill: true))
-                .accessibilityLabel("Close Capture & Export")
-                .help("Close Capture & Export (Esc)")
             }
 
             // Row 2 (& compact viewport format row): Mode-specific settings
@@ -564,9 +716,21 @@ private struct CaptureControlCard: View {
                 .help(capture.usesDirectFolderSave ? "Save Screenshot (⌘S / Return)" : "Save Screenshot As… (⌘S / ⇧⌘S)")
             }
         }
-        .padding(12)
+        .padding(.top, 5)
+        .padding(.horizontal, 12)
+        .padding(.bottom, 12)
         .frame(width: adaptiveCardWidth)
         .floatingGlassCard(cornerRadius: 18)
+        .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .gesture(
+            DragGesture(minimumDistance: 4, coordinateSpace: .named(dragCoordinateSpaceName))
+                .onChanged { value in
+                    onDragChanged(value.translation)
+                }
+                .onEnded { _ in
+                    onDragEnded(isHoveringDragHandle)
+                }
+        )
         .onExitCommand {
             if focusedField == nil {
                 capture.closeOverlay()
@@ -575,6 +739,12 @@ private struct CaptureControlCard: View {
         }
         .onAppear {
             capture.syncFixedDimensionDrafts()
+        }
+        .onDisappear {
+            if isHoveringDragHandle || isDraggingCard {
+                isHoveringDragHandle = false
+                NSCursor.arrow.set()
+            }
         }
         .onChange(of: controller.slideGeneration) { _, _ in
             focusedField = nil
